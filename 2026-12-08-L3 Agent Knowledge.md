@@ -5,7 +5,7 @@
 > 各層規格與跨層契約（端點、連線矩陣、資料歸屬、端到端驗收）的總覽見[《系統規格書（整合版）》](2026-12-20-agent-system-spec.md)第 0 部；兩處內容不一致時，以《系統規格書（整合版）》為準。
 
 - 日期：2026-12-08
-- 狀態：草稿（待審）；2026-12-14 改為建立在 L4 儲存層 v1.1（SQLite）之上；同日新增 L3 Gateway、code/docs 新增來源工具、memory 模組的 LangGraph 相容 checkpointer；2026-12-18 code 模組新增以 AST 精準修改程式碼（`code_edit`）；2026-12-20 併入系統規格書並整合修訂（state 模組、三個端點）
+- 狀態：草稿（待審）；2026-12-14 改為建立在 L4 儲存層 v1.1（SQLite）之上；同日新增 L3 Gateway、code/docs 新增來源工具、memory 模組的 LangGraph 相容 checkpointer；2026-12-18 code 模組新增以 AST 精準修改程式碼（`code_edit`）；2026-12-20 併入系統規格書並整合修訂（state 模組、三個端點）；同日新增與傳輸方式無關的應用層（Tool Registry + 共用 middleware），MCP／CLI／REST 都是其上的 adapter（4.4）
 - 範圍：只含 MCP server 本身（不含 agent harness、前端 UI）
 
 > 標記說明：**【決定】** 是使用者在討論中拍板的；**【提案】** 是撰寫者的判斷，可推翻。
@@ -43,7 +43,7 @@
 - 寫入外部資料庫、修改文件（對這兩類外部來源唯讀）。註：「把新的 repo／文件加入索引」不算修改來源，屬於範圍內（見 7.2、7.4）。
 - 程式碼是唯一可寫入的外部來源：**只限**設定為 `editable: true` 的 repo、只能透過 `code_edit` 以符號為單位修改（見 7.2）。**【決定】** 不做 git commit / push / 開分支，修改留在 working tree 給人以 `git diff` 檢查。`dry_run=false` 的 `code_edit` 須由 L2 先向使用者取得核准（《L2 Agent Loop 規格》 9.1）【整合】。
 - 新建檔案、搬移檔案、以文字行號修改（agent 若需要，用 harness 自己的檔案工具）。
-- Web 管理介面。
+- Web 管理介面。註：4.4 的 REST adapter 只是把同一組工具以 JSON over HTTP 開出來（預設關閉），不是管理介面。
 - 跨 repo 的編譯器等級精準引用（如 SCIP/LSP）。
 
 ### 反目標（即使能動也算失敗）
@@ -115,7 +115,7 @@
 
 ### 4.3 L3 Gateway【決定：要有統一 Gateway；內部設計為提案】
 
-Gateway 是 L3 對 L2 的**唯一入口**。各模組不直接對外，而是以子 server 的形式掛在 Gateway 底下（FastMCP server composition / `mount`）。
+Gateway 是 L3 對 L2 的**唯一入口**。各模組不直接對外，而是把工具（ToolSpec）交給 Gateway 註冊進應用層的 ToolRegistry，再由 MCP／CLI／REST adapter 開出去（見 4.4）。
 
 **三個端點【整合】**：Gateway 在同一個程序、同一個 port（預設 `127.0.0.1:8600`）開三個 MCP 端點，以端點決定工具清單：
 
@@ -152,7 +152,7 @@ L2 Agent Loop
 | 2 | URI Router | `read(uri)`、`browse(uri)` 依 scheme 分派到對應模組 handler；未知 scheme 回傳明確錯誤 |
 | 3 | 跨模組檢索 | `search` 同時呼叫多個模組的 search handler（平行），各取前 N 筆，以 RRF 合併後統一 rerank |
 | 4 | 工具曝光控制（profile） | 依連線的端點（`/mcp`、`/state-mcp`、`/admin-mcp`；stdio 以 `--profile`）決定工具清單【整合】。**這不是權限控管**，只是避免 agent 看到太多工具；本版不驗證身分 |
-| 5 | 共通 middleware | 每次工具呼叫：產生 request id、計時、套用逾時（預設 30 秒）、強制 `max_tokens` 截斷與 `next_cursor`、統一錯誤格式、結構化 log |
+| 5 | 共通 middleware | 每次工具呼叫：產生 request id、計時、套用逾時（預設 30 秒）、強制 `max_tokens` 截斷與 `next_cursor`、統一錯誤格式、結構化 log。實作在應用層，所有傳輸 adapter 共用（見 4.4） |
 | 6 | 健康狀態 | `index_status` 彙整各模組狀態、L4 job 統計、外部 DB 連線狀況 |
 
 #### 統一工具（Gateway 自己提供）
@@ -168,6 +168,119 @@ L2 Agent Loop
 #### 子 server 部署方式
 - 預設：模組與 Gateway 同一程序（in-process mount），最簡單。
 - 選配：某模組獨立成程序，Gateway 以 MCP proxy 方式掛載。對 agent 而言工具不變。用途：例如 code 模組改用 Go 實作時（呼應 G5）。
+
+### 4.4 應用層與傳輸 adapter【決定：要有與傳輸方式無關的應用層；內部設計為提案】
+
+**目的**：讓 L3 的工具不只能用 MCP 呼叫，也能快速接上 CLI、REST 或日後其他介面，而且**不必重寫** middleware、profile 過濾與錯誤格式。MCP 仍是 L2 使用的唯一介面（《L2 Agent Loop 規格》：L2 ↔ L3 只走 MCP），CLI 與 REST 是給開發、測試、管理與腳本用的。
+
+**分層**
+
+```
+  MCP adapter        CLI adapter         REST adapter（選配，預設關）
+  (FastMCP，3 端點)   (python -m ctxserver.cli)  (FastAPI，/api/{profile})
+        │                  │                    │
+        └──────────────────┼────────────────────┘
+                           ▼  invoke(name, args, ctx)
+┌──────────────────────── 應用層（app/）─────────────────────────┐
+│ ToolRegistry：所有工具的 ToolSpec（名稱、說明、參數模型、handler） │
+│ Pipeline：request id → profile 檢查 → 參數驗證 → 並發上限 → 逾時 │
+│           → handler → 回傳預算截斷 → 錯誤正規化 → 結構化 log      │
+└───────────────────────────┬──────────────────────────────────┘
+                            ▼
+        Gateway 統一工具（search/read/browse/index_*）
+        ＋ 各模組 handler 與專屬工具（db/code/memory/docs/state）
+```
+
+**依賴規則【提案】**（以 import-linter 之類的工具在 CI 檢查）
+- `modules/`、`core/`、`app/` 不可 import `fastmcp`、`fastapi`、CLI 框架。
+- `adapters/` 只能呼叫應用層的 `registry` 與 `invoke`，不可直接 import 模組或 L4。
+- adapter 內不放業務邏輯：只做「傳輸格式 ↔ `invoke`」轉換、決定 profile、把錯誤轉成該傳輸的格式。
+
+#### ToolSpec 與 ToolRegistry【提案】
+
+```python
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str                       # "db_query"；全系統唯一
+    description: str                # 給 LLM 與 CLI --help 用
+    params: type[BaseModel]         # Pydantic 模型；JSON Schema 由它產生，各 adapter 共用
+    handler: Callable[[BaseModel, CallContext], Awaitable[Any]]
+    module: str                     # "gateway" | "db" | "code" | ...
+    mutates: bool = False           # 會改變狀態（code_edit、state_commit、source_remove…）；adapter 可據此提示
+    timeout_seconds: float | None = None   # 不給用 gateway.tool_timeout_seconds
+
+@dataclass
+class CallContext:
+    request_id: str
+    profile: str                    # agent | state | admin
+    transport: str                  # mcp-http | mcp-stdio | cli | rest
+    max_tokens: int
+    deadline: float                 # monotonic 時間
+
+class ToolRegistry:
+    def register(self, spec: ToolSpec) -> None: ...      # 名稱重複時啟動失敗
+    def list(self, profile: str) -> list[ToolSpec]: ...  # 依 server.yaml 的 profiles 過濾
+    async def invoke(self, name: str, args: dict, ctx: CallContext) -> ToolResult: ...
+```
+
+- Gateway 啟動時：先建立 registry、註冊 Gateway 統一工具，再對每個啟用且 `startup()` 成功的模組呼叫 `tools()`（見 7.0）並註冊。模組停用或啟動失敗時，它的工具不進 registry。
+- `invoke` 一律回傳 `ToolResult = {ok: true, result, request_id}` 或 `{ok: false, error: {code, message, hint}, request_id}`；handler 以 `ToolError(code, message, hint)` 表達預期內錯誤，其他例外由 pipeline 轉成 `INTERNAL`。
+- profile 外的工具一律回 `NOT_FOUND`（與不存在的工具相同，不透露工具是否存在）。profile 仍**不是**權限控管。
+- 以 MCP proxy 掛載的外部模組（4.3「子 server 部署方式」）：Gateway 讀取對方的 `tools/list`，為每個工具產生一個 handler 是「轉呼叫遠端 MCP」的 ToolSpec，其餘流程相同。
+
+#### MCP adapter（必有）
+- 為每個 profile 建一個 FastMCP 實例，對 `registry.list(profile)` 的每個工具註冊一個薄包裝：用 `params` 的 JSON Schema 當 inputSchema，呼叫 `invoke`，把 `ToolResult` 轉成 MCP 結果（錯誤時 `isError: true`，內容為 `{code, message, hint}`）。
+- 三個端點、stdio 的 `--profile` 行為與 4.3 相同；對 L2 而言沒有任何改變。
+
+#### CLI adapter（必有）
+給開發者與管理者用，不必再開 MCP Inspector。只有兩個通用指令，不為每個工具手寫子命令：
+
+```bash
+python -m ctxserver.cli tools [--profile admin]                       # 列出工具與參數
+python -m ctxserver.cli call index_status --profile admin
+python -m ctxserver.cli call search --arg query=發票稅率 --arg 'modules=["code","docs"]'
+python -m ctxserver.cli call db_query --json '{"source": "erp_pg", "query": "select 1"}'
+```
+
+- 兩種模式：
+  - **remote（預設）**：以 MCP client 連到執行中的 Gateway（`http://127.0.0.1:8600/{endpoint}`，端點依 `--profile` 對應）。不重複載入 embedding 模型，也不和 server 搶 SQLite 寫入。
+  - **`--local`**：在 CLI 程序內直接建立 registry 並 `invoke`，不需要 server 在跑。用於開發、測試與 server 起不來時的除錯；會載入模組與 provider，啟動較慢。Gateway 正在執行時不建議對同一個 `storage/` 執行會寫入的工具。
+- `--arg k=v`：值先嘗試以 JSON 解析，失敗就當字串；與 `--json` 擇一。參數一律以 `params` 模型驗證，錯誤回 `INVALID_ARGUMENT`。
+- 輸出：stdout 為 `ToolResult` 的 JSON（`--pretty` 縮排）；錯誤時 JSON 寫到 stderr。
+- 結束碼：`0` 成功、`1` 工具錯誤、`2` 用法錯誤、`3` 連不上 Gateway（remote 模式）。
+- 預設 profile 為 `admin`（CLI 的使用者是開發者／管理者）；`mutates=true` 的工具在互動終端機上先要求確認，`--yes` 略過。
+
+#### REST adapter（選配，預設關閉）
+給不會說 MCP 的腳本或其他服務使用。以 FastAPI 掛在同一個程序、同一個 port 的 `/api` 底下。
+
+| 方法與路徑 | 說明 |
+|---|---|
+| `GET /api/{profile}/tools` | 該 profile 的工具清單（名稱、說明、參數 JSON Schema） |
+| `POST /api/{profile}/tools/{name}` | body 為參數 JSON，回傳 `ToolResult`；header `X-Request-Id` 可帶入 request id |
+| `GET /api/health` | Gateway 存活與各模組啟用狀態（不經過 profile） |
+
+- `{profile}` 對應 MCP 的三個端點（`agent`、`state`、`admin`）。
+- 錯誤碼對 HTTP 狀態【提案】：
+
+| 錯誤碼 | HTTP |
+|---|---|
+| `INVALID_ARGUMENT` | 400 |
+| `READONLY_VIOLATION`、`PATH_NOT_ALLOWED` | 403 |
+| `NOT_FOUND` | 404 |
+| `CONFLICT` | 409 |
+| `SYNTAX_ERROR` | 422 |
+| `SOURCE_UNAVAILABLE`、`MODULE_DISABLED` | 503 |
+| `TIMEOUT` | 504 |
+| `INTERNAL` | 500 |
+
+- 只聽 `127.0.0.1`，不做驗證（與非目標一致）。若日後要對外開放，須先補上驗證，這不在本版範圍。
+- 本版所有工具都是一次請求一次回應（長結果用 `next_cursor` 分頁），REST 不需要 SSE。
+
+#### 新增一種介面的步驟
+1. 在 `adapters/` 新增一個檔案，只依賴 `registry` 與 `invoke`。
+2. 把錯誤碼對應到該介面的錯誤表示法。
+3. 在 `server.yaml` 的 `gateway.adapters` 加開關。
+4. 加入第 11 節的「adapter 一致性」測試。
 
 ## 5. 核心概念
 
@@ -261,21 +374,24 @@ class Module(Protocol):
     def search(self, req: SearchRequest) -> list[Hit]: ...   # 單一模組內檢索（Gateway 負責跨模組合併）
     def read(self, uri: str, level: str, cursor: str | None) -> ReadResult: ...
     def browse(self, uri: str | None) -> list[ItemSummary]: ...
-    # 模組專屬工具（掛在 Gateway 底下的子 server）
-    def register_tools(self, sub: FastMCP, core: Core) -> None: ...
+    # 模組專屬工具：回傳與傳輸方式無關的 ToolSpec，由 Gateway 註冊進 ToolRegistry（見 4.4）
+    def tools(self) -> list[ToolSpec]: ...
     # 索引（由 worker 呼叫）
     def index_jobs(self, config) -> list[Job]: ...
     def handle_job(self, job: Job, core: Core) -> None: ...
 ```
 
-模組不直接對 L2 註冊任何東西；所有對外曝光都由 Gateway 決定。
+模組不直接對 L2 註冊任何東西，也不 import 任何傳輸框架（FastMCP、FastAPI、CLI 框架）；所有對外曝光都由 Gateway 與 4.4 的 adapter 決定。
 
 模組在 `server.yaml` 中宣告與設定：
 
 ```yaml
 storage: {root: ./storage, embedding_dim: 1024}   # L4 StorageManager
 gateway:
-  transport: [http, stdio]
+  transport: [http, stdio]              # MCP 的傳輸方式
+  adapters:                             # 4.4；MCP adapter 一定啟用
+    cli: {default_profile: admin, mode: remote}   # remote | local
+    rest: {enabled: false, prefix: /api}
   tool_timeout_seconds: 30
   default_max_tokens: 2000
   allowed_roots: [/repos, /data/docs]   # 新增來源時，路徑必須在這些目錄底下
@@ -595,7 +711,7 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 
 ## 8. 傳輸與部署
 
-- 傳輸：Streamable HTTP（集中部署）與 stdio（本機開發）都支援。
+- 傳輸：Streamable HTTP（集中部署）與 stdio（本機開發）都支援。另有 CLI（`python -m ctxserver.cli`）與選配的 REST（`/api`，同一個 port），兩者與 MCP 共用同一個應用層（見 4.4）。
 - **練習階段的部署【整合】**：L1、L2、L3 在同一台使用者電腦（Windows 或 macOS）。Gateway 聽 `127.0.0.1:8600`。L3 可直接以 Python 執行（`python -m ctxserver.server`、`python -m ctxserver.worker`），或用 Docker Desktop 跑下列 Compose。`storage/` 一定要在本機磁碟。
 - 部署【提案】：Docker Compose 包含 `server`、`worker`、`ollama`（掛 GPU）；server 與 worker 掛載同一個 `storage/` volume 共用 SQLite 檔案（同一台機器，**不可放在網路磁碟**，SQLite 的檔案鎖在網路檔案系統上不可靠）。embedding 模型在 worker 載入；server 查詢時也需要 embedding，**【提案】** server 同樣載入同一模型，或改呼叫 worker 提供的小型 embedding HTTP 端點，由實作者評估記憶體後決定。
 - 設定：單一 `server.yaml`，敏感值（DB 密碼、API key）以環境變數注入。
@@ -606,8 +722,8 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 - OpenTelemetry tracing 為選配。
 
 ## 10. 錯誤處理
-- 工具錯誤一律由 Gateway 正規化為 MCP 錯誤結果：`{code, message, hint}`，含可讀訊息與建議下一步（例如「collection 不存在，請先用 search(modules=["db"])」）。
-- 錯誤碼【提案】：`NOT_FOUND`、`INVALID_ARGUMENT`、`READONLY_VIOLATION`、`SOURCE_UNAVAILABLE`、`TIMEOUT`、`PATH_NOT_ALLOWED`、`MODULE_DISABLED`、`CONFLICT`（`code_edit` 的檔案已被他人修改）、`SYNTAX_ERROR`（`code_edit` 修改後語法不正確，未寫入）。
+- 工具錯誤一律由應用層 pipeline 正規化為 `{code, message, hint}`，再由各 adapter 轉成該傳輸的格式（MCP 錯誤結果、CLI 結束碼、REST HTTP 狀態，見 4.4），含可讀訊息與建議下一步（例如「collection 不存在，請先用 search(modules=["db"])」）。
+- 錯誤碼【提案】：`NOT_FOUND`、`INVALID_ARGUMENT`、`READONLY_VIOLATION`、`SOURCE_UNAVAILABLE`、`TIMEOUT`、`PATH_NOT_ALLOWED`、`MODULE_DISABLED`、`CONFLICT`（`code_edit` 的檔案已被他人修改）、`SYNTAX_ERROR`（`code_edit` 修改後語法不正確，未寫入）、`INTERNAL`（未預期的例外；訊息不含堆疊，堆疊只寫 log）。
 - 外部 DB 連線失敗不影響其他模組。
 - Worker job 失敗重試 3 次（指數退避），之後標記 failed 並保留錯誤。
 
@@ -618,6 +734,14 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 - Gateway：`read` / `browse` 對四種 URI scheme 都能正確分派；未知 scheme 回傳 `NOT_FOUND`。
 - Gateway：`search` 不指定 modules 時，同一個問題能同時回傳 code、docs、db 的結果，且一個模組逾時或失敗時其餘結果照常回傳（並在回應中標示失敗的模組）。
 - Gateway：`/mcp` 只看到 9 個工具；`/state-mcp` 14 個；`/admin-mcp` 27 個【整合】。
+- 應用層與 adapter（4.4）：
+  - ①adapter 一致性：同一組工具與參數經 MCP、CLI（`--local` 與 remote）、REST 呼叫，回傳的 `result` 與錯誤 `code` 完全相同；
+  - ②三種 adapter 的 `tools` 清單在每個 profile 下與 MCP 端點的工具數相同（9／14／27）；
+  - ③呼叫 profile 外的工具，三種 adapter 都回 `NOT_FOUND`；
+  - ④逾時、`max_tokens` 截斷與 log 每次呼叫只發生一次（不因 adapter 重複套用）；
+  - ⑤handler 拋出未預期例外時回 `INTERNAL`，回應不含堆疊；
+  - ⑥依賴檢查：`modules/`、`core/`、`app/` 沒有 import `fastmcp`、`fastapi` 或 CLI 框架；
+  - ⑦REST 關閉時 `/api` 回 404；CLI remote 模式在 Gateway 未執行時結束碼為 3。
 - `code_edit`（每種支援語言都跑一次）：
   - ①`replace_body` 後只有該符號主體改變，檔案其他位元組不變（含 CRLF 換行與非 ASCII 註解）；
   - ②`new_code` 有語法錯誤時回傳 `SYNTAX_ERROR`，檔案內容與修改時間都不變；
@@ -660,7 +784,9 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 mcp-context-server/
 ├─ server.yaml
 ├─ src/ctxserver/
-│  ├─ gateway/     # MCP 入口、middleware、profile、URI router、統一工具、跨模組合併
+│  ├─ app/         # 【4.4】ToolSpec、ToolRegistry、pipeline（middleware）、錯誤正規化
+│  ├─ adapters/    # 【4.4】mcp.py、cli.py、rest.py：只依賴 app/
+│  ├─ gateway/     # profile、URI router、統一工具、跨模組合併
 │  ├─ core/        # uri, retrieval（RRF、rerank）, budget, providers, L4 client
 │  ├─ modules/
 │  │  ├─ db/
@@ -668,7 +794,8 @@ mcp-context-server/
 │  │  ├─ memory/
 │  │  ├─ docs/
 │  │  └─ state/     # 【整合】保存 L2 狀態
-│  ├─ server.py    # 啟動 Gateway
+│  ├─ server.py    # 啟動 Gateway（MCP adapter，選配 REST adapter）
+│  ├─ cli.py       # `python -m ctxserver.cli` 入口
 │  └─ worker.py    # 索引 worker 入口
 ├─ storage/        # L4 StorageManager 實作與 migrations
 ├─ eval/           # 檢索評估語料與腳本
@@ -676,7 +803,7 @@ mcp-context-server/
 ```
 
 ## 13. 建議實作順序【提案】
-1. Core（URI、混合檢索、budget、provider）+ L4 StorageManager + Gateway 骨架（middleware、router、search/read/browse）+ worker 骨架
+1. Core（URI、混合檢索、budget、provider）+ L4 StorageManager + 應用層（ToolRegistry、pipeline）+ Gateway 骨架（router、search/read/browse）+ MCP 與 CLI adapter + worker 骨架。REST adapter 有需要時再加
 2. Docs 模組：最直接驗證 L0/L1/L2 與混合檢索
 3. Code 模組（先做索引與查詢，再做 `code_edit`）
 4. DB 模組
@@ -690,6 +817,7 @@ mcp-context-server/
 - `code_edit` 各語言「主體」節點的對應（如 Python `block`、TypeScript `statement_block`）與 `delete` 時「緊鄰註解」的判定規則。
 - chunk 大小、RRF 參數等檢索超參數（以第 11 節評估結果調整）。
 - 測試框架與 CI 設定。
+- CLI 框架（Typer、Click 或 argparse）與 REST adapter 是否在練習階段實作。
 - 實際使用的本地 LLM 型號（需能穩定輸出 JSON 與中文）。
 - LangGraph 版本由 L2 鎖定；L3、L4 只需維持 checkpoint schema 相容【整合】。
 - MongoDB 抽樣推斷 schema 的取樣數與「欄位出現率」門檻。
