@@ -67,7 +67,7 @@
 
 ## 4. 系統架構
 
-本 MCP server 即整體四層架構中的 **L3（Agent Knowledge）**，所有內部資料透過 **L4 儲存層 v2.0**（`StorageManager`，SQLite + FTS5 + sqlite-vec）存取。**【決定】** L4 規格見 [《L4 規格》](2026-12-20-l4-storage-v2.0.md)。
+本 MCP server 即整體四層架構中的 **L3（Agent Knowledge）**，所有內部資料透過 **L4 儲存層 v2.0**（`StorageManager`，SQLite + FTS5 + sqlite-vec）存取。**【決定】** L4 規格見 [《L4 規格》](2026-12-20-L4-storage-v2.0.md)。
 
 ```
 ┌──────────────┐  MCP (Streamable HTTP / stdio)

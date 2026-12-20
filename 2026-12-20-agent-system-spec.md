@@ -11,7 +11,7 @@
   | 第 1 部 | L1 UI | L1 v1.1，只做了極小的修改 | [2026-12-20-L1-UI-spec-v1.1.md](2026-12-20-L1-UI-spec-v1.1.md) |
   | 第 2 部 | L2 Agent Loop | L2 v1.3，整合修訂為 v1.4 | [2026-12-20-L2-Agent-Loop-spec-v1.4.md](2026-12-20-L2-Agent-Loop-spec-v1.4.md) |
   | 第 3 部 | L3 Agent Knowledge（MCP server） | L3 規格 2026-12-18 版，整合修訂；2026-12-20 新增應用層（第 3 部 4.4） | [2026-12-08-L3 Agent Knowledge.md](<2026-12-08-L3 Agent Knowledge.md>) |
-  | 第 4 部 | L4 儲存層 | 合併 L4 v1.1（擴充版）與 L4 v1.2，成為 v2.0 | [2026-12-20-l4-storage-v2.0.md](2026-12-20-l4-storage-v2.0.md) |
+  | 第 4 部 | L4 儲存層 | 合併 L4 v1.1（擴充版）與 L4 v1.2，成為 v2.0 | [2026-12-20-L4-storage-v2.0.md](2026-12-20-L4-storage-v2.0.md) |
 
   修改規格時，獨立檔案與本文件要一起改；兩者不一致時以本文件為準。
 
