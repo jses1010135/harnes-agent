@@ -1,29 +1,30 @@
-# AI Agent 系統規格書（整合版）
+# AI Agent 系統規格書
 
-- 日期：2026-12-20
-- 版本：v2.0（草稿，待審）
-- 範圍：整個系統。L1 UI、L2 Agent Loop、L3 Agent Knowledge（MCP server）、L4 儲存層。
+- 日期：2026-12-21
+- 版本：v3.0（草稿，待審）。取代 2026-12-20 的各層規格（L1 v1.1、L2 v1.4、L3、L4 v2.0）與其整合版。
+- 範圍：整個系統，分四層：L1 UI、L2 Agent Loop、L3 Agent Knowledge（MCP server）、L4 儲存層（含 L4 Storage Gateway）。
 - 組成：
 
-  | 部 | 內容 | 來源版本 | 獨立檔案（內容相同） |
-  |---|---|---|---|
-  | 第 0 部 | 系統總覽、跨層契約、一致性檢查結果、端到端驗收 | 本次新寫 | 只在本文件 |
-  | 第 1 部 | L1 UI | L1 v1.1，只做了極小的修改 | [2026-12-20-L1-UI-spec-v1.1.md](2026-12-20-L1-UI-spec-v1.1.md) |
-  | 第 2 部 | L2 Agent Loop | L2 v1.3，整合修訂為 v1.4 | [2026-12-20-L2-Agent-Loop-spec-v1.4.md](2026-12-20-L2-Agent-Loop-spec-v1.4.md) |
-  | 第 3 部 | L3 Agent Knowledge（MCP server） | L3 規格 2026-12-18 版，整合修訂；2026-12-20 新增應用層（第 3 部 4.4） | [2026-12-08-L3 Agent Knowledge.md](<2026-12-08-L3 Agent Knowledge.md>) |
-  | 第 4 部 | L4 儲存層 | 合併 L4 v1.1（擴充版）與 L4 v1.2，成為 v2.0 | [2026-12-20-L4-storage-v2.0.md](2026-12-20-L4-storage-v2.0.md) |
+  | 部 | 內容 |
+  |---|---|
+  | 第 0 部 | 系統總覽、連線矩陣、部署、跨層契約、資料歸屬、端到端流程、故障行為 |
+  | 第 1 部 | L1 UI：桌面 App |
+  | 第 2 部 | L2 Agent Loop：loop、子 agent、核准、上限、狀態保存 |
+  | 第 3 部 | L3 Agent Knowledge：MCP server、四個知識模組與 state 模組、索引 worker、CLI |
+  | 第 4 部 | L4 儲存層：資料結構、StorageManager 介面、L4 Storage Gateway |
+  | 第 5 部 | 全系統驗收、待決事項、全系統實作順序 |
 
-  修改規格時，獨立檔案與本文件要一起改；兩者不一致時以本文件為準。
-
-> 標記說明：**【決定】** 是使用者拍板的；**【提案】** 是撰寫者的判斷，可推翻；**【整合】** 是本次合併時為了讓各層彼此一致所做的修改，可推翻。
+> 標記說明：**【決定】** 是使用者拍板的；**【提案】** 是撰寫者的判斷，可推翻。沒有標記的內容是規格本身的描述，或由標記過的決定直接推得。
 >
-> 引用方式：「第 2 部 15.2」指 L2 的第 15.2 節。各部內文寫的「L4 規格」指第 4 部，「L3 規格」指第 3 部，「L2 規格 v1.3」指第 2 部，以此類推。
+> 引用方式：「第 2 部 15.2」指第 2 部的第 15.2 節。各部的節號各自獨立。
+>
+> 名詞：本文件有兩個 gateway。**L3 Gateway** 是 L3 對 L2 的 MCP 入口（第 3 部 4.3）；**L4 Storage Gateway**（簡稱 L4 Gateway）是 L4 對 L3 的 HTTP 入口（第 4 部第 5 節）。
 
 ---
 
 ## 0.1 系統總覽
 
-使用者在桌面 App（L1）下任務。L2 選擇推理方式（loop）並執行。執行時透過 MCP 呼叫 L3 取得程式碼、文件、資料庫與記憶等知識，也透過外部 MCP server（GitHub、Slack 等）做動作。L3 的所有內部資料存在 L4。
+使用者在桌面 App（L1）下任務。L2 選擇推理方式（loop）並執行。執行時透過 MCP 呼叫 L3 取得程式碼、文件、資料庫與記憶等知識，也透過外部 MCP server（GitHub、Slack 等）做動作。L3 的所有內部資料存在 L4，並且只經過 L4 Storage Gateway 存取。
 
 ```mermaid
 flowchart LR
@@ -35,7 +36,10 @@ flowchart LR
         GW["L3 Gateway<br/>127.0.0.1:8600<br/>/mcp · /state-mcp · /admin-mcp"]
         WK["L3 索引 worker"]
       end
-      L4[("L4 StorageManager<br/>（L3 程序內的函式庫）<br/>storage/db/agent_system.db")]
+      subgraph L4P ["L4（一個程序）"]
+        SG["L4 Storage Gateway<br/>127.0.0.1:8650 /v1"]
+        DB[("storage/<br/>SQLite + FTS5 + sqlite-vec<br/>檔案、JSON")]
+      end
       OL["Ollama + 本地 embedding"]
     end
     L1 -- "REST + SSE" --> L2
@@ -44,11 +48,13 @@ flowchart LR
     L2 -- MCP --> EXT["外部 MCP server<br/>GitHub / Slack ..."]
     L2 -- HTTPS --> LLM["雲端 LLM（可換本地）"]
     L2 -. tracing .-> LS["LangSmith"]
-    GW --> L4
-    WK --> L4
+    GW -- "HTTP（StorageClient）" --> SG
+    WK -- "HTTP（StorageClient）" --> SG
+    SG --> DB
     GW -- 唯讀 --> XDB[("公司資料庫<br/>PG / MySQL / Mongo / ES / Neo4j")]
     WK -- 就地讀取 --> REPO["Git repos / 文件資料夾"]
     GW -- "code_edit（核准後）" --> REPO
+    SG -. "只讀：計算已登記檔案的 hash" .-> REPO
     WK --> OL
     GW --> OL
 ```
@@ -57,10 +63,12 @@ flowchart LR
 |---|---|---|---|
 | L1 | 桌面 App：送任務、看進度、核准、停止 | Python、NiceGUI native、httpx | 1 |
 | L2 | Agent 的大腦：loop、子 agent、核准、上限 | Python、LangGraph、FastAPI、MCP client | 1 |
-| L3 | 知識層：code / docs / db / memory 四模組，加上保存 L2 狀態的 state 模組 | Python、FastMCP、tree-sitter、Docling、本地模型 | 2（Gateway server、索引 worker） |
-| L4 | 儲存：SQLite + FTS5 + sqlite-vec、檔案、JSON、RAM 快取 | Python 函式庫 | 0（在 L3 的兩個程序內執行） |
+| L3 | 知識層：code / docs / db / memory 四模組，加上保存 L2 狀態的 state 模組 | Python、FastMCP、tree-sitter、Docling、本地模型 | 2（L3 Gateway、索引 worker），另有需要時才執行的 CLI |
+| L4 | 儲存：SQLite + FTS5 + sqlite-vec、檔案、JSON、快取，以 L4 Storage Gateway 對外 | Python、SQLite、HTTP（JSON） | 1（L4 Storage Gateway） |
 
-**L4 不是一個服務。【整合】** L4 是 `StorageManager` 這個 Python 函式庫，由 L3 的 server 與 worker 各自建立實例，共用同一個 SQLite 檔案。沒有任何程序透過網路呼叫 L4。
+**L4 是一個服務，只給 L3 用。【決定】** L4 Storage Gateway 是唯一開啟 SQLite 檔案與 `storage/` 目錄的程序。L3 的 server、worker 與 CLI 都透過 `StorageClient` 以 HTTP 呼叫它。L1、L2 不連 L4。
+
+**為什麼 L4 要有 gateway。【決定】** 原本 L4 是 L3 程序內的函式庫，L3 的 server 與 worker 各開一份 SQLite 連線，造成三個問題：兩個程序搶同一把寫鎖；兩個程序都必須掛載同一個本機 `storage/`；換語言實作 worker 時，必須重寫 SQLite schema 與交易規則。改成 gateway 後，寫入只有一個程序、L3 不碰儲存檔案、跨程序的契約變成一份 HTTP API。代價是每次存取多一次本機 HTTP 往返，以及「跨多次呼叫的交易」改成 `batch`（第 4 部 5.4）。
 
 ## 0.2 連線矩陣
 
@@ -68,40 +76,42 @@ flowchart LR
 |---|---|---|---|
 | L1 → L2 | ✓ | REST + SSE，`http://127.0.0.1:8700` | 第 1 部【決定】 |
 | L1 → L3、L4、任何 MCP、資料庫 | ✗ | — | 第 1 部【決定】 |
-| L2 → L3 | ✓ | MCP Streamable HTTP：`/mcp`（agent 工具）、`/state-mcp`（狀態與記憶寫入） | 第 2 部【決定】、本部 0.4 |
-| L2 → 外部 MCP server | ✓ | MCP（stdio 或 HTTP），一律需使用者核准 | 第 2 部【決定】 |
-| L2 → L4、任何資料庫或檔案儲存 | ✗ | — | 第 2 部【決定】；L4 v1.2 的 C13 已移除【整合】 |
-| L3 → L4 | ✓ | 程序內呼叫 `StorageManager` | 第 3、4 部 |
+| L2 → L3 | ✓ | MCP Streamable HTTP：`/mcp`（agent 工具）、`/state-mcp`（狀態與記憶寫入） | 第 2 部【決定】、本部 0.4.2 |
+| L2 → 外部 MCP server | ✓ | MCP（stdio 或 HTTP）；工具一律需使用者核准 | 第 2 部【決定】 |
+| L2 → L4、任何資料庫或檔案儲存 | ✗ | — | 第 2 部【決定】 |
+| L3 → L4 | ✓ | HTTP + JSON，`http://127.0.0.1:8650/v1`，只透過 `StorageClient` | 第 4 部第 5 節【決定】 |
 | L3 → 公司資料庫 | ✓ | 唯讀帳號直連（不經 L4） | 第 3 部 7.1 |
 | L3 → repo、文件資料夾 | ✓ | 就地讀取；`editable` repo 可經 `code_edit` 寫入 | 第 3 部 7.2 |
-| L3 → L2 | ✗ | L3 只回應呼叫，不主動連 L2 | — |
+| L4 → repo、文件資料夾 | ✓（只讀） | `detect_changes` 計算已登記外部檔案的 hash；不寫入 | 第 4 部 1.2 |
+| L3 → L2、L4 → L3 | ✗ | 下層只回應呼叫，不主動連上層 | — |
 
 ## 0.3 部署與啟動（練習階段）
 
-- 全部在**同一台使用者電腦**上執行（Windows 或 macOS）。【整合】L3 原本假設部署在公司伺服器，L1、L2 假設在使用者電腦；練習階段統一為本機。L3 可直接以 Python 執行，或用 Docker Desktop 跑第 3 部第 8 節的 Compose。`storage/` 一定要在本機磁碟。
+- 全部在**同一台使用者電腦**上執行（Windows 或 macOS）。L3、L4 可直接以 Python 執行，或用 Docker Desktop 跑第 3 部第 8 節的 Compose。`storage/` 一定要在本機磁碟（SQLite 的檔案鎖在網路檔案系統上不可靠），而且只有 L4 Gateway 會開啟它。
 - 程序與連接埠：
 
   | 程序 | 位址 | 設定檔 |
   |---|---|---|
+  | L4 Storage Gateway | `127.0.0.1:8650`（`/v1`） | `storage.yaml` |
   | L3 Gateway（server） | `127.0.0.1:8600`（MCP 三個端點；選配 REST 在 `/api`） | `server.yaml` |
-  | L3 CLI（開發／管理用，需要時才執行） | 預設連 `127.0.0.1:8600/admin-mcp` | `server.yaml`（同一份） |
   | L3 索引 worker | — | `server.yaml`（同一份） |
+  | L3 CLI（開發／管理用，需要時才執行） | 預設連 `127.0.0.1:8600/admin-mcp` | `server.yaml`（同一份） |
   | Ollama | `127.0.0.1:11434` | — |
   | L2 | `127.0.0.1:8700` | `l2.yaml` |
   | L1 | 視窗 | `settings.json`（使用者設定資料夾） |
-  | L4 | 無（函式庫） | `storage/json/config.json` |
 
-- **啟動順序建議**：Ollama → L3 worker → L3 server → L2 → L1。任何一個先後顛倒都不會當機：
+- **啟動順序建議**：Ollama → L4 Gateway → L3 worker → L3 server → L2 → L1。任何一個先後顛倒都不會當機：
   - L1 連不到 L2 時顯示「無法連線」並每 5 秒重試（第 1 部 11）。
   - L2 連不到 L3 時仍能啟動，但不接受新 run（回 `503`），連上後才執行重啟復原（第 2 部 15.5、16）。
-  - L3 server 與 worker 彼此獨立，只透過 L4 的 jobs 表交換工作（第 3 部 4.2）。
+  - L3 連不到 L4 時仍能啟動：需要 L4 的工具回 `SOURCE_UNAVAILABLE`，worker 每 5 秒重試，L4 恢復後自動接上（第 3 部 4.2、第 4 部 5.7）。
+  - L3 server 與 worker 彼此獨立，只透過 L4 的 jobs 交換工作（第 3 部 4.2）。
 
 ## 0.4 跨層契約總表
 
 ### 0.4.1 L1 ↔ L2
-REST 端點與 SSE 事件全部以**第 2 部第 13 節**為準；L1 的使用方式見第 1 部（對應表在第 1 部第 14 節）。兩份規格在本次檢查中一致。
+REST 端點與 SSE 事件全部以**第 2 部第 13 節**為準；L1 的使用方式見第 1 部。
 
-### 0.4.2 L2 ↔ L3：三個 MCP 端點【整合】
+### 0.4.2 L2 ↔ L3：三個 MCP 端點
 
 L3 Gateway 在同一個程序、同一個 port 開三個端點，**以端點決定能看到哪些工具**（不是權限控管，本版不驗證身分）。L2 只走 MCP；L3 另有 CLI 與選配的 REST adapter 給開發與管理使用，與 MCP 共用同一個應用層與 profile 設定（第 3 部 4.4）：
 
@@ -109,7 +119,7 @@ L3 Gateway 在同一個程序、同一個 port 開三個端點，**以端點決�
 |---|---|---|---|---|
 | `/mcp` | agent | L2 Tool Gateway，轉給 agent 使用 | `search`、`read`、`browse`、`index_status`、`db_query`、`code_symbol`、`code_overview`、`code_edit`、`memory_context` | 9 |
 | `/state-mcp` | state | L2 程式本身（StateStore、Memory Bridge），**agent 看不到** | 12 個 `state_*`（第 3 部 7.6）、`memory_write`、`memory_list` | 14 |
-| `/admin-mcp` | admin | 管理者（例如用 MCP Inspector） | 以上全部，加上 `code_add_repo`、`docs_add`、`index_refresh`、`source_remove` | 27 |
+| `/admin-mcp` | admin | 管理者（例如用 MCP Inspector 或 L3 CLI） | 以上全部，加上 `code_add_repo`、`docs_add`、`index_refresh`、`source_remove` | 27 |
 
 L2 端在 `l2.yaml` 的設定（第 2 部 17）：
 
@@ -120,62 +130,46 @@ mcp_servers:
     url: http://127.0.0.1:8600/mcp
     trusted: true
     hidden_tools: [memory_write, memory_list, "state_*"]   # 第二道保護
-    approval_required_tools: [code_edit]                    # 【整合】唯一會改外部來源的 L3 工具
+    approval_required_tools: [code_edit]                    # 唯一會改外部來源的 L3 工具
 state_store:
   type: l3_mcp
   url: http://127.0.0.1:8600/state-mcp
 ```
 
-- **核准規則【整合】**：L3 的工具原本因為「L3 對外部來源唯讀」而自動執行。L3 加入 `code_edit` 之後已經不是全部唯讀，所以 `code_edit` 在 `dry_run=false` 時要走 L2 的核准流程（第 2 部 9.2），L1 的核准卡片會顯示完整參數，包含 `new_code`。`dry_run=true` 只產生 diff，不需核准。
+- **核准規則**：L3 的工具預設自動執行，唯一例外是 `code_edit`：`dry_run=false` 時會修改 repo 檔案，要走 L2 的核准流程（第 2 部 9.2），L1 的核准卡片會顯示完整參數，包含 `new_code`。`dry_run=true` 只產生 diff，不需核准。
 - **記憶寫入**：只有 L2 的 Memory Bridge 寫記憶（`memory_write`），agent 只讀（`search(modules=["memory"])`、`memory_context`）。
 - **使用者指示**：L2 以 `memory_write(scope="session:{id}", kind="event", metadata={source: "user", run_id, message_kind, ts})` 寫入，以 `memory_list(scope, metadata_filter={"source": "user"})` 讀回。L3 與 L4 保證 `source=user` 的事件不被清除（第 3 部 7.3、第 4 部 4.6）。
 
-### 0.4.3 L3 ↔ L4
-L3 只透過 `StorageManager` 的方法存取資料（第 4 部第 4 節），不直接寫 SQL、不操作虛擬表。L3 的 state 模組每個工具都對應一個 L4 方法（第 3 部 7.6 的表格）。
+### 0.4.3 L3 ↔ L4：Storage Gateway HTTP API
+
+- L3 只透過 `StorageClient` 存取資料（第 4 部 5.7）。`StorageClient` 的方法與 `StorageManager` 的方法同名、同參數（第 4 部第 4 節），底下呼叫 L4 Gateway 的 `POST /v1/call/{method}`。
+- L3 不寫 SQL、不操作虛擬表、不開啟 `storage/` 下的任何檔案。
+- 單一方法呼叫就是一個交易；需要多個寫入一起成功或一起失敗時，用 `batch`（第 4 部 5.4）。L3 worker 每索引完一個檔案，就以一次 `batch` 寫入 item、chunks、edges 與 AST。
+- L3 的 state 模組每個工具都對應一個 L4 方法（第 3 部 7.6 的表格）。`state_commit` 對應 `commit_run_state`，它本身就是單一交易且冪等。
+- bytes（checkpoint、修改前內容、上傳的檔案）與向量在 HTTP 上的編碼見第 4 部 5.3；L3 的 state 工具收到的 base64 可以直接轉交，不必解碼再編碼。
+- 版本：L4 Gateway 的 `GET /v1/health` 回報 `api_version` 與 `embedding_dim`；L3 啟動時檢查主版本相同、`embedding_dim` 與 `server.yaml` 相同，不同就拒絕啟動。
 
 ### 0.4.4 識別碼共用
 
 | 識別碼 | 由誰產生 | 在哪裡出現 |
 |---|---|---|
-| `session_id` | L3（`state_session_create`，UUID） | L1 畫面、L2 REST 路徑、L3 記憶 scope `session:{id}`、L4 `conversations.session_id`、`messages.session_id` |
-| `run_id` | L3（`state_run_create`，UUID） | L1、L2 REST/SSE、L4 `runs` |
+| `session_id` | L4（`create_session`，UUID；L2 經 `state_session_create` 取得） | L1 畫面、L2 REST 路徑、L3 記憶 scope `session:{id}`、L4 `conversations.session_id`、`messages.session_id` |
+| `run_id` | L4（`create_run`，UUID；L2 經 `state_run_create` 取得） | L1、L2 REST/SSE、L4 `runs` |
 | `thread_id` | L2（每個 run 一個 LangGraph thread；切換 loop 時同一 run 換新 thread） | L4 `checkpoints.thread_id` |
 | `checkpoint_id` | LangGraph（可排序的 UUIDv6） | L4 `checkpoints` |
 | `seq` | L4（`commit_run_state` 時在交易內遞增） | SSE 的 `id`、`Last-Event-ID` |
 | `commit_id` | L2（每次 `state_commit` 一個，重試時沿用） | L4 `state_commits`（冪等） |
 | URI（`code://`、`doc://`、`db://`、`mem://`） | L3 | L2 的 Deep Research 引用、L1 顯示、L4 主鍵 |
 | `edit_id` | L3（`code_edit`） | L2 工具結果、L4 `code_edits` |
+| `request_id` | L3 應用層（每次工具呼叫一個） | L3 log；L3 呼叫 L4 時以 `X-Request-Id` 帶入，L4 log 同一個值 |
 
-## 0.5 跨層一致性檢查結果
-
-**結論：原本的四份規格不能直接組成完整系統。** 有 4 個缺口會讓系統無法運作（K1、K4、K6、K7），其餘是名稱或說明不一致。下表的修改都已寫進第 1–4 部，標為【整合】。修改後，四層可以組成完整的後端與資料庫系統。仍未處理的部分見 0.10。
-
-| # | 介面 | 問題 | 嚴重度 | 處理方式（修改位置） |
-|---|---|---|---|---|
-| K1 | L2 ↔ L3 | L2 需要 L3 提供 state 模組、獨立的 `/state-mcp` 端點與 12 個 `state_*` 工具（單一交易、冪等的 `state_commit`）。L3 原本只有 5 個 `checkpoint_*` 工具，沒有 session、run、事件 | **會無法運作** | L3 新增 state 模組（第 3 部 7.6）；原本的 checkpointer 工具與 `ctx_checkpoint` 轉接器移除，由 L2 的 `StateStore.checkpointer()` 取代；L4 新增 `runs`、`run_events`、`state_commits` 表與 State 介面（第 4 部 3.3 (15)–(17)、4.12） |
-| K2 | L2 ↔ L3 | L2 使用 `code_search`、`docs_search`、`db_search_schema`、`memory_search`、`docs_read`、`db_describe` 等舊工具名稱；L3 已改為 Gateway 的 `search` / `read` / `browse` | 會出錯 | 第 2 部 7.4.3、9.1 改用新名稱；第 1 部範例文字同步 |
-| K3 | L2 ↔ L3 | L2 自己寫記憶，並對 agent 隱藏 `memory_write`；L3 卻把它放在 agent 工具裡。L3 的 `memory_write` 沒有 `metadata` 參數，也沒有 L2 需要的 `memory_list`；30 天清除規則可能刪掉使用者指示 | 會出錯 | 第 3 部 7.3：`memory_write` 加 `metadata` 並移到 `/state-mcp`，新增 `memory_list`，`source=user` 永不清除；第 4 部 4.6 新增 `list_messages`，修改 `purge_messages` |
-| K4 | L2 ↔ L3 | L2 假設「L3 對外部來源唯讀」，所以 L3 工具一律自動執行；但 L3 新增了會改 repo 的 `code_edit`，違反 L2 的 G5（有副作用的工具都要核准） | **安全缺口** | 第 2 部 9.1、17 新增 `approval_required_tools: [code_edit]`；第 3 部 2 註明 |
-| K5 | L2 ↔ L3 | L2 要連 `/mcp` 與 `/state-mcp`；L3 只有 profile 概念（以 header 切換），沒有端點對應 | 會出錯 | 第 3 部 4.3 與 `server.yaml` 新增端點 → profile 的對應（本部 0.4.2） |
-| K6 | L3 ↔ L4 | L4 v1.2 的 `checkpoints` 以 `session_id` 為鍵、狀態存成文字 `state_json`，沒有 `thread_id`、`checkpoint_ns`、pending writes，也存不了二進位資料。L2 一個 session 有多個 run，每個 run 是一個 LangGraph thread，這個結構無法支援 | **會無法運作** | 採用 L4 v1.1 擴充版的 LangGraph 相容 schema（第 4 部 3.3 (11)(12)、4.10），移除 v1.2 的 checkpoint 表與 5 個介面 |
-| K7 | L2 ↔ L4 | L4 v1.2 的 C13 允許 L2「直接呼叫 Checkpoint 介面」，與 L2 的決定「L2 不連 L4」衝突；而且 L4 是函式庫，L2 在另一個程序，根本無法直接呼叫 | **衝突** | 移除 C13（第 4 部修訂摘要 M2） |
-| K8 | L3 ↔ L4 | L4 v1.2 新增 `file_asts` 持久化 AST；L3 的設計是不持久化，因為 `code_edit` 必須以最新內容重新解析，序列化的 AST 也無法還原成 tree-sitter 的樹 | 設計不一致 | **`file_asts` 改為必用【決定】**：worker 每解析一個程式檔就存入 AST；`code_edit` 在 hash 相符時直接用它定位節點，不相符時重新解析並更新；修改後語法驗證仍以最新內容重新解析（第 3 部 7.2、第 4 部 3.3 (14)、4.13） |
-| K9 | L3 ↔ L4 | L4 v1.2 沒有 L3 需要的 `checkpoint_writes`、`code_edits`；兩個分支的修訂代號 C11–C13 互相衝突 | 會出錯 | 第 4 部合併為 v2.0，保留兩者，新的修訂代號改用 M1–M6 |
-| K10 | L2 ↔ L4 | L2 的 session 需要 `meta`（`title`、`title_source`），run 需要狀態、用量等欄位，事件需要依 run 遞增的 `seq`。L4 沒有對應的表 | 會出錯 | `conversations` 加 `meta`；新增 `runs`、`run_events`（第 4 部 3.3） |
-| K11 | L2 ↔ L3 | L2 寫「L3 規格 G3（≤ 13 個）」，L3 實際上是 ≤ 10 個 | 文字 | 第 2 部 15.3 更正 |
-| K12 | L1 ↔ L2 | 一致（L1 v1.1 已依 L2 v1.3 更新）。只有範例工具名 `l3.code_search` 是舊名 | 文字 | 第 1 部 9.1 改為 `l3.search` |
-| K13 | 全系統 | L3 假設部署在公司伺服器（Docker + GPU），L1、L2 假設在使用者電腦（Windows / macOS） | 部署 | 練習階段統一本機（0.3、第 3 部 8） |
-| K14 | L2 ↔ L3 | checkpoint 大小上限：L2 為 4 MB，L3 為 10 MB | 相容 | 保持不變：base64 傳輸約多 33%，L3 的 10 MB 足以容納 L2 的 4 MB，寫入說明 |
-| K15 | L2 ↔ L3 ↔ L4 | 記憶 scope `session:{id}` 的 `id` 與 L4 `conversations.session_id` 原本沒有明訂是同一個 | 釐清 | 明訂為同一個 `session_id`（0.4.4）；`user:` / `project:` scope 的事件 `session_id` 為 NULL |
-| K16 | L2 內部 | LangGraph 在節點執行中就會呼叫 saver 的 `put_writes` / `put`，但 L2 要求每個 step 只呼叫一次 `state_commit` | 實作風險 | 第 2 部 15.4 新增說明：saver 先在記憶體暫存，由 `after_step` 一次送出 |
-
-## 0.6 資料歸屬
+## 0.5 資料歸屬
 
 | 資料 | 產生者 | 擁有者（誰能改） | L4 位置 | 保留 |
 |---|---|---|---|---|
 | session（標題、`title_source`） | L2 | L2（經 `/state-mcp`） | `conversations` | 本版不自動清除 |
 | run（狀態、loop、用量、上限、待核准數） | L2 | L2 | `runs` | 同上 |
-| SSE 事件 | L2 | L2（只附加） | `run_events` | 同上（待決，見 0.10） |
+| SSE 事件 | L2 | L2（只附加） | `run_events` | 同上（待決，見第 5 部 5.2） |
 | LangGraph checkpoint 與 pending writes | L2（LangGraph） | L2 | `checkpoints`、`checkpoint_writes` | 到 `state_thread_delete`（放棄 run 時） |
 | 使用者指示 | L1 輸入 → L2 寫入 | L2 | `messages`（`metadata.source=user`） | **永久** |
 | step 摘要、結果摘要 | L2 | L2 | `messages` | 整併後 30 天 |
@@ -184,12 +178,16 @@ L3 只透過 `StorageManager` 的方法存取資料（第 4 部第 4 節），�
 | 程式碼修改紀錄 | L3（`code_edit`） | L3 | `code_edits` | 30 天 |
 | AST（必用） | L3 worker（索引）、L3 server（`code_edit` 後） | L3 | `file_asts` | 隨檔案更新；檔案登記刪除時一併刪除 |
 | 索引工作 | L3 | L3 | `jobs` | 完成後保留紀錄 |
+| 來源清單（以工具新增的 repo、文件集合） | L3 | L3 | JSON `sources` | 到 `source_remove` |
 | 畫面設定 | L1 | L1 | 不在 L4（使用者設定資料夾） | — |
 | L2 設定 | 使用者 | 使用者 | 不在 L4（`l2.yaml`） | — |
+| L3、L4 設定 | 使用者 | 使用者 | 不在 L4 的資料庫（`server.yaml`、`storage.yaml`） | — |
 
-## 0.7 端到端流程
+L4 只保存資料，不決定資料的意義與保留規則：清除（`purge_messages`、`purge_code_edits`）由 L3 依上表呼叫。
 
-### 0.7.1 建立任務到完成
+## 0.6 端到端流程
+
+### 0.6.1 建立任務到完成
 
 ```mermaid
 sequenceDiagram
@@ -197,27 +195,28 @@ sequenceDiagram
     participant L1
     participant L2
     participant L3 as L3 Gateway
-    participant L4 as L4（L3 程序內）
+    participant L4 as L4 Storage Gateway
     U->>L1: 輸入任務、送出
     L1->>L2: POST /sessions/{id}/runs
     L2->>L3: /state-mcp state_run_create
-    L3->>L4: create_run
+    L3->>L4: POST /v1/call/create_run
     L2->>L3: /state-mcp memory_write(source=user)
-    L3->>L4: save_message
+    L3->>L4: POST /v1/call/save_message
     L2-->>L1: 201，L1 開 SSE GET /runs/{id}/events
     loop 每個 step
         L2->>L3: /mcp search / read / code_symbol ...
-        L3->>L4: search_fts + search_vector ...
+        L3->>L4: search_fts + search_vector ...（平行）
         L3-->>L2: 結果（≤ max_tokens）
         L2-->>L1: SSE llm.token / tool.* / progress
         L2->>L3: /state-mcp state_commit(commit_id, run_fields, events, checkpoint, writes)
-        L3->>L4: commit_run_state（單一交易）
-        L4-->>L2: seq 清單
+        L3->>L4: POST /v1/call/commit_run_state（單一交易、冪等）
+        L4-->>L3: seqs
+        L3-->>L2: seqs
     end
     L2-->>L1: SSE run.result、run.status=completed
 ```
 
-### 0.7.2 agent 修改程式碼（需要核准）
+### 0.6.2 agent 修改程式碼（需要核准）
 
 ```mermaid
 sequenceDiagram
@@ -225,103 +224,49 @@ sequenceDiagram
     participant L2
     participant L3 as L3 Gateway
     participant R as repo 檔案
+    participant L4 as L4 Storage Gateway
     L2->>L3: /mcp code_edit(dry_run=true)（免核准）
     L3-->>L2: diff
     L2-->>L1: SSE approval.requested（完整參數）
     L1->>L2: POST /runs/{id}/approvals/{aid} approve
     L2->>L3: /mcp code_edit(dry_run=false, expected_hash)
     L3->>R: 重新解析 → 驗證語法 → 原子寫入
+    L3->>L4: batch：record_code_edit、save_ast、update_file_status、enqueue_job(priority 0)
     L3-->>L2: {edit_id, diff, reindex: queued}
     L2-->>L1: SSE approval.resolved、tool.finished
 ```
 
-agent 不一定要先 `dry_run`；直接呼叫 `dry_run=false` 也會觸發核准。拒絕時檔案不變，agent 收到「使用者拒絕」的工具結果。
+agent 不一定要先 `dry_run`；直接呼叫 `dry_run=false` 也會觸發核准。拒絕時檔案不變，agent 收到「使用者拒絕」的工具結果。repo 檔案已寫入、但寫 L4 失敗時，L3 以修改前內容還原檔案並回 `SOURCE_UNAVAILABLE`，確保「檔案改了就一定有 undo 紀錄」（第 3 部 7.2）。
 
-### 0.7.3 重新打開舊 session
+### 0.6.3 重新打開舊 session
 
 1. L1 `GET /sessions/{id}` → L2 `state_session_get` + `state_run_list(session_id)`。
 2. L1 對每個 run `GET /runs/{id}/events` → L2 從記憶體快取或 `state_events_read` 補送。
 3. L1 `GET /sessions/{id}/messages` → L2 `memory_list(scope="session:{id}", metadata_filter={"source":"user"})`。
 
-## 0.8 故障時各層的行為
+## 0.7 故障時各層的行為
 
 | 故障 | L4 | L3 | L2 | L1 |
 |---|---|---|---|---|
-| SQLite 忙碌（寫鎖） | 等待 `busy_timeout` 5 秒，仍失敗拋 `StorageBusyError` | 工具回 `TIMEOUT` 或 `SOURCE_UNAVAILABLE` | 重試 `state_commit` 3 次，仍失敗 → `paused(state_unavailable)` | 顯示暫停原因 |
-| L3 server 停止 | — | — | 知識工具回錯誤給 agent；state 寫入同上；不接受新 run（`503`） | 狀態列「L3 不可用」，停用「送出」 |
-| L3 worker 停止 | — | 索引停在舊狀態；`index_status` 顯示 job 堆積；檢索照常 | 不受影響 | 不受影響 |
+| L4 寫入佇列滿或寫入逾時 | 回 `STORAGE_BUSY`（503）或 `TIMEOUT`（504）；讀取照常 | 工具回 `SOURCE_UNAVAILABLE` 或 `TIMEOUT`；worker 稍後重試 | 重試 `state_commit` 3 次，仍失敗 → `paused(state_unavailable)` | 顯示暫停原因 |
+| L4 Gateway 停止 | — | 需要 L4 的工具回 `SOURCE_UNAVAILABLE`；`index_status` 顯示 L4 不可用；worker 停止領工作並每 5 秒重試 | 同上：state 寫入失敗 → `paused(state_unavailable)`；不接受新 run | 狀態列「L3 不可用」 |
+| L3 server 停止 | 不受影響 | — | 知識工具回錯誤給 agent；state 寫入同上；不接受新 run（`503`） | 狀態列「L3 不可用」，停用「送出」 |
+| L3 worker 停止 | 不受影響 | 索引停在舊狀態；`index_status` 顯示 job 堆積；檢索照常 | 不受影響 | 不受影響 |
 | 公司某資料庫斷線 | — | 只有該 source 不可用 | agent 收到錯誤 | 時間軸顯示工具錯誤 |
 | Ollama 停止 | — | 摘要 job 失敗重試；embedding 若由 Ollama 提供則檢索降級為只用 BM25【提案】 | 不受影響 | 不受影響 |
 | L2 重啟 | — | — | 執行中的 run 改為 `paused(server_restart)` | 重連後顯示，按繼續 |
 | L1 關閉 | — | — | 任務繼續執行 | 重開後從 L2 讀回 |
 
-## 0.9 系統驗收（端到端）
-
-各部的驗收標準照舊（第 1 部 16、第 2 部 20、第 3 部 11、第 4 部 6）。以下是只有在四層一起跑時才能驗證的項目：
-
-1. **完整流程**：在 L1 送出「找出 `Invoice.total` 被誰呼叫，並說明計算方式」，L2 選 ReAct，呼叫 `l3.search` 與 `l3.code_symbol`，回答中引用 `code://` URI；L4 的 `runs`、`run_events`、`checkpoints` 都有對應資料。
-2. **重開舊 session**：關掉 L1、重啟 L2，再打開該 session，看到完整對話與使用者指示（來自 `memory_list`）。
-3. **L3 中斷與恢復**：執行中停掉 L3 server，run 進入 `paused(state_unavailable)`，L1 顯示 L3 不可用；重啟 L3 後補寫成功，按繼續可以完成，`run_events` 的 `seq` 連續、無重複。
-4. **code_edit 核准**：agent 呼叫 `l3.code_edit`（`dry_run=false`）時 L1 出現核准卡片；拒絕後 repo 檔案不變；核准後檔案改變、`code_edits` 有紀錄、`index_status` 看到 priority 0 的 job。
-5. **state 工具隱藏**：L2 的 agent 工具清單、L1 的工具時間軸都看不到 `state_*`、`memory_write`、`memory_list`。
-6. **只有 L3 碰 L4**：L1、L2 的設定與程式碼中沒有 SQLite 路徑或任何資料庫連線；`storage/` 只被 L3 的兩個程序開啟。
-7. **跨平台**：Windows 與 macOS 上，L3 以 Python 直接執行時，1–6 都通過。
-
-## 0.10 待決事項
-
-| # | 事項 | 建議 |
-|---|---|---|
-| P1 | 是否要讓 agent 直接查詢 AST 節點（`file_asts` 已定為必用，但目前只有 L3 內部使用） | 需要時另外設計查詢工具，並注意 agent 工具數上限 10 |
-| P2 | `run_events`、session、run 的保留期限與刪除方式（第 2 部 24 也列為未決） | 本版不自動清除；之後新增「刪除 session」的 REST 端點與 state 工具 |
-| P3 | L2 的 tool call 與 L3 的 log 如何對應（追查問題用） | L2 呼叫 L3 時帶 `X-Run-Id` header，L3 寫進 log【提案】 |
-| P4 | L4 實作計畫（`docs/superpowers/plans/2026-12-14-l4-storage.md`）是依 v1.1 擴充版寫的，還沒有 v2.0 新增的 `runs`、`run_events`、`state_commits`、`conversations.meta`、`list_messages`、`file_asts` | 定案後補進計畫，再開始實作 |
-| P5 | 練習階段之後若要部署到公司伺服器（L3 共用、L1/L2 在個人電腦） | 需要身分驗證與多使用者，屬下一版 |
-
-## 0.11 全系統實作順序【提案】
-
-L1、L2 都有假的下一層可以先開發（`fake_l2.py`、`InMemoryStateStore`），所以可以平行進行：
-
-| 階段 | L4 | L3 | L2 | L1 |
-|---|---|---|---|---|
-| 1 | v2.0 全部（含 State 介面） | — | StateStore（記憶體版）、Surface、ReAct、REST/SSE | fake_l2、Client、reducer |
-| 2 | — | Core + 應用層（ToolRegistry）+ Gateway（三個端點）+ CLI + **state 模組** + worker 骨架 | 停止／繼續、上限、重啟復原 | 版面、對話、控制列 |
-| 3 | — | Docs 模組 | 換成 `L3McpStateStore`，**第一次整合 L2–L3–L4** | 對接真正的 L2 |
-| 4 | — | Code 模組（含 `code_edit`） | Plan-and-Execute、核准流程（含 `code_edit`） | 核准卡片、儀表板 |
-| 5 | — | DB 模組 | Graph、Router、子 agent | 子 agent、評分面板 |
-| 6 | — | Memory 模組（`memory_list`、整併） | Memory Bridge、Context Manager、內建 Graph | 設定、多語系、打包 |
-| 7 | 全系統驗收（0.9） |||  |
+L2 看不到 L4：對 L2 而言，L4 停止和 L3 的 state 不可用是同一件事，`GET /health` 都回報 state 不可用。
 
 ---
 
 # 第 1 部　L1 UI
 
-> 本部收錄《L1 UI 規格 v1.1》。內文的「L2 v1.3」即第 2 部（已整合修訂為 v1.4，對 L1 的介面不變）。只有標【整合】處有修改。
-
-- 日期：2026-12-20（v1.1 修訂：2026-12-20）
-- 版本：v1.1（草稿，待審）
-- 範圍：只含 L1（桌面 App、對 L2 的 REST/SSE 用戶端、所有畫面）。L2 的行為以《L2 Agent Loop 規格 v1.3》為準，本文件只寫 L1 如何使用 L2 的介面。L1 與 L2 v1.3 的對應見第 14 節。
+- 範圍：L1（桌面 App、對 L2 的 REST/SSE 用戶端、所有畫面）。L2 的行為以第 2 部為準，本部只寫 L1 如何使用 L2 的介面。
 - **L1 只連接 L2。【決定】** L1 不連 L3、L4、任何 MCP server 或資料庫。
 - **L1 不啟動 L2，只連線。【決定】** L2 沒在跑時，L1 顯示「無法連線」並自動重試。
 - 技術選型：**全部 Python**【決定】：Python 3.11+、**NiceGUI native 模式**（pywebview 視窗）【決定】、httpx（REST）、httpx-sse（SSE）、PyInstaller 打包
-
-> 標記說明：**【決定】** 是使用者拍板的；**【提案】** 是撰寫者的判斷，可推翻。
-
-### 修訂摘要（v1.0 → v1.1）
-
-依 L2 v1.3 的決定更新（R1–R9 已在 L2 處理，L1 原本的「退路」改為正式做法）。
-
-| # | 修改 |
-|---|---|
-| F1 | 思考過程改讀 `llm.thinking` 事件；串流文字依 `step_id` 歸組，重連時以 `final=true` 取代（7、10.1） |
-| F2 | 使用者指示改從 `GET /sessions/{id}/messages` 讀回（指示存在 L3 記憶）（7、10.2） |
-| F3 | Graph 參數表單依 `args_schema` 產生、預填 `args_defaults`，`422` 時標出欄位錯誤（5.2） |
-| F4 | session 標題由 L2 的 LLM 產生，右鍵改名呼叫 `PATCH /sessions/{id}`（4） |
-| F5 | 左側欄改用全域 SSE `GET /events`，斷線時才改為輪詢 `GET /sessions`（4、10.1、11） |
-| F6 | 核准作廢以 `approval.resolved(decision=void)` 與 `409` 判斷（8） |
-| F7 | 換 loop 維持「停止 → 繼續時換」（L2 決定不另設端點）（6.2） |
-| F8 | 第 14 節改為「與 L2 v1.3 的對應」；驗收標準新增 20–22 |
-
----
 
 ## 1. 目的與背景
 
@@ -351,11 +296,11 @@ flowchart LR
 
 ### 目標
 - G1 使用者可以建立任務，並即時看到串流回答、計畫、進度、用量、工具呼叫、子 agent、評分。
-- G2 使用者可以在任務執行中**停止、繼續、放棄、修改指示、切換 loop、調整上限**（對應 L2 G2）。
+- G2 使用者可以在任務執行中**停止、繼續、放棄、修改指示、切換 loop、調整上限**（對應第 2 部 G2）。
 - G3 外部工具的核准請求一定看得到，且核准前會看到**工具名稱與完整參數**。
 - G4 儀表板區塊可在設定中逐一開關。【決定】
 - G5 介面可切換**繁體中文 / 英文**。【決定】
-- G6 可在 **Windows 與 macOS** 上執行（與 L2 G6 一致）。
+- G6 可在 **Windows 與 macOS** 上執行（與第 2 部 G6 一致）。
 - G7 L2 斷線、重啟或 L3 不可用時，L1 不當機、不遺失事件，恢復後自動接上。
 
 ### 非目標（這一版不做）
@@ -544,7 +489,7 @@ flowchart LR
 
 ### 9.1 計畫／進度
 - `progress` 事件 `mode=plan` 時：進度條 `current / total` 加上 `label`。
-- `mode=activity` 時：顯示「第 N 輪：呼叫 l3.search」【整合】這類文字，沒有進度條。
+- `mode=activity` 時：顯示「第 N 輪：呼叫 l3.search」這類文字，沒有進度條。
 - 收到 `plan.updated` 時列出計畫每一步，標示已完成、進行中、未開始；總步數改變時閃一下提示「計畫已更新」。
 - Deep Research 的子問題、Reflexion 的「第 k / max_attempts 次嘗試」、Evaluator-Optimizer 的「第 k / max_rounds 輪」都在這裡顯示（來自 `progress` 的 `label`）。
 
@@ -573,7 +518,7 @@ flowchart LR
 ## 10. 事件處理
 
 ### 10.1 SSE 連線
-- 打開一個 session 時，對它最新的 run 開 `GET /runs/{id}/events`。子 run 的事件也在同一條串流裡（L2 13.2）。
+- 打開一個 session 時，對它最新的 run 開 `GET /runs/{id}/events`。子 run 的事件也在同一條串流裡（第 2 部 13.2）。
 - 換到別的 session 時關掉舊串流。
 - 斷線：1、2、4、8 秒…最多 30 秒退避重連，帶 `Last-Event-ID` = 最後收到的 `seq`。【提案】
 - **依 `seq` 去重**：每個 run 記錄最後處理的 `seq`，`seq` ≤ 已處理的事件直接丟掉。
@@ -675,25 +620,7 @@ def reduce(view: RunView, event: Event) -> RunView: ...   # 純函式，不碰�
 - macOS 使用系統的 WKWebView，未簽署的 App 第一次開啟需在「系統設定 → 隱私權與安全性」允許。
 - 關閉視窗只關閉 L1，L2 的任務繼續執行。
 
-## 14. 與 L2 v1.3 的對應
-
-v1.0 提出的 R1–R9 都已在 L2 v1.3 處理（L2 修訂摘要 E1–E9）。L1 的做法如下：
-
-| # | L2 v1.3 的決定 | L1 的做法 |
-|---|---|---|
-| R1 | 思考過程用獨立事件 `llm.thinking`；兩者都帶 `{step_id, text, final}` | 第 7、10.1 節 |
-| R2 | 使用者指示存在 **L3 的記憶**，以 `GET /sessions/{id}/messages` 讀回 | 第 7、10.2 節；寫入失敗時標示（第 7 節） |
-| R3 | Graph 以 Pydantic `args_model` 宣告，`/loops` 回傳 `args_schema`、`args_defaults`；不合法回 `422` | 第 5.2 節 |
-| R4 | 標題由 L2 用 LLM 產生，`PATCH /sessions/{id}` 改名 | 第 4 節 |
-| R5 | `GET /sessions` 附摘要，**並**有全域 SSE `GET /events` | 第 4、10.1、11 節 |
-| R6 | `approval.requested` 含 `approval_id, run_id, tool, server, args`（完整參數） | 第 8 節 |
-| R7 | 作廢時發 `approval.resolved(decision=void)`；之後再送回 `409` | 第 8 節 |
-| R8 | **不新增**換 loop 端點；一律「停止 → resume 帶 loop」 | 第 6.2 節 |
-| R9 | `queued` 停止直接變 `paused(user_stop)` | 第 6 節（`queued` 顯示停止按鈕） |
-
-仍需注意：使用者指示放在 L3 記憶，依賴 L3 提供列出工具並保證不清除這類記錄（L2 v1.3 第 23 節）。L3 尚未提供前，`/messages` 可能回 `503`，L1 依第 10.2 節處理。
-
-## 15. 專案結構【提案】
+## 14. 專案結構【提案】
 
 ```
 agent-ui/
@@ -731,7 +658,7 @@ agent-ui/
    └─ test_client.py     # 對 fake_l2 測 REST 與 SSE 重連
 ```
 
-## 16. 驗收標準
+## 15. 驗收標準
 
 1. **啟動**：L2 沒在跑時 App 能打開並顯示「無法連線」；L2 啟動後 10 秒內自動連上。
 2. **建立任務**：送出後看到串流回答；選 `auto` 時顯示 Router 選的 loop 與理由。
@@ -756,7 +683,7 @@ agent-ui/
 21. **Session 清單即時更新**：另一個 session 的 run 進入待核准時，左側欄在 1 秒內出現 ⚠；中斷全域串流後改為輪詢，狀態仍會更新。
 22. **Graph 參數表單**：三個內建 Graph 都依 `args_schema` 產生表單並預填預設值；填入不合法的值時，對應欄位顯示 L2 回傳的錯誤。
 
-## 17. 建議實作順序【提案】
+## 16. 建議實作順序【提案】
 
 1. `fake_l2.py` + `L2Client` + `EventStream`（含重連與去重）
 2. `RunView` + `reducer` + 用錄好的事件寫測試
@@ -771,7 +698,7 @@ agent-ui/
 11. 連線錯誤處理、狀態列
 12. 對接真正的 L2；PyInstaller 打包 Windows 與 macOS
 
-## 18. 留給實作者決定
+## 17. 留給實作者決定
 - 顏色、字型、圖示的細節。
 - Markdown 與程式碼上色使用 NiceGUI 內建元件或其他套件。
 - log 的格式與存放位置。
@@ -828,63 +755,9 @@ flowchart TD
 
 # 第 2 部　L2 Agent Loop
 
-> 本部收錄《L2 Agent Loop 規格 v1.3》，並整合修訂為 v1.4（見下方「v1.3 → v1.4」）。內文的「L3 規格」即第 3 部，「L1 UI 規格」即第 1 部。
-
-- 日期：2026-12-14（v1.1 修訂：2026-12-20；v1.2 修訂：2026-12-20；v1.3 修訂：2026-12-20）
-- 版本：v1.4（整合修訂，草稿待審）
-- 範圍：只含 L2（agent loop、對 L1 的 REST/SSE 介面、對 L3 與外部 MCP server 的工具呼叫）。L1 UI、L3 MCP server 由其他負責人實作，本文件只寫 L2 對它們的**需求與契約**。
+- 範圍：L2（agent loop、對 L1 的 REST/SSE 介面、對 L3 與外部 MCP server 的工具呼叫、執行狀態的保存方式）。
 - **L2 只連接 L1 與 L3。【決定】** L2 不連接 L4，也不直接連任何資料庫；需要保存的狀態一律透過 L3 的 MCP 工具存取。外部 MCP server 是工具來源，不算一層，L2 仍直接連線。【決定】
 - 技術選型：Python 3.11+、LangGraph、FastAPI（REST + SSE）、MCP Python SDK（client）、LangSmith
-
-> 標記說明：**【決定】** 是使用者拍板的；**【提案】** 是撰寫者的判斷，可推翻。
-
-### 修訂摘要（v1.0 → v1.1）
-
-| # | 修改 |
-|---|---|
-| C1 | 新增三個**內建 Graph 範例**：Reflexion、Evaluator-Optimizer、Deep Research（第 7.4 節）。以 Graph 形式提供，不改動 Surface 與上層架構。【決定】 |
-| C2 | Router 判斷原則加入內建 Graph（第 6 節） |
-| C3 | 新增 `evaluation` 事件（第 13.2 節）、`graphs` 設定區塊（第 17 節）、對應驗收項目（第 20 節） |
-
-### 修訂摘要（v1.1 → v1.2）
-
-| # | 修改 |
-|---|---|
-| D1 | L2 只連接 L1 與 L3，**移除與 L4 的連接**。【決定】 |
-| D2 | L2 的執行狀態（run、事件、checkpoint）改為透過 **L3 提供的 state MCP 工具**存取（第 15 節重寫）。【決定】 |
-| D3 | 新增 `pause_reason=state_unavailable`，以及 L3 不可用時的處理（第 15.5、19 節） |
-| D4 | 外部 MCP server 維持由 L2 直接連線，不視為一層。【決定】 |
-| D5 | 新增附錄 A：L2 整體與每個 loop 的流程圖（Mermaid） |
-
-### 修訂摘要（v1.2 → v1.3）
-
-依《L1 UI 規格 v1.0》第 14 節（R1–R9）補上 L1 需要的介面。
-
-| # | 修改 | 對應 |
-|---|---|---|
-| E1 | 思考過程改用獨立事件 `llm.thinking`，`llm.token` 只帶最終回答（13.2、15.4）。【決定】 | R1 |
-| E2 | 使用者指示記錄在 **L3 的記憶**，新增 `GET /sessions/{id}/messages` 讀回（10.1）。【決定】 | R2 |
-| E3 | Graph 以 Pydantic `args_model` 宣告參數，`GET /loops` 回傳 JSON Schema（7.3）。【決定】 | R3 |
-| E4 | session 標題由 LLM 產生，使用者可改名：`PATCH /sessions/{id}`、`session.updated` 事件（13.1.1）。【決定】 | R4 |
-| E5 | `GET /sessions` 附狀態摘要，**並**新增全域 SSE `GET /events`（13.1.1、13.2.1）。【決定】 | R5 |
-| E6 | 規定 `approval.requested` 的欄位（13.2）。 | R6 |
-| E7 | 核准作廢時發 `approval.resolved(decision=void)`，之後再送核准回 `409`（9.2）。【決定】 | R7 |
-| E8 | **不新增**換 loop 的端點；第一步前要換 loop 一樣走「停止 → resume 帶 loop」（6、13.4）。【決定】 | R8 |
-| E9 | `queued` 可以停止，直接變成 `paused(user_stop)`（3.1）。【決定】 | R9 |
-| E10 | L3 state 模組新增 session 工具，run 記錄加 `pending_approvals`（15）；L3 記憶需提供依 scope 列出的工具（23）。 | E2、E4、E5 |
-
-### 修訂摘要（v1.3 → v1.4，整合修訂）【整合】
-
-與 L3、L4 合併成系統規格時，為了讓各層一致所做的修改（第 0 部 0.5 的檢查項）。
-
-| # | 修改 | 對應 |
-|---|---|---|
-| H1 | Deep Research 與範例改用 L3 Gateway 的 `search` / `read`（7.4.3、9.1） | K2 |
-| H2 | L3 的 `code_edit`（`dry_run=false`）會修改 repo 檔案，改為需要使用者核准（9.1、17、20） | K4 |
-| H3 | L3 的 state 模組、`memory_write` 的 `metadata`、`memory_list` 已由 L3 提供（第 3 部 7.3、7.6），15.2 與 23 改為已確認 | K1、K3 |
-| H4 | 15.3 更正 L3 工具數上限為 ≤ 10；15.4 新增 checkpointer 暫存寫入的說明 | K11、K16 |
-
----
 
 ## 1. 目的與背景
 
@@ -1054,7 +927,7 @@ class StepHooks:
 ### 7.1 ReAct
 流程圖見附錄 A.5。
 - 節點：`agent`（LLM，原生 tool calling）→ `tools`（執行工具）→ 回到 `agent`，直到 LLM 不再呼叫工具。
-- 進度：沒有計畫，顯示「第 N 輪」與目前動作（例如「呼叫 search」【整合】）。【決定】
+- 進度：沒有計畫，顯示「第 N 輪」與目前動作（例如「呼叫 search」）。【決定】
 
 ### 7.2 Plan-and-Execute
 流程圖見附錄 A.6。
@@ -1120,8 +993,8 @@ L2 隨附三個 Graph，放在 `graphs/builtin/`，與使用者自訂的 Graph �
 流程圖見附錄 A.10。
 
 - **scope**：把問題拆成 2–6 個子問題【提案】，寫入 `AgentState.plan`，推送 `plan.updated`。使用者可以在這一步後暫停、修改子問題再繼續（沿用 13.3 的修改機制）。
-- **search**：依子問題呼叫 L3 的 `search`，以 `modules` 指定 `docs`、`code`、`db`、`memory`（可一次多個）【整合】。設定檔若有提供網路搜尋的外部 MCP server，也可以使用（仍需核准）。
-- **read**：對搜尋結果中最相關的項目取細節：`read`（文件、程式碼、DB 結構與查詢語法、記憶都用它）、`code_symbol`、`code_overview`、`db_query`【整合】。已讀過的 URI 記在 `scratch.visited`，不重複讀取。
+- **search**：依子問題呼叫 L3 的 `search`，以 `modules` 指定 `docs`、`code`、`db`、`memory`（可一次多個）。設定檔若有提供網路搜尋的外部 MCP server，也可以使用（仍需核准）。
+- **read**：對搜尋結果中最相關的項目取細節：`read`（文件、程式碼、DB 結構與查詢語法、記憶都用它）、`code_symbol`、`code_overview`、`db_query`。已讀過的 URI 記在 `scratch.visited`，不重複讀取。
 - **gap_check**：一次 LLM 呼叫，判斷這個子問題是否已有足夠證據，輸出 `{answered: bool, missing: str, next_queries: [...]}`。每個子問題最多 3 輪【提案】，達上限就以現有資料作答並註明不足之處。
 - **平行**：Deep Research 作為主 run 執行時，可以把子問題交給子 agent（ReAct）平行處理，同時最多 3 個（沿用第 8 節）。作為子 run 執行時，子 agent 不能再開子 agent，因此改為依序處理。【提案】
 - **synthesize**：寫成 Markdown 報告，結構為「結論 → 各子問題的發現 → 不確定或資料不足之處」。**每個論點都要附上 L3 的 URI**（例如 `code://billing/src/invoice.py#Invoice.total`），報告末尾附來源清單。
@@ -1159,12 +1032,12 @@ L2 隨附三個 Graph，放在 `graphs/builtin/`，與使用者自訂的 Graph �
 ### 9.1 工具來源
 | 來源 | 連線 | 核准 |
 |---|---|---|
-| L3 MCP server | Streamable HTTP 或 stdio | **自動**；唯一例外是 `code_edit` 在 `dry_run=false` 時會修改 repo 檔案，**需要使用者核准**（`approval_required_tools`，見 17）【整合】 |
+| L3 MCP server | Streamable HTTP 或 stdio | **自動**；唯一例外是 `code_edit` 在 `dry_run=false` 時會修改 repo 檔案，**需要使用者核准**（`approval_required_tools`，見 17） |
 | 外部 MCP server（設定檔列出） | Streamable HTTP 或 stdio | **一律要使用者核准**【決定】 |
 | L2 內建（`spawn_subagent`、`wait_subagents`） | — | 自動 |
 
 - 工具名稱一律加上 server 前綴，避免撞名：`l3.search`、`github.create_issue`。
-- **L3 的 `memory_write` 不開放給 agent。** 記憶寫入全部由 L2 自動處理（第 10 節）。agent 以 `search(modules=["memory"])` 與 `memory_context` 讀取記憶。L3 把 `memory_write`、`memory_list` 放在 state 端點，agent 用的 `/mcp` 端點本來就看不到【整合】。
+- **L3 的 `memory_write` 不開放給 agent。** 記憶寫入全部由 L2 自動處理（第 10 節）。agent 以 `search(modules=["memory"])` 與 `memory_context` 讀取記憶。L3 把 `memory_write`、`memory_list` 放在 state 端點，agent 用的 `/mcp` 端點本來就看不到。
 - stdio 型 MCP server 的啟動指令可依作業系統分開設定（`command_windows` / `command_macos`），以符合 G6。
 
 ### 9.2 核准流程
@@ -1188,7 +1061,7 @@ L2 隨附三個 Graph，放在 `graphs/builtin/`，與使用者自訂的 Graph �
 | 每個 step 結束 | `memory_write(kind="event")`，內容為決策或工具結果的摘要（≤ 200 tokens，【提案】以規則產生，不額外呼叫 LLM） |
 | run 結束 | `memory_write(kind="event")`，內容為最終結果摘要 |
 
-- 長期事實的萃取與整併由 L3 負責（依 L3 規格 7.3 的觸發條件），L2 不做。
+- 長期事實的萃取與整併由 L3 負責（依 第 3 部 7.3 的觸發條件），L2 不做。
 - 記憶寫入為**非同步、盡力而為**：失敗只記錄 log 並發 `memory.error` 事件，不阻擋 run。
 - 寫入走背景佇列，不佔用 step 時間，也不計入步數。
 
@@ -1199,10 +1072,10 @@ L1 重新打開舊 session 時，需要看到使用者當初下過的指示。�
 - 寫入時機：建立任務（`message_kind=task`）、修改指示（`edit`）、`resume` 附 `edit_prompt`（`resume`）。
 - 寫入內容：`memory_write(scope="session:{id}", kind="event", content=指示原文, metadata={source: "user", run_id, message_kind, ts})`。指示原文完整保存，不摘要。
 - **重試。【提案】** 一般記憶寫入失敗只記錄；使用者指示因為要給 L1 顯示，失敗時在背景重試 3 次（指數退避），仍失敗發 `memory.error`（`data.user_message_lost=true`）。重試不阻擋 run。
-- **讀回：** `GET /sessions/{id}/messages` → L2 呼叫 L3 的記憶列出工具（第 23 節），篩選 `metadata.source=user`，依 `ts` 排序，回傳 `[{run_id, message_kind, text, ts}]`。
+- **讀回：** `GET /sessions/{id}/messages` → L2 呼叫 L3 的 `memory_list`（第 3 部 7.3），篩選 `metadata.source=user`，依 `ts` 排序，回傳 `[{run_id, message_kind, text, ts}]`。
 - 寫入還在佇列中的指示，L2 也會從記憶體併入回傳結果（依 `run_id` + `ts` 去重），避免剛送出的指示暫時看不到。【提案】
 - L3 不可用時，`GET /sessions/{id}/messages` 回 `503`。
-- 限制：記憶由 L3 管理，若 L3 日後整併或清除 session 範圍的事件，舊指示可能讀不回來。需與 L3 負責人確認 `source=user` 的事件不被清除（第 23 節）。
+- 保留：L3 與 L4 保證 `metadata.source=user` 的事件不被整併或清除（第 3 部 7.3、第 4 部 4.6）。
 
 ## 11. Context 管理
 
@@ -1331,7 +1204,7 @@ L1 重新打開舊 session 時，需要看到使用者當初下過的指示。�
 
 ## 15. 狀態存放：StateStore 介面與對 L3 的需求
 
-L2 只連接 L1 與 L3，因此 L2 的執行狀態**透過 L3 提供的 state MCP 工具**存取。【決定】L2 內部只依賴 `StateStore` 介面，正式實作是 `L3McpStateStore`；L3 背後如何保存（例如存進 L4），L2 不需要知道。L3 由其他負責人實作，**以下是 L2 對 L3 的需求，需與 L3 負責人確認**。
+L2 只連接 L1 與 L3，因此 L2 的執行狀態**透過 L3 提供的 state MCP 工具**存取。【決定】L2 內部只依賴 `StateStore` 介面，正式實作是 `L3McpStateStore`；L3 背後如何保存（實際上存進 L4），L2 不需要知道。
 
 ### 15.1 StateStore 介面（L2 內部）
 
@@ -1359,9 +1232,9 @@ class StateStore(Protocol):
 | `L3McpStateStore` | 正式使用，呼叫 L3 的 state 工具 |
 | `InMemoryStateStore` | 開發與測試用；L3 還沒提供 state 工具前也用它，重啟後狀態會消失 |
 
-### 15.2 需要 L3 提供的 state 工具
+### 15.2 使用的 L3 state 工具
 
-L3 新增 **`state` 模組**（已確認，規格見第 3 部 7.6）【整合】。依 L3 規格的模組化設計（L3 G1：新增模組不需改核心），這個模組只負責保存 L2 的狀態，**不做索引、不參與檢索**。
+L3 的 **`state` 模組**提供以下工具（完整規格見第 3 部 7.6）。這個模組只負責保存 L2 的狀態，**不做索引、不參與檢索**。
 
 | 工具 | 說明 |
 |---|---|
@@ -1387,8 +1260,8 @@ L3 新增 **`state` 模組**（已確認，規格見第 3 部 7.6）【整合】
 | 事件 | `(run_id, seq)` 唯一且遞增，`type, ts, data` |
 | checkpoint | `thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, blob, metadata`；pending writes 依 LangGraph `BaseCheckpointSaver` 的格式 |
 
-### 15.3 對 L3 state 模組的規定
-- **對 agent 隱藏。** state 工具只給 L2 程式使用，不能出現在 agent 的工具清單中。建議 L3 以**獨立的 MCP 端點**提供（例如 `/state-mcp`），這樣 L3 對 agent 的工具數仍符合 L3 規格 G3（≤ 10 個）【整合】。【提案】L2 端也會在 Tool Gateway 把 state 工具列為隱藏，作為第二道保護。
+### 15.3 使用 state 工具的規則
+- **對 agent 隱藏。** state 工具只給 L2 程式使用，不能出現在 agent 的工具清單中。L3 以獨立的 `/state-mcp` 端點提供（第 3 部 4.3），agent 用的 `/mcp` 端點看不到它們，L3 對 agent 的工具數因此維持 ≤ 10 個（第 3 部 G3）。L2 端也會在 Tool Gateway 把 state 工具列為隱藏，作為第二道保護。
 - **checkpoint 以不透明的 blob 傳遞。** L2 用 LangGraph 的 serializer 序列化後以 base64 傳送；L3 只負責保存，不解析內容。
 - **大小上限。** 單一 checkpoint 預設上限 4 MB【提案】。超過時 L2 先觸發 context 壓縮（第 11 節）再寫入；仍超過則 run 暫停並記錄錯誤。
 - **冪等。** `state_commit` 帶 `commit_id`，L3 收到重複的 `commit_id` 時直接回傳原結果，讓 L2 可以安全重試。
@@ -1399,7 +1272,7 @@ L3 新增 **`state` 模組**（已確認，規格見第 3 部 7.6）【整合】
 - `llm.token`、`llm.thinking` 的即時片段（`final=false`）**不寫入** state，只即時推給 SSE；step 結束時各寫入一筆 `final=true` 的彙整事件（該 step 的完整文字）。重連時補送的是彙整後的事件，L1 以 `step_id` 取代未完成的串流文字。【提案】
 - L2 在記憶體中保留每個 run 最近 500 筆事件，SSE 重連時優先從記憶體補送，不夠才呼叫 `state_events_read`。【提案】
 - 目標：`state_commit` 在本機 p95 < 100 ms【提案】，以免拖慢每個 step。
-- **checkpointer 暫存寫入【整合】**：LangGraph 在節點執行中會呼叫 saver 的 `put_writes`，在 superstep 結束時呼叫 `put`。`StateStore.checkpointer()` 回傳的 saver 不直接呼叫 L3，而是先把這些寫入暫存在記憶體，由 `after_step` 的 `state_commit` 一次送出；`get_tuple` / `list` 先查暫存、再查 L3。這樣才能做到「每個 step 只呼叫一次 `state_commit`」。
+- **checkpointer 暫存寫入**：LangGraph 在節點執行中會呼叫 saver 的 `put_writes`，在 superstep 結束時呼叫 `put`。`StateStore.checkpointer()` 回傳的 saver 不直接呼叫 L3，而是先把這些寫入暫存在記憶體，由 `after_step` 的 `state_commit` 一次送出；`get_tuple` / `list` 先查暫存、再查 L3。這樣才能做到「每個 step 只呼叫一次 `state_commit`」。
 
 ### 15.5 L3 不可用時
 - `state_commit` 失敗：重試 3 次（指數退避，帶相同 `commit_id`）。仍失敗時，run 暫停（`pause_reason=state_unavailable`），未寫入的 commit 保留在記憶體佇列，L3 恢復後依序補寫，再讓使用者繼續。
@@ -1432,7 +1305,7 @@ mcp_servers:
     url: http://127.0.0.1:8600/mcp
     trusted: true            # 自動執行，不需核准
     hidden_tools: [memory_write, memory_list, "state_*"]   # state 工具即使出現在知識端點也一律隱藏
-    approval_required_tools: [code_edit]   # 【整合】L3 中唯一會修改外部來源的工具；dry_run=true 時免核准
+    approval_required_tools: [code_edit]   # L3 中唯一會修改外部來源的工具；dry_run=true 時免核准
   github:
     transport: stdio
     command_macos: ["npx", "-y", "@modelcontextprotocol/server-github"]
@@ -1509,7 +1382,7 @@ graphs:                      # 內建 Graph 的預設參數，可被 graph_args 
 28. **Session 清單**：`GET /sessions` 的狀態與待核准數（含子 run）正確；`GET /events` 連線時先收到所有 session 的快照，之後 run 狀態改變時即時收到更新。
 29. **核准作廢**：等待核准時按停止，收到 `approval.resolved(decision=void)`；之後再送該核准回 `409`。
 30. **queued 停止**：`queued` 的 run 按停止直接變 `paused(user_stop)`；以 `resume` 帶新 loop 繼續時不產生交接摘要，可以完成。
-31. **code_edit 核准**【整合】：agent 呼叫 `l3.code_edit`（`dry_run=false`）時出現 `approval.requested`；拒絕後 repo 檔案不變；`dry_run=true` 不需要核准。
+31. **code_edit 核准**：agent 呼叫 `l3.code_edit`（`dry_run=false`）時出現 `approval.requested`；拒絕後 repo 檔案不變；`dry_run=true` 不需要核准。
 
 ## 21. 專案結構【提案】
 
@@ -1548,20 +1421,9 @@ agent-loop/
 8. 子 agent
 9. 內建 Graph：Deep Research（需要子 agent 才能平行）
 10. Memory Bridge + Context Manager
-11. 換成 L3McpStateStore（等 L3 的 state 模組完成）
+11. 換成 L3McpStateStore（L3 的 state 模組完成後；見第 5 部 5.3）
 
-## 23. 對其他層的依賴與待確認事項
-
-| 對象 | 事項 |
-|---|---|
-| L3 | MCP 端點位址與傳輸方式；`memory_context` 需要的 `user_id` / `project` 值；L3 規格中 `memory_write` 的使用者改為 L2 本身（不是 agent） |
-| L3 | **新增 state 模組與獨立的 state MCP 端點**（第 15.2–15.4 節）：工具清單、單一交易的 `state_commit`、冪等、checkpoint 大小上限、效能目標；v1.3 新增 session 工具與 run 的 `pending_approvals` 欄位 |
-| L3 | **記憶**（v1.3）：`memory_write` 接受並保存 `metadata`；提供依 `scope` 與 `kind` 列出記憶的工具（例如 `memory_list(scope, kind, metadata_filter?)`），並與 `memory_write` 一樣**對 agent 隱藏**，供 L2 讀回使用者指示（10.1）；`metadata.source=user` 的事件不可被整併或清除 |
-| L1 | 《L1 UI 規格 v1.0》第 14 節的 R1–R9 已在 v1.3 處理；《L1 UI 規格 v1.1》已依 v1.3 更新 |
-
-【整合】上表三項 L3 事項都已在第 3 部處理：端點與 profile 見第 3 部 4.3；state 模組見 7.6；`memory_write` 的 `metadata`、`memory_list`、`source=user` 不清除見 7.3。
-
-## 24. 留給實作者決定
+## 23. 留給實作者決定
 - Router 與 Plan-and-Execute 的 prompt 細節。
 - 內建 Graph 中 self_check、evaluate、gap_check 的 prompt 與 JSON schema 細節。
 - token 估算方式（各模型的 tokenizer 不同）。
@@ -1781,15 +1643,7 @@ flowchart TD
 
 # 第 3 部　L3 Agent Knowledge（MCP server）
 
-> 本部收錄 L3 MCP server 規格（2026-12-18 版），並整合修訂：新增 state 模組與三個 MCP 端點，`memory_write` 移到 state 端點並新增 `memory_list`。內文的「L4 規格」即第 4 部，「L2」即第 2 部。
-
-- 日期：2026-12-08
-- 狀態：草稿（待審）；2026-12-14 改為建立在 L4 儲存層 v1.1（SQLite）之上；同日新增 L3 Gateway、code/docs 新增來源工具、memory 模組的 LangGraph 相容 checkpointer；2026-12-18 code 模組新增以 AST 精準修改程式碼（`code_edit`）；2026-12-20 併入系統規格書並整合修訂（state 模組、三個端點）；同日新增與傳輸方式無關的應用層（Tool Registry + 共用 middleware），MCP／CLI／REST 都是其上的 adapter（4.4）
-- 範圍：只含 MCP server 本身（不含 agent harness、前端 UI）
-
-> 標記說明：**【決定】** 是使用者在討論中拍板的；**【提案】** 是撰寫者的判斷，可推翻。
-
----
+- 範圍：L3 的 MCP server（L3 Gateway）、索引 worker 與 CLI；不含 agent harness、前端 UI、儲存的實作（見第 4 部）。
 
 ## 1. 目的與背景
 
@@ -1797,7 +1651,7 @@ flowchart TD
 
 1. **DB**：讀取分散在多種資料庫的資料
 2. **Code**：快速索引並查詢大型 codebase（符號、呼叫關係），並能以 AST 精準修改程式碼（以符號為單位，可預覽、可復原）
-3. **Memory**：agent 的長短期記憶。另有 **state 模組**保存 L2 的 session、run、事件與 LangGraph checkpoint（可恢復、可回溯），見 7.6【整合】
+3. **Memory**：agent 的長短期記憶。另有 **state 模組**保存 L2 的 session、run、事件與 LangGraph checkpoint（可恢復、可回溯），見 7.6
 4. **Docs**：讀取多種格式的文件
 
 情境假設：部署在大公司，有大型 codebase、大量多格式文件、資料散在不同種類資料庫。**【決定】**
@@ -1820,7 +1674,7 @@ flowchart TD
 ### 非目標（這一版不做）
 - 權限控管、多租戶、OAuth 驗證。**【決定】**
 - 寫入外部資料庫、修改文件（對這兩類外部來源唯讀）。註：「把新的 repo／文件加入索引」不算修改來源，屬於範圍內（見 7.2、7.4）。
-- 程式碼是唯一可寫入的外部來源：**只限**設定為 `editable: true` 的 repo、只能透過 `code_edit` 以符號為單位修改（見 7.2）。**【決定】** 不做 git commit / push / 開分支，修改留在 working tree 給人以 `git diff` 檢查。`dry_run=false` 的 `code_edit` 須由 L2 先向使用者取得核准（第 2 部 9.1）【整合】。
+- 程式碼是唯一可寫入的外部來源：**只限**設定為 `editable: true` 的 repo、只能透過 `code_edit` 以符號為單位修改（見 7.2）。**【決定】** 不做 git commit / push / 開分支，修改留在 working tree 給人以 `git diff` 檢查。`dry_run=false` 的 `code_edit` 須由 L2 先向使用者取得核准（第 2 部 9.1）。
 - 新建檔案、搬移檔案、以文字行號修改（agent 若需要，用 harness 自己的檔案工具）。
 - Web 管理介面。註：4.4 的 REST adapter 只是把同一組工具以 JSON over HTTP 開出來（預設關閉），不是管理介面。
 - 跨 repo 的編譯器等級精準引用（如 SCIP/LSP）。
@@ -1846,29 +1700,32 @@ flowchart TD
 
 ## 4. 系統架構
 
-本 MCP server 即整體四層架構中的 **L3（Agent Knowledge）**，所有內部資料透過 **L4 儲存層 v2.0**（`StorageManager`，SQLite + FTS5 + sqlite-vec）存取。**【決定】** L4 規格見本文件第 4 部。
+本 MCP server 即整體四層架構中的 **L3（Agent Knowledge）**。所有內部資料都存在 L4，並且只透過 **L4 Storage Gateway**（HTTP，`127.0.0.1:8650`）存取：L3 程式只使用 `StorageClient`（第 4 部 5.7），不開啟 SQLite、不碰 `storage/`。**【決定】**
 
 ```
 ┌──────────────┐  MCP (Streamable HTTP / stdio)
 │ L2 Agent Loop│ ───────────────────────────────┐
 └──────────────┘                                ▼
               ┌──────────────── L3 ─────────────────────────┐
-              │ MCP Server (FastMCP)                        │
+              │ L3 Gateway（MCP server，FastMCP）           │
               │  ├ Module: db ──────────┐ 唯讀直連           │
               │  ├ Module: code         │                    │
               │  ├ Module: memory       │                    │
-              │  └ Module: docs         │                    │
+              │  ├ Module: docs         │                    │
+              │  └ Module: state        │                    │
               │  Core: Retrieval / URI / Budget / Registry   │
               │                                              │
               │ Indexer Worker（獨立程序）                    │
               │  解析 → 切塊 → embedding → 摘要               │
               └───────┬─────────────────┼───────────────────┘
-                      │ StorageManager  │
-              ┌───────▼──────── L4 ─────┼────────┐          │
-              │ SQLite(WAL)+FTS5+vec    │        │          ▼
-              │ Files / JSON / RAM 快取 │        │  公司外部資料庫
-              └─────────────────────────┘        │  PG/MySQL/Mongo/ES/Neo4j
-                                                  
+                      │ StorageClient   │
+                      │ HTTP /v1        │
+              ┌───────▼──── L4 ─────────┼──────┐            ▼
+              │ L4 Storage Gateway      │      │    公司外部資料庫
+              │ SQLite(WAL)+FTS5+vec    │      │    PG/MySQL/Mongo/ES/Neo4j
+              │ Files / JSON / 快取     │      │
+              └─────────────────────────┘      │
+
   外部 Git repos / 文件資料夾：worker 就地讀取，只在 L4 登記路徑（不複製）
   editable repo：server 的 code 模組可經 code_edit 就地寫回（修改紀錄存 L4 code_edits）
 ```
@@ -1880,23 +1737,25 @@ flowchart TD
 | MCP Server | 載入模組、註冊工具、處理請求；透過 L4 讀取索引；DB 模組另以唯讀帳號直連外部資料庫；code 模組可修改 editable repo 的檔案（`code_edit`） |
 | Core | 模組註冊、統一 URI、分層內容（L0/L1/L2）、混合檢索排序（RRF + rerank）、回傳預算、provider 抽象 |
 | Indexer Worker | 透過 L4 的 jobs 介面領取工作，解析來源、產生 embedding 與摘要，透過 L4 寫回 |
-| L4 Storage | SQLite + FTS5（全文）+ sqlite-vec（向量）、檔案登記、JSON、RAM 快取；提供 items / chunks / edges / memory / jobs 介面 |
+| L4 Storage Gateway | 獨立程序（第 4 部）。SQLite + FTS5（全文）+ sqlite-vec（向量）、檔案登記、JSON；以 HTTP 提供 items / chunks / edges / memory / jobs / state 等方法 |
 
 **分工原則**：L4 只提供**原始檢索**（`search_fts`、`search_vector`）與資料存取；**排序策略（RRF、rerank）、摘要、URI 語意都屬於 L3**。L3 不直接寫 SQL、不直接操作 SQLite 虛擬表。
 
 **外部資料庫不經過 L4**：DB 模組查詢的是公司的業務資料庫，由 DB adapter 直連；L4 只存這些資料庫的「結構索引」（collection 的 item 與 chunk）。
 
 ### 4.2 Server 與 Worker 的介面（G5）
-兩者只透過 L4 溝通：
+兩者只透過 L4 Storage Gateway 溝通，彼此不直接連線：
 - Server 需要觸發索引時呼叫 `enqueue_job`（例如 lazy 摘要）。
-- Worker 以 `claim_job` 領取，處理後寫回並 `complete_job` / `fail_job`。
-- 契約 = L4 的 `StorageManager` 介面與 SQLite schema。換語言實作 worker 時，需直接遵守 L4 的 schema 與交易規則（見 L4 規格 5.2）。
+- Worker 以 `claim_job` 領取，處理後寫回並 `complete_job` / `fail_job`。一個檔案的索引結果（item、chunks、edges、AST、檔案狀態）以一次 `batch` 寫入，確保在同一個交易內（第 4 部 5.4）。
+- 契約 = L4 Storage Gateway 的 HTTP API（第 4 部第 5 節）。換語言實作 worker 時只要實作這份 API 的用戶端，不需要知道 SQLite schema 與交易規則。
+- server 與 worker 都不需要存取 `storage/`，可以在不同容器執行；只需要連得到 L4 Gateway，而且看得到與 L4 相同路徑的 repo 與文件。
+- **L4 暫時不可用時**：server 照常啟動與回應，需要 L4 的工具回 `SOURCE_UNAVAILABLE`；worker 停止領工作，每 5 秒重試一次，L4 恢復後自動繼續。L3 不需要重啟。
 
 ### 4.3 L3 Gateway【決定：要有統一 Gateway；內部設計為提案】
 
 Gateway 是 L3 對 L2 的**唯一入口**。各模組不直接對外，而是把工具（ToolSpec）交給 Gateway 註冊進應用層的 ToolRegistry，再由 MCP／CLI／REST adapter 開出去（見 4.4）。
 
-**三個端點【整合】**：Gateway 在同一個程序、同一個 port（預設 `127.0.0.1:8600`）開三個 MCP 端點，以端點決定工具清單：
+**三個端點**：Gateway 在同一個程序、同一個 port（預設 `127.0.0.1:8600`）開三個 MCP 端點，以端點決定工具清單：
 
 | 端點 | profile | 給誰 | 工具數 |
 |---|---|---|---|
@@ -1930,9 +1789,9 @@ L2 Agent Loop
 | 1 | 模組註冊與生命週期 | 讀 `server.yaml`，載入啟用的模組，呼叫其 `startup()` / `shutdown()`；模組啟動失敗時只停用該模組並記錄，不影響 Gateway |
 | 2 | URI Router | `read(uri)`、`browse(uri)` 依 scheme 分派到對應模組 handler；未知 scheme 回傳明確錯誤 |
 | 3 | 跨模組檢索 | `search` 同時呼叫多個模組的 search handler（平行），各取前 N 筆，以 RRF 合併後統一 rerank |
-| 4 | 工具曝光控制（profile） | 依連線的端點（`/mcp`、`/state-mcp`、`/admin-mcp`；stdio 以 `--profile`）決定工具清單【整合】。**這不是權限控管**，只是避免 agent 看到太多工具；本版不驗證身分 |
+| 4 | 工具曝光控制（profile） | 依連線的端點（`/mcp`、`/state-mcp`、`/admin-mcp`；stdio 以 `--profile`）決定工具清單。**這不是權限控管**，只是避免 agent 看到太多工具；本版不驗證身分 |
 | 5 | 共通 middleware | 每次工具呼叫：產生 request id、計時、套用逾時（預設 30 秒）、強制 `max_tokens` 截斷與 `next_cursor`、統一錯誤格式、結構化 log。實作在應用層，所有傳輸 adapter 共用（見 4.4） |
-| 6 | 健康狀態 | `index_status` 彙整各模組狀態、L4 job 統計、外部 DB 連線狀況 |
+| 6 | 健康狀態 | `index_status` 彙整各模組狀態、L4 連線狀態與 job 統計、外部 DB 連線狀況 |
 
 #### 統一工具（Gateway 自己提供）
 
@@ -2022,8 +1881,8 @@ python -m ctxserver.cli call db_query --json '{"source": "erp_pg", "query": "sel
 ```
 
 - 兩種模式：
-  - **remote（預設）**：以 MCP client 連到執行中的 Gateway（`http://127.0.0.1:8600/{endpoint}`，端點依 `--profile` 對應）。不重複載入 embedding 模型，也不和 server 搶 SQLite 寫入。
-  - **`--local`**：在 CLI 程序內直接建立 registry 並 `invoke`，不需要 server 在跑。用於開發、測試與 server 起不來時的除錯；會載入模組與 provider，啟動較慢。Gateway 正在執行時不建議對同一個 `storage/` 執行會寫入的工具。
+  - **remote（預設）**：以 MCP client 連到執行中的 Gateway（`http://127.0.0.1:8600/{endpoint}`，端點依 `--profile` 對應）。不重複載入 embedding 模型與模組。
+  - **`--local`**：在 CLI 程序內直接建立 registry 並 `invoke`，不需要 server 在跑。用於開發、測試與 server 起不來時的除錯；會載入模組與 provider，啟動較慢。資料一樣經 L4 Storage Gateway 存取，L4 沒有啟動時無法使用。
 - `--arg k=v`：值先嘗試以 JSON 解析，失敗就當字串；與 `--json` 擇一。參數一律以 `params` 模型驗證，錯誤回 `INVALID_ARGUMENT`。
 - 輸出：stdout 為 `ToolResult` 的 JSON（`--pretty` 縮排）；錯誤時 JSON 寫到 stderr。
 - 結束碼：`0` 成功、`1` 工具錯誤、`2` 用法錯誤、`3` 連不上 Gateway（remote 模式）。
@@ -2122,7 +1981,7 @@ python -m ctxserver.cli call db_query --json '{"source": "erp_pg", "query": "sel
 
 ## 6. 資料模型
 
-所有資料表由 L4 定義與維護，見 L4 規格第 3.3 節。L3 各模組使用的表：
+所有資料表由 L4 定義與維護，見 第 4 部第 3.3 節。L3 各模組使用的表：
 
 | L4 表 | 用途 | 使用模組 |
 |---|---|---|
@@ -2134,7 +1993,7 @@ python -m ctxserver.cli call db_query --json '{"source": "erp_pg", "query": "sel
 | `messages` | 短期記憶事件 | memory |
 | `memory_facts` | 長期記憶事實（含時效） | memory |
 | `jobs` | server 與 worker 之間的工作佇列 | 全部 |
-| `conversations`、`runs`、`run_events`、`state_commits`、`checkpoints`、`checkpoint_writes` | L2 的 session、run、事件、checkpoint【整合】 | state |
+| `conversations`、`runs`、`run_events`、`state_commits`、`checkpoints`、`checkpoint_writes` | L2 的 session、run、事件、checkpoint | state |
 | `code_edits` | 程式碼修改紀錄（undo） | code |
 | `file_asts` | 每個程式檔的 AST（必用） | code |
 
@@ -2165,7 +2024,7 @@ class Module(Protocol):
 模組在 `server.yaml` 中宣告與設定：
 
 ```yaml
-storage: {root: ./storage, embedding_dim: 1024}   # L4 StorageManager
+storage: {url: http://127.0.0.1:8650/v1, timeout_seconds: 10, embedding_dim: 1024}   # L4 Storage Gateway；embedding_dim 啟動時與 L4 比對
 gateway:
   transport: [http, stdio]              # MCP 的傳輸方式
   adapters:                             # 4.4；MCP adapter 一定啟用
@@ -2175,7 +2034,7 @@ gateway:
   default_max_tokens: 2000
   allowed_roots: [/repos, /data/docs]   # 新增來源時，路徑必須在這些目錄底下
   listen: {host: 127.0.0.1, port: 8600}
-  endpoints: {/mcp: agent, /state-mcp: state, /admin-mcp: admin}   # 【整合】
+  endpoints: {/mcp: agent, /state-mcp: state, /admin-mcp: admin}   # 
   profiles:
     agent:  [search, read, browse, db_query, code_symbol, code_overview, code_edit, memory_context, index_status]
     state:  [state_session_create, state_session_get, state_session_list, state_session_update,
@@ -2204,7 +2063,7 @@ modules:
       - {name: billing, path: /repos/billing, languages: [python, typescript], editable: true}   # editable 預設 false
   memory:
     enabled: true
-  state:                                # 【整合】保存 L2 狀態，不做索引
+  state:                                # 保存 L2 狀態，不做索引
     enabled: true
     max_checkpoint_mb: 10
   docs:
@@ -2339,10 +2198,10 @@ DB 來源只能在 `server.yaml` 設定（含連線密碼，以環境變數注�
 | `calls`、`imports`、`inherits` 關係 | `edges` |
 | 檔案本身與 hash | `file_registry`（`source_type=external`） |
 | 符號完整原始碼（L2） | 不存；以 `items.file_id` + `span` 直接讀 repo 檔案 |
-| 修改前內容、diff（供復原） | `code_edits`（L4 規格 3.3 (13)） |
-| AST 本身 | `file_asts`（L4 規格 3.3 (14)） |
+| 修改前內容、diff（供復原） | `code_edits`（第 4 部 3.3 (13)） |
+| AST 本身 | `file_asts`（第 4 部 3.3 (14)） |
 
-server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + content_hash）保留最近解析過的 tree-sitter 樹物件，避免同一檔案連續修改時重複解析；這只是最佳化，不影響正確性。
+server 另可用程序內的快取（L3 Core 的 LRU，鍵 = 絕對路徑 + content_hash）保留最近解析過的 tree-sitter 樹物件，避免同一檔案連續修改時重複解析；這只是最佳化，不影響正確性。
 
 #### 以 AST 精準修改程式碼【決定：要有；設計細節為提案】
 
@@ -2371,8 +2230,8 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 4. **語法驗證**：重新解析修改後的整個檔案，若出現原本沒有的 `ERROR` 或 `MISSING` 節點，回傳 `SYNTAX_ERROR`（附行號與該段內容），不寫入。
 5. **預覽**：產生 unified diff。`dry_run=true` 時到此為止，只回傳 diff。
 6. **寫入**：寫到同目錄的暫存檔後以 `os.replace` 原子替換。`rename` 涉及多檔時先全部完成第 1–5 步才開始寫；寫入途中失敗則用修改前內容還原已寫入的檔案，不留下改一半的狀態。
-7. **記錄**：每個被修改檔案的修改前內容、前後 hash、diff 寫入 L4 `code_edits`（一次操作共用一個 `edit_id`），供 `undo` 使用；保留 30 天。
-8. **更新 AST 並重新索引**：以第 4 步產生的新樹立即寫入 `file_asts`（新的 hash）；再為每個被修改檔案排入最高優先（priority 0）的索引 job。索引完成前 `search` 可能還看到舊內容；但再次 `code_edit` 不受影響，因為 `file_asts` 已是新版。
+7. **記錄、更新 AST、排入重新索引**：以一次 L4 `batch` 寫入（第 4 部 5.4）：`record_code_edit`（每個被修改檔案的修改前內容、前後 hash、diff，一次操作共用一個 `edit_id`，供 `undo` 使用，保留 30 天）、以第 4 步產生的新樹 `save_ast`（新的 hash）、為每個被修改檔案 `enqueue_job`（最高優先 priority 0 的索引 job）。這個 batch 失敗時（例如 L4 不可用），以修改前內容還原第 6 步寫入的檔案並回 `SOURCE_UNAVAILABLE`，確保「檔案改了就一定有 undo 紀錄」。
+8. **重新索引**：索引完成前 `search` 可能還看到舊內容；但再次 `code_edit` 不受影響，因為 `file_asts` 已是新版。
 
 **回傳**：`{edit_id, diff, files: [{path, before_hash, after_hash}], reindex: "queued", warnings}`；`dry_run` 時沒有 `edit_id`。diff 超過 `max_tokens` 時截斷，並附各檔案的增減行數。
 
@@ -2382,13 +2241,13 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 |---|---|
 | `code_add_repo(name, path, languages?, branch?, editable=false)` | 登記一個新 repo（伺服器上的本地路徑，必須在 `allowed_roots` 內，且為 git repo）。`editable=true` 才允許 `code_edit` 修改此 repo。透過 L4 `register_external_file` 登記檔案（不複製），排入索引 job，立即回傳 `{repo_uri, job_count}`；索引進度以 `index_status` 查看 |
 
-新增的 repo 會寫回 `storage/json/sources.json`（L4 JSON），重啟後保留；`server.yaml` 中的 repo 與以工具新增的 repo 合併使用。
+新增的 repo 以 L4 `save_json("sources", ...)` 保存，重啟後保留；`server.yaml` 中的 repo 與以工具新增的 repo 合併使用。
 
 ### 7.3 Memory 模組
 
 **範圍（scope）**：`session:{id}`、`user:{id}`、`project:{name}`。由呼叫端傳入字串識別，本版不驗證。
 
-**短期記憶**（L4 `messages` 表）：session 內的事件流，例如使用者指示、決策、工具結果摘要。依 session 保留，預設 30 天後清除。**【提案】** 只清除**已整併**、且 `metadata.source` 不是 `user` 的事件；使用者指示（`source=user`）永久保留，供 L1 重開舊 session 時顯示（第 2 部 10.1）【整合】。
+**短期記憶**（L4 `messages` 表）：session 內的事件流，例如使用者指示、決策、工具結果摘要。依 session 保留，預設 30 天後清除。**【提案】** 只清除**已整併**、且 `metadata.source` 不是 `user` 的事件；使用者指示（`source=user`）永久保留，供 L1 重開舊 session 時顯示（第 2 部 10.1）。
 
 **長期記憶**（L4 `memory_facts` 表，借鑑 Graphiti 的時序事實）：陳述、相關實體、`valid_from`、`invalid_at`、來源事件、信心值。事實同時寫入 `items` 與 chunks，與其他模組共用檢索。
 - **整併（consolidation）**：MCP 沒有明確的「session 結束」訊號，因此 **【提案】** 在以下任一條件觸發：同一 session 累積 20 個未整併事件，或該 session 閒置 30 分鐘（worker 定時檢查）。由 LLM 從短期事件抽出事實。
@@ -2399,15 +2258,15 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 
 | 工具 | 說明 |
 |---|---|
-| `memory_write(scope, content, kind="event"\|"fact", metadata?)` | 寫入事件（短期）或明確事實（長期）。`metadata` 為 JSON 物件，原樣保存（L2 用它標記 `source`、`run_id`、`message_kind`、`ts`）。**只在 `/state-mcp`**：記憶寫入由 L2 自動處理，agent 不直接寫【整合】 |
-| `memory_list(scope, kind?, metadata_filter?, after_id?, limit=100)` | 依時間順序列出某 scope 的短期事件；`metadata_filter` 對 metadata 做鍵值相等比對。L2 用來讀回使用者指示。**只在 `/state-mcp`**【整合】 |
+| `memory_write(scope, content, kind="event"\|"fact", metadata?)` | 寫入事件（短期）或明確事實（長期）。`metadata` 為 JSON 物件，原樣保存（L2 用它標記 `source`、`run_id`、`message_kind`、`ts`）。**只在 `/state-mcp`**：記憶寫入由 L2 自動處理，agent 不直接寫 |
+| `memory_list(scope, kind?, metadata_filter?, after_id?, limit=100)` | 依時間順序列出某 scope 的短期事件；`metadata_filter` 對 metadata 做鍵值相等比對。L2 用來讀回使用者指示。**只在 `/state-mcp`** |
 | `memory_context(session_id, user_id?, project?)` | session 開始時呼叫，回傳精簡的「目前已知」摘要（≤ 1,000 tokens） |
 
 記憶檢索使用 Gateway 的 `search(query, modules=["memory"], scope="mem://project:billing", filters={"include_history": false})`；讀取單一事實與其取代歷史用 `read("mem://...")`。
 
 #### Checkpointer
 
-【整合】原本在這裡的 5 個 `checkpoint_*` 工具與 `ctx_checkpoint` 轉接器，已由 **state 模組（7.6）** 取代。L2 的 `StateStore.checkpointer()` 自己實作 LangGraph `BaseCheckpointSaver`，經 `state_commit`、`state_checkpoint_get`、`state_checkpoint_list`、`state_thread_delete` 存取。L4 的 LangGraph 相容 schema 不變。
+L2 的 LangGraph checkpoint 由 **state 模組（7.6）** 保存。L2 的 `StateStore.checkpointer()` 自己實作 LangGraph `BaseCheckpointSaver`，經 `state_commit`、`state_checkpoint_get`、`state_checkpoint_list`、`state_thread_delete` 存取。L4 的 `checkpoints`、`checkpoint_writes` 表與 LangGraph 官方 SQLite checkpointer 的欄位對齊（第 4 部 3.3 (11)(12)）。
 
 ### 7.4 Docs 模組
 
@@ -2429,9 +2288,9 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 |---|---|
 | `docs_add(collection, path?, file_name?, content_base64?)` | 兩種用法擇一：①`path`：登記伺服器上的檔案或資料夾（必須在 `allowed_roots` 內），不複製，之後該資料夾的新增/修改會被增量索引；②`file_name` + `content_base64`：上傳單一檔案（上限 20 MB），透過 L4 `save_file` 存入 `storage/files/docs/`。collection 不存在時自動建立。立即回傳 `{uris, job_count}` |
 
-新增的 collection 同樣寫回 `storage/json/sources.json`。
+新增的 collection 同樣保存在 L4 的 `sources`。
 
-### 7.5 工具總表【整合】
+### 7.5 工具總表
 
 | 提供者 | 工具 | `/mcp`（agent） | `/state-mcp`（state） | `/admin-mcp`（admin） |
 |---|---|:-:|:-:|:-:|
@@ -2454,7 +2313,7 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 
 原本各模組的 `*_search`、`*_read`、`*_browse`、`db_describe` 由 Gateway 的 `search` / `read` / `browse` 取代。
 
-### 7.6 State 模組（保存 L2 執行狀態）【整合：依第 2 部 15.2–15.4 新增】
+### 7.6 State 模組（保存 L2 執行狀態）
 
 **用途**：保存 L2 的 session、run、SSE 事件與 LangGraph checkpoint，讓 L2 不必連 L4 也能在重啟後恢復、讓 L1 斷線後補送事件。這個模組**不做索引、不參與檢索**：沒有 URI scheme，`search`、`read`、`browse` 不會分派到它；工具只出現在 `/state-mcp` 與 `/admin-mcp`。
 
@@ -2479,20 +2338,20 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 - `events[]`：`{type, ts, data}`；`seq` 由 L4 在交易內指定（該 run 目前最大值 + 1），L2 不自己編號。
 - `checkpoint`：`{thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint_b64, metadata}`。
 - `writes[]`：`{thread_id, checkpoint_ns, checkpoint_id, task_id, task_path?, idx, channel, type, value_b64}`；`idx` 正負的覆寫規則依 L4 3.3 (12)。
-- blob 以 base64 傳輸，L3 解碼後以 bytes 交給 L4，**不解讀內容**，L3 不需要安裝 LangGraph。
+- blob 以 base64 傳輸；L3 把它包成 `{"$b64": ...}` 直接轉給 L4（第 4 部 5.3），**不解碼、不解讀內容**，L3 不需要安裝 LangGraph。大小檢查以 base64 長度換算。
 
 **規則**
 - 單一 checkpoint 解碼後 ≤ `max_checkpoint_mb`（預設 10 MB；L2 自己的上限是 4 MB，見第 2 部 15.3），超過回 `INVALID_ARGUMENT`。base64 格式錯誤也回 `INVALID_ARGUMENT`。
-- `state_commit` 中任何一部分失敗，全部不寫入（L4 交易回滾），回傳錯誤讓 L2 帶同一 `commit_id` 重試。
+- `state_commit` 對應 L4 的單一方法 `commit_run_state`，任何一部分失敗，全部不寫入（L4 交易回滾），回傳錯誤讓 L2 帶同一 `commit_id` 重試。
 - `run_id` 不存在回 `NOT_FOUND`。
 - 效能目標：`state_commit` 本機 p95 < 100 ms（第 2 部 15.4）。
-- 保留：本版不自動清除 session、run、事件（第 0 部 0.10 P2）。
+- 保留：本版不自動清除 session、run、事件（第 5 部 5.2 P2）。
 
 ## 8. 傳輸與部署
 
 - 傳輸：Streamable HTTP（集中部署）與 stdio（本機開發）都支援。另有 CLI（`python -m ctxserver.cli`）與選配的 REST（`/api`，同一個 port），兩者與 MCP 共用同一個應用層（見 4.4）。
-- **練習階段的部署【整合】**：L1、L2、L3 在同一台使用者電腦（Windows 或 macOS）。Gateway 聽 `127.0.0.1:8600`。L3 可直接以 Python 執行（`python -m ctxserver.server`、`python -m ctxserver.worker`），或用 Docker Desktop 跑下列 Compose。`storage/` 一定要在本機磁碟。
-- 部署【提案】：Docker Compose 包含 `server`、`worker`、`ollama`（掛 GPU）；server 與 worker 掛載同一個 `storage/` volume 共用 SQLite 檔案（同一台機器，**不可放在網路磁碟**，SQLite 的檔案鎖在網路檔案系統上不可靠）。embedding 模型在 worker 載入；server 查詢時也需要 embedding，**【提案】** server 同樣載入同一模型，或改呼叫 worker 提供的小型 embedding HTTP 端點，由實作者評估記憶體後決定。
+- **練習階段的部署**：L1、L2、L3、L4 在同一台使用者電腦（Windows 或 macOS）。L3 Gateway 聽 `127.0.0.1:8600`，L4 Storage Gateway 聽 `127.0.0.1:8650`。L3 可直接以 Python 執行（`python -m ctxserver.server`、`python -m ctxserver.worker`），或用 Docker Desktop 跑下列 Compose。L3 的程序不需要存取 `storage/`。
+- 部署【提案】：Docker Compose 包含 `storage`（L4 Gateway，見第 4 部）、`server`、`worker`、`ollama`（掛 GPU）。只有 `storage` 掛載 `storage/` volume（必須在本機磁碟）；`server`、`worker` 以 `http://storage:8650/v1` 連 L4。repo 與文件資料夾要以相同路徑掛載到 `storage`、`server`、`worker` 三個容器（L4 的 `detect_changes` 要讀檔案算 hash）。embedding 模型在 worker 載入；server 查詢時也需要 embedding，**【提案】** server 同樣載入同一模型，或改呼叫 worker 提供的小型 embedding HTTP 端點，由實作者評估記憶體後決定。
 - 設定：單一 `server.yaml`，敏感值（DB 密碼、API key）以環境變數注入。
 
 ## 9. 可觀測性
@@ -2504,6 +2363,7 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 - 工具錯誤一律由應用層 pipeline 正規化為 `{code, message, hint}`，再由各 adapter 轉成該傳輸的格式（MCP 錯誤結果、CLI 結束碼、REST HTTP 狀態，見 4.4），含可讀訊息與建議下一步（例如「collection 不存在，請先用 search(modules=["db"])」）。
 - 錯誤碼【提案】：`NOT_FOUND`、`INVALID_ARGUMENT`、`READONLY_VIOLATION`、`SOURCE_UNAVAILABLE`、`TIMEOUT`、`PATH_NOT_ALLOWED`、`MODULE_DISABLED`、`CONFLICT`（`code_edit` 的檔案已被他人修改）、`SYNTAX_ERROR`（`code_edit` 修改後語法不正確，未寫入）、`INTERNAL`（未預期的例外；訊息不含堆疊，堆疊只寫 log）。
 - 外部 DB 連線失敗不影響其他模組。
+- L4 Storage Gateway 連不上、或回 `STORAGE_BUSY` / `TIMEOUT` 並經 `StorageClient` 自動重試後仍失敗時，工具回 `SOURCE_UNAVAILABLE`（hint：請確認 L4 Storage Gateway 已啟動）。L4 錯誤碼的完整對應見第 4 部 5.6。
 - Worker job 失敗重試 3 次（指數退避），之後標記 failed 並保留錯誤。
 
 ## 11. 驗收與評估
@@ -2512,7 +2372,7 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 - 四模組可在設定檔中各自開關，關閉的模組其專屬工具不出現，且 `search` / `browse` 不再回傳該模組的結果。
 - Gateway：`read` / `browse` 對四種 URI scheme 都能正確分派；未知 scheme 回傳 `NOT_FOUND`。
 - Gateway：`search` 不指定 modules 時，同一個問題能同時回傳 code、docs、db 的結果，且一個模組逾時或失敗時其餘結果照常回傳（並在回應中標示失敗的模組）。
-- Gateway：`/mcp` 只看到 9 個工具；`/state-mcp` 14 個；`/admin-mcp` 27 個【整合】。
+- Gateway：`/mcp` 只看到 9 個工具；`/state-mcp` 14 個；`/admin-mcp` 27 個。
 - 應用層與 adapter（4.4）：
   - ①adapter 一致性：同一組工具與參數經 MCP、CLI（`--local` 與 remote）、REST 呼叫，回傳的 `result` 與錯誤 `code` 完全相同；
   - ②三種 adapter 的 `tools` 清單在每個 profile 下與 MCP 端點的工具數相同（9／14／27）；
@@ -2533,7 +2393,7 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
   - ⑨修改後該檔案的索引 job 以 priority 0 排入，完成後 `search` 找得到新內容；
   - ⑩【AST】修改後 `file_asts.content_hash` 立即等於新檔案的 hash；把 `file_asts` 竄改成錯誤的節點位置但保留舊 hash、再從外部改檔，`code_edit` 仍改到正確位置（證明過期 AST 不被使用）。
 - AST 儲存：索引一個 repo 後，每個支援語言的檔案在 `file_asts` 都有一筆、hash 與檔案相符；故意放一個語法錯誤的檔案，`index_status` 會列出它；未變動的檔案重新索引時不重新解析。
-- State 模組【整合】（以第 2 部的 `L3McpStateStore` 執行）：
+- State 模組（以第 2 部的 `L3McpStateStore` 執行）：
   - ①`state_commit` 以同一 `commit_id` 送兩次，事件只寫入一次，兩次回傳相同 `seqs`；
   - ②`state_commit` 中途失敗（模擬 L4 例外）時，run 欄位、事件、checkpoint 都沒有寫入；
   - ③`seq` 在每個 run 內從 1 開始連續遞增；
@@ -2547,6 +2407,9 @@ server 另可用 L4 RAM 快取（`cache_get_or_set`，鍵 = 絕對路徑 + conte
 - 同一個自然語言問題，`search(modules=["db"])` 能跨關聯式與 NoSQL 來源找出相關 collection。
 - 在沒有 GPU、`summarize: off` 的設定下，系統仍能完整索引並搜尋。
 - 所有工具回傳不超過 `max_tokens`。
+- L4 中斷：停掉 L4 Storage Gateway 時，需要 L4 的工具都回 `SOURCE_UNAVAILABLE`，server 與 worker 不當機；L4 恢復後不需重啟 L3 即恢復正常，worker 繼續領工作。
+- 索引原子性：worker 寫入某個檔案的 batch 中途失敗時，該檔案的 item、chunks、edges、AST 維持舊版，不會只更新一部分。
+- 只透過 L4：L3 的程式碼與設定中沒有 SQLite 路徑或 `storage/` 路徑，只有 L4 Gateway 的 URL。
 
 ### 檢索品質評估【提案】
 - 準備一個中型開源 repo + 一組文件 + 一個範例 DB 作為測試語料。
@@ -2566,29 +2429,28 @@ mcp-context-server/
 │  ├─ app/         # 【4.4】ToolSpec、ToolRegistry、pipeline（middleware）、錯誤正規化
 │  ├─ adapters/    # 【4.4】mcp.py、cli.py、rest.py：只依賴 app/
 │  ├─ gateway/     # profile、URI router、統一工具、跨模組合併
-│  ├─ core/        # uri, retrieval（RRF、rerank）, budget, providers, L4 client
+│  ├─ core/        # uri, retrieval（RRF、rerank）, budget, providers, 程序內快取, StorageClient 的建立與錯誤對應
 │  ├─ modules/
 │  │  ├─ db/
 │  │  ├─ code/
 │  │  ├─ memory/
 │  │  ├─ docs/
-│  │  └─ state/     # 【整合】保存 L2 狀態
+│  │  └─ state/     # 保存 L2 狀態
 │  ├─ server.py    # 啟動 Gateway（MCP adapter，選配 REST adapter）
 │  ├─ cli.py       # `python -m ctxserver.cli` 入口
 │  └─ worker.py    # 索引 worker 入口
-├─ storage/        # L4 StorageManager 實作與 migrations
 ├─ eval/           # 檢索評估語料與腳本
 └─ tests/
 ```
 
 ## 13. 建議實作順序【提案】
-1. Core（URI、混合檢索、budget、provider）+ L4 StorageManager + 應用層（ToolRegistry、pipeline）+ Gateway 骨架（router、search/read/browse）+ MCP 與 CLI adapter + worker 骨架。REST adapter 有需要時再加
+1. Core（URI、混合檢索、budget、provider）+ 接上 L4（開發時先用 `LocalStorageClient`，L4 Gateway 完成後改用 `StorageClient`）+ 應用層（ToolRegistry、pipeline）+ Gateway 骨架（router、search/read/browse）+ MCP 與 CLI adapter + worker 骨架。REST adapter 有需要時再加
 2. Docs 模組：最直接驗證 L0/L1/L2 與混合檢索
 3. Code 模組（先做索引與查詢，再做 `code_edit`）
 4. DB 模組
 5. Memory 模組：依賴最多 LLM 判斷，放最後
 
-【整合】state 模組不依賴其他模組，應在第 1 步完成後**最先**做（L2 要靠它保存狀態）；全系統順序見第 0 部 0.11。
+state 模組不依賴其他模組，應在第 1 步完成後**最先**做（L2 要靠它保存狀態）；全系統順序見第 5 部 5.3。
 
 ## 14. 留給實作者決定
 - embedding 在 server 端的提供方式（見第 8 節）。
@@ -2598,83 +2460,67 @@ mcp-context-server/
 - 測試框架與 CI 設定。
 - CLI 框架（Typer、Click 或 argparse）與 REST adapter 是否在練習階段實作。
 - 實際使用的本地 LLM 型號（需能穩定輸出 JSON 與中文）。
-- LangGraph 版本由 L2 鎖定；L3、L4 只需維持 checkpoint schema 相容【整合】。
+- LangGraph 版本由 L2 鎖定；L3、L4 只需維持 checkpoint schema 相容。
 - MongoDB 抽樣推斷 schema 的取樣數與「欄位出現率」門檻。
 - 各 adapter 的整合測試環境（建議以 Docker Compose 起各資料庫的測試容器）。
 
 ---
 
-# 第 4 部　L4 儲存層（Storage Layer）
+# 第 4 部　L4 儲存層（Storage Layer）與 L4 Storage Gateway
 
-> 本部為 L4 v2.0：合併 L4 v1.1（擴充版，含 LangGraph checkpoint 與 code_edits）與使用者提供的 L4 v1.2（含 file_asts、session 版 checkpoint），並新增 L2 狀態用的表。合併時的取捨見「v1.1 擴充版 + v1.2 → v2.0」。
-
-**版本**：v2.0（2026-12-20，合併 v1.1 擴充版與 v1.2）
-**負責模組**：L4 Storage
-**技術選型**：Python 3.11+、SQLite 3.35+（WAL + **FTS5** + **sqlite-vec**）、本地檔案系統、JSON、Python 記憶體快取（RAM）
-
----
-
-## 0. 修訂摘要（v1.0 → v1.1）
-
-v1.1 的目的是讓 L4 能支援 L3 MCP server（code / docs / memory / db 四個模組）的需求：**檢索**（全文 + 向量）、**關係查詢**、**大量外部檔案**、**多程序存取**。仍維持 SQLite，不引入其他資料庫。所有 v1.0 介面保留，向下相容。
-
-| # | 修改 | 原因 |
-|---|---|---|
-| C1 | SQLite 加載 **FTS5**（全文/BM25）與 **sqlite-vec**（向量 KNN） | L3 四個模組共用「全文 + 向量」混合檢索，v1.0 沒有檢索能力 |
-| C2 | 新增 `items`、`chunks`、`edges`、`contents` 表與對應介面 | L3 需要統一的「可取用物件（URI）」、檢索單位與關係圖（code 呼叫圖、文件結構、記憶取代關係） |
-| C3 | `file_registry` 支援**外部登記**（不複製檔案）與 `content_hash` | 大型 codebase 與文件庫複製進 `storage/files/` 不可行；增量索引需要比對內容雜湊 |
-| C4 | `messages` 擴充為**短期記憶事件表**（scope、kind、consolidated） | L3 memory 模組需要依範圍查詢，並追蹤哪些事件已整併為長期記憶 |
-| C5 | 新增 `memory_facts` 表（含時效欄位） | 長期記憶需要「事實」與「失效時間」，而不只是對話原文 |
-| C6 | 新增 `jobs` 工作佇列表與介面 | L3 的 MCP server 與索引 worker 是兩個程序，透過 L4 交換工作 |
-| C7 | 圖結構從 JSON 改存 SQLite `edges` 表；JSON 只放設定與快照 | 數十萬條邊存 JSON 無法查詢、無法增量更新 |
-| C8 | RAM 明確定位為**純快取**（每程序各自一份） | 短期記憶需跨程序共享、重啟不遺失，不能只放 RAM |
-| C9 | `execute_query` 限定只能**唯讀查詢 L4 自己的 SQLite** | 釐清：L3 DB 模組查詢的是公司外部資料庫，由 L3 自行連線，不經過 L4 |
-| C10 | 新增交易、schema 版本遷移、並發設定等非功能需求 | 多程序同時讀寫 SQLite 的穩定性 |
-| C11 | 新增 `checkpoints`、`checkpoint_writes` 表與 Checkpoint 介面（2026-12-14 追加） | 保存 agent 執行狀態以便恢復與回溯，schema 對齊 LangGraph 的 checkpointer |
-| C12 | 新增 `code_edits` 表與 Code Edit 介面（2026-12-18 追加） | L3 code 模組以 AST 修改 repo 檔案，需保存修改前內容與 diff 以便復原（undo） |
-
-### v1.1 擴充版 + v1.2 → v2.0（整合修訂）【整合】
-
-v1.1 之後出現兩個分支：v1.1 擴充版（C11 LangGraph 相容 checkpoint、C12 code_edits）與 v1.2（file_asts、以 session 為鍵的 checkpoint、L2 可直接存取 L4）。兩邊的修訂代號 C11–C13 互相衝突，因此 v2.0 的修改改用 M 編號。
-
-| # | 修改 | 原因 |
-|---|---|---|
-| M1 | 採用 v1.1 擴充版的 LangGraph 相容 `checkpoints`、`checkpoint_writes`（3.3 (11)(12)、4.10），**取代** v1.2 以 `session_id` + `state_json` 為鍵的 `checkpoints` 與其 5 個介面 | L2 一個 session 有多個 run，每個 run 是一個 LangGraph thread（切換 loop 時還會換 thread），而且需要 pending writes 與二進位 blob。v1.2 的結構無法對應 |
-| M2 | 移除 v1.2 的 C13「L2 可直接呼叫 L4 的 Checkpoint 介面」 | L2 規格決定 L2 不連 L4；L4 是 L3 程序內的函式庫，沒有網路介面 |
-| M3 | 保留 v1.2 的 `file_asts`（3.3 (14)、4.13），**必用**【決定】，並新增 `list_ast_errors` | L3 每次解析程式檔都存入 AST，用於 `code_edit` 定位、增量索引、語法錯誤清單與離線分析；以 `content_hash` 判斷是否過期 |
-| M4 | `conversations` 加 `meta` 欄；新增 `runs`、`run_events`、`state_commits`（3.3 (15)–(17)）與 State 介面（4.12） | 保存 L2 的 session、run、事件；`state_commit` 必須是單一交易且冪等 |
-| M5 | 新增 `list_messages`；`purge_messages` 不清除 `metadata.source=user` 的事件（4.6） | L2 從記憶讀回使用者指示，且這些指示不可被清除 |
-| M6 | 驗收新增 17–20 | 對應 M3–M5 |
+- 範圍：L4 的資料結構、`StorageManager` 的方法、對 L3 提供服務的 L4 Storage Gateway（HTTP）、L3 使用的 `StorageClient`。
+- **L4 是獨立程序，只給 L3 用。【決定】** L4 Storage Gateway 是唯一開啟 SQLite 與 `storage/` 的程序；L1、L2 不連 L4。
+- 技術選型：Python 3.11+、SQLite 3.35+（WAL + **FTS5** + **sqlite-vec**）、本地檔案系統、JSON、記憶體快取；HTTP 服務用 FastAPI + uvicorn【提案】，`StorageClient` 用 httpx【提案】。
 
 ---
 
 ## 1. 系統概述
 
-### 1.1 開發目的
-定義 L4 儲存層的架構、資料結構與對外介面。L4 承接 L3 的所有**內部資料**存取請求，提供持久化、檢索與快取服務，使 L3 無需關注檔案路徑、SQL 語法與索引細節。
+### 1.1 目的
+定義 L4 的資料結構與對外介面。L4 承接 L3 的所有**內部資料**存取，提供持久化、檢索、工作佇列與狀態保存，使 L3 不必關心檔案路徑、SQL 語法、索引細節與交易規則。
 
 ### 1.2 系統邊界與定位
 
 ```mermaid
 flowchart LR
-    L1[L1: UI] <-->|REST API| L2[L2: Agent Loop]
-    L2 <-->|MCP 工具| L3[L3: Agent Knowledge\nMCP server + 索引 worker\nmem. / code / Doc / DB]
-    L3 <-->|L4 Storage Interface| L4
-    L3 -.->|唯讀連線（不經 L4）| EXT[(公司外部資料庫\nPG / MySQL / Mongo / ES / Neo4j ...)]
+    L1[L1: UI] <-->|REST + SSE| L2[L2: Agent Loop]
+    L2 <-->|MCP 工具| L3S[L3 Gateway]
+    subgraph L3 [L3: Agent Knowledge]
+        L3S
+        L3W[L3 索引 worker]
+        L3C[L3 CLI]
+    end
+    L3S -->|"HTTP /v1（StorageClient）"| GW
+    L3W -->|"HTTP /v1（StorageClient）"| GW
+    L3C -->|"HTTP /v1（StorageClient）"| GW
+    L3S -.->|唯讀連線（不經 L4）| EXT[(公司外部資料庫)]
 
-    subgraph L4 [L4: Storage Layer]
-        direction TB
-        DB[(SQLite\n+ FTS5 + sqlite-vec)]
-        FILE[Local Files]
-        JSON[JSON Files]
-        RAM[RAM Cache]
+    subgraph L4 [L4: 一個程序]
+        GW[L4 Storage Gateway<br/>127.0.0.1:8650]
+        SM[StorageManager]
+        GW --> SM
+        SM --> DB[(SQLite<br/>+ FTS5 + sqlite-vec)]
+        SM --> FILE[Local Files]
+        SM --> JSON[JSON Files]
+        SM --> RAM[記憶體快取]
     end
 ```
 
-- L4 只與 L3 交換資料，不直接對接 L1、L2。**L4 是 Python 函式庫**（`StorageManager`），在 L3 的 server 與 worker 程序內被呼叫，沒有網路介面；L2 的狀態經 L3 的 state 端點寫入【M2】。
-- **L4 的使用者是兩個程序**：L3 的 MCP server（以讀取為主）與 L3 的索引 worker（以寫入為主）。兩者各自建立 `StorageManager`，共用同一個 SQLite 檔案。
-- **L4 不管理公司外部資料庫。** L3 DB 模組直接以唯讀帳號連線外部資料庫；L4 只儲存這些資料庫的「結構索引」（表/collection 的描述、欄位、範例），不儲存其業務資料。
-- **L4 不寫入外部檔案。** 修改 repo 原始檔是 L3 code 模組的職責；L4 只保存修改紀錄與修改前內容（`code_edits`）。程式碼的 AST 存在 `file_asts`（每檔一筆、zlib 壓縮），萃取結果（符號、chunk、關係）另外存在 `items`、`chunks`、`edges`。
+- **L4 只與 L3 交換資料。** L3 的 server、worker、CLI 都以 `StorageClient` 經 HTTP 呼叫 L4 Gateway（第 5 節）；L1、L2 不連 L4。L2 的狀態經 L3 的 `/state-mcp` 端點寫入（第 3 部 7.6）。
+- **L4 Gateway 是唯一開啟儲存的程序。** 它以 `StorageManager` 操作 SQLite、檔案、JSON；啟動時在 `storage/` 取得獨佔鎖（`storage/.gateway.lock`），第二個 Gateway 或程序內的 `LocalStorageClient` 不能同時開啟同一個 `storage/`。
+- **L4 不管理公司外部資料庫。** L3 的 DB 模組直接以唯讀帳號連線；L4 只儲存這些資料庫的「結構索引」（表／collection 的描述、欄位、範例），不儲存業務資料。
+- **L4 不寫入外部檔案。** 修改 repo 原始檔是 L3 code 模組的職責；L4 只保存修改紀錄與修改前內容（`code_edits`）。L4 會**讀取**已登記的外部檔案（`detect_changes` 計算 hash），所以 L4 Gateway 必須看得到與 L3 相同的路徑。
+- **L4 不解讀內容的意義。** URI、L0/L1 摘要、checkpoint 內容、AST 格式都由上層決定；L4 只負責保存、索引與依規則查詢。
+
+### 1.3 考慮過的做法
+
+| 做法 | 內容 | 取捨 |
+|---|---|---|
+| A 程序內函式庫 | L3 的 server、worker 各自建立 `StorageManager`，共用同一個 SQLite 檔 | 最簡單、沒有網路往返；但兩個程序搶寫鎖、都要掛載 `storage/`、換語言實作 worker 要重寫 schema 與交易規則 |
+| **B HTTP Storage Gateway** | 一個獨立程序持有 `StorageManager`，以 HTTP + JSON 對 L3 提供同一組方法 | 單一寫入者、L3 不碰儲存檔案、契約是一份 API；代價是每次呼叫多一次本機往返，跨呼叫的交易改用 `batch` |
+| C gRPC Storage Gateway | 同 B，改用 gRPC 與 protobuf | 型別嚴謹、bytes 不必 base64；但要維護 `.proto`、除錯不如 JSON 直觀，練習階段過重 |
+
+**採用 B。【決定】** 傳輸用 HTTP + JSON【提案】：所有語言都能輕易實作用戶端，可以用 curl 除錯，與 L3 的 REST adapter 做法一致。
 
 ---
 
@@ -2683,9 +2529,11 @@ flowchart LR
 | L4 儲存媒介 | 技術實作 | 主要支援的 L3 模組 | 儲存內容 |
 |---|---|---|---|
 | **Database** | SQLite + FTS5 + sqlite-vec | 全部 | 索引物件、檢索 chunk、全文與向量索引、關係圖、短期/長期記憶、工作佇列、檔案登記、L2 的 session／run／事件／checkpoint、程式碼修改紀錄、程式碼 AST |
-| **File** | 本地檔案系統（`pathlib`） | `Doc`、`code` | 使用者上傳的檔案（copied）；外部 repo/文件**只登記路徑不複製**（external） |
-| **JSON** | 本地 `.json` 檔 | 全部 | 設定檔、任務/索引狀態快照 |
-| **RAM Cache** | 每程序一份的 LRU + TTL | 全部 | 熱門查詢結果、embedding 快取、最近解析過的 tree-sitter 樹（可隨時遺失，不得作為唯一存放處） |
+| **File** | 本地檔案系統（`pathlib`） | docs、code | 使用者上傳的檔案（copied）；外部 repo/文件**只登記路徑不複製**（external） |
+| **JSON** | 本地 `.json` 檔 | 全部 | L3 的來源清單（`sources`）、任務/索引狀態快照 |
+| **記憶體快取** | Gateway 程序內一份 LRU + TTL | 全部（間接） | L4 自己的熱門查詢結果（例如 `job_stats`、`list_children`）；可隨時遺失，不得作為唯一存放處 |
+
+L3 自己的快取（embedding、最近解析過的 tree-sitter 樹）放在 L3 程序內，不經過 L4（第 3 部 7.2）。
 
 ---
 
@@ -2701,9 +2549,10 @@ storage/
 │   ├── docs/                  # 上傳的文件（source_type = copied）
 │   └── code/                  # 上傳的程式碼（source_type = copied）
 ├── json/
-│   ├── config.json            # 系統與模組設定
+│   ├── sources.json           # L3 的來源清單（save_json("sources")）
 │   └── snapshots/             # 任務或索引狀態快照
-└── backups/                   # 資料庫備份（見 5.6）
+├── backups/                   # 資料庫備份（見 6.6）
+└── .gateway.lock              # L4 Gateway 的獨佔鎖（見 1.2）
 ```
 
 外部的 repo 與文件資料夾（例如 `/repos/billing`、`D:\docs\hr`）**不搬進 `storage/`**，只在 `file_registry` 登記絕對路徑。
@@ -2722,49 +2571,49 @@ L4 提供以「URI 前綴」篩選與刪除的能力（例如刪除 `code://bill
 
 ### 3.3 SQLite Schema
 
-#### (1) `conversations`（擴充：即 L2 的 session）【M4】
+#### (1) `conversations`（即 L2 的 session）
 | 欄位 | 型別 | 限制 | 說明 |
 |---|---|---|---|
 | `session_id` | TEXT | PRIMARY KEY | 對話識別碼（UUID） |
 | `title` | TEXT | | 對話標題或摘要 |
-| **`meta`** | TEXT | | JSON：L2 的 session 資料（`title`、`title_source`）；寫入時同步更新 `title` 欄【M4】 |
+| `meta` | TEXT | | JSON：L2 的 session 資料（`title`、`title_source`）；寫入時同步更新 `title` 欄 |
 | `created_at` | DATETIME | DEFAULT CURRENT_TIMESTAMP | |
 | `updated_at` | DATETIME | DEFAULT CURRENT_TIMESTAMP | |
 
-#### (2) `messages`（擴充 → 短期記憶事件表）【C4】
+#### (2) `messages`（短期記憶事件表）
 | 欄位 | 型別 | 限制 | 說明 |
 |---|---|---|---|
 | `id` | INTEGER | PRIMARY KEY AUTOINCREMENT | |
 | `session_id` | TEXT | FOREIGN KEY | 對應 `conversations`（與 L2 的 session_id 相同）；`scope` 為 `user:` / `project:` 時可為 NULL |
 | `role` | TEXT | NOT NULL | `user` / `assistant` / `tool` / `system` |
 | `content` | TEXT | NOT NULL | 內容 |
-| **`scope`** | TEXT | NOT NULL DEFAULT `'session'` | `session:{id}` / `user:{id}` / `project:{name}` |
-| **`kind`** | TEXT | NOT NULL DEFAULT `'message'` | `message` / `event` / `decision` / `tool_result` |
-| **`consolidated`** | INTEGER | NOT NULL DEFAULT 0 | 0 = 尚未整併為長期記憶，1 = 已整併 |
-| **`metadata`** | TEXT | | JSON 字串（工具名稱、檔案 URI 等） |
+| `scope` | TEXT | NOT NULL DEFAULT `'session'` | `session:{id}` / `user:{id}` / `project:{name}` |
+| `kind` | TEXT | NOT NULL DEFAULT `'message'` | `message` / `event` / `decision` / `tool_result` |
+| `consolidated` | INTEGER | NOT NULL DEFAULT 0 | 0 = 尚未整併為長期記憶，1 = 已整併 |
+| `metadata` | TEXT | | JSON 字串（工具名稱、檔案 URI 等） |
 | `created_at` | DATETIME | DEFAULT CURRENT_TIMESTAMP | |
 
-索引：`(session_id, created_at)`、`(consolidated, session_id)`、`(scope, created_at)`【M5】。
+索引：`(session_id, created_at)`、`(consolidated, session_id)`、`(scope, created_at)`。
 
-#### (3) `file_registry`（擴充）【C3】
+#### (3) `file_registry`
 | 欄位 | 型別 | 限制 | 說明 |
 |---|---|---|---|
 | `file_id` | TEXT | PRIMARY KEY | 檔案識別碼 |
 | `category` | TEXT | NOT NULL | `doc` / `code` / `json` |
 | `file_name` | TEXT | NOT NULL | 原始檔名 |
 | `file_path` | TEXT | NOT NULL | copied：`storage/` 下的相對路徑；external：絕對路徑 |
-| **`source_type`** | TEXT | NOT NULL DEFAULT `'copied'` | `copied` / `external` |
-| **`collection`** | TEXT | | 所屬 repo 或文件集合名稱（如 `billing`、`hr-policy`） |
-| **`content_hash`** | TEXT | | SHA-256，增量索引比對用 |
-| **`size_bytes`** | INTEGER | | |
-| **`mtime`** | REAL | | 檔案修改時間（快速判斷是否需要重算雜湊） |
-| **`index_status`** | TEXT | DEFAULT `'pending'` | `pending` / `indexed` / `failed` / `deleted` |
+| `source_type` | TEXT | NOT NULL DEFAULT `'copied'` | `copied` / `external` |
+| `collection` | TEXT | | 所屬 repo 或文件集合名稱（如 `billing`、`hr-policy`） |
+| `content_hash` | TEXT | | SHA-256，增量索引比對用 |
+| `size_bytes` | INTEGER | | |
+| `mtime` | REAL | | 檔案修改時間（快速判斷是否需要重算雜湊） |
+| `index_status` | TEXT | DEFAULT `'pending'` | `pending` / `indexed` / `failed` / `deleted` |
 | `created_at` | DATETIME | DEFAULT CURRENT_TIMESTAMP | |
-| **`updated_at`** | DATETIME | DEFAULT CURRENT_TIMESTAMP | |
+| `updated_at` | DATETIME | DEFAULT CURRENT_TIMESTAMP | |
 
 唯一索引：`(collection, file_path)`。
 
-#### (4) `items`（新增：可取用物件）【C2】
+#### (4) `items`（可取用物件）
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | `uri` | TEXT PRIMARY KEY | |
@@ -2783,7 +2632,7 @@ L4 提供以「URI 前綴」篩選與刪除的能力（例如刪除 `code://bill
 
 索引：`(parent_uri)`、`(module, kind)`、`(file_id)`。
 
-#### (5) `contents`（新增：L2 全文）【C2】
+#### (5) `contents`（分層內容的 L2：全文）
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | `uri` | TEXT PRIMARY KEY | 對應 `items.uri` |
@@ -2791,7 +2640,7 @@ L4 提供以「URI 前綴」篩選與刪除的能力（例如刪除 `code://bill
 
 code 的全文不存這裡，直接讀原始檔（`items.file_id` + `span`）。
 
-#### (6) `chunks` + `chunks_fts` + `chunks_vec`（新增：檢索單位）【C1、C2】
+#### (6) `chunks` + `chunks_fts` + `chunks_vec`（檢索單位）
 
 ```sql
 CREATE TABLE chunks (
@@ -2819,7 +2668,7 @@ CREATE VIRTUAL TABLE chunks_vec USING vec0(
 - **中文斷詞**：FTS5 內建斷詞器無法正確切中文詞（`trigram` 對兩字詞無效）。因此 L4 在寫入 chunk 時以 **jieba** 斷詞，寫入 `tokens` 欄；查詢時對查詢字串做相同斷詞。英文與程式碼識別字另外拆分 camelCase / snake_case（`getUserName` → `get user name getusername`）。
 - `chunks`、`chunks_fts`、`chunks_vec` 三者由 L4 介面**在同一個交易內同步維護**，L3 不直接操作虛擬表。
 
-#### (7) `edges`（新增：關係圖）【C2、C7】
+#### (7) `edges`（關係圖）
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | `src_uri` | TEXT NOT NULL | |
@@ -2829,7 +2678,7 @@ CREATE VIRTUAL TABLE chunks_vec USING vec0(
 
 主鍵：`(src_uri, rel, dst_uri)`。索引：`(dst_uri, rel)`（反向查詢，例如「誰呼叫了這個函式」）。
 
-#### (8) `memory_facts`（新增：長期記憶）【C5】
+#### (8) `memory_facts`（長期記憶）
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | `uri` | TEXT PRIMARY KEY | `mem://{scope}/{id}`，同時存在 `items`，以便共用檢索 |
@@ -2844,7 +2693,7 @@ CREATE VIRTUAL TABLE chunks_vec USING vec0(
 
 索引：`(scope, invalid_at)`。
 
-#### (9) `jobs`（新增：工作佇列）【C6】
+#### (9) `jobs`（工作佇列）
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | `id` | INTEGER PRIMARY KEY | |
@@ -2862,7 +2711,10 @@ CREATE VIRTUAL TABLE chunks_vec USING vec0(
 
 索引：`(status, priority, run_after)`；部分唯一索引：`dedupe_key WHERE status IN ('queued','running')`。
 
-#### (11) `checkpoints`（新增：agent 執行狀態）【C11】
+#### (10) `schema_version`
+記錄目前 schema 版本，啟動時自動執行遷移（見 6.5）。
+
+#### (11) `checkpoints`（agent 執行狀態）
 欄位與主鍵對齊 LangGraph 官方 SQLite checkpointer，方便相容與比對。
 
 | 欄位 | 型別 | 說明 |
@@ -2878,7 +2730,7 @@ CREATE VIRTUAL TABLE chunks_vec USING vec0(
 
 主鍵：`(thread_id, checkpoint_ns, checkpoint_id)`。
 
-#### (12) `checkpoint_writes`（新增：某一步內的待寫入結果）【C11】
+#### (12) `checkpoint_writes`（某一步內的待寫入結果）
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | `thread_id` / `checkpoint_ns` / `checkpoint_id` | TEXT | 對應 `checkpoints` |
@@ -2893,7 +2745,7 @@ CREATE VIRTUAL TABLE chunks_vec USING vec0(
 
 **L4 不解讀狀態內容**：`checkpoint`、`value` 是不透明的 bytes，序列化與反序列化由使用者端（L2 的 LangGraph 轉接器）負責。L3 與 L4 都不需要安裝 LangGraph。
 
-#### (13) `code_edits`（新增：程式碼修改紀錄）【C12】
+#### (13) `code_edits`（程式碼修改紀錄）
 一次 `code_edit` 操作一個 `edit_id`；跨多檔的操作（如 rename）每個檔案一列。
 
 | 欄位 | 型別 | 說明 |
@@ -2911,7 +2763,7 @@ CREATE VIRTUAL TABLE chunks_vec USING vec0(
 
 主鍵：`(edit_id, path)`；索引：`(path, created_at)`、`(repo, created_at)`。
 
-#### (14) `file_asts`（程式碼 AST）【M3，沿用 v1.2，必用】
+#### (14) `file_asts`（程式碼 AST）【決定：必用】
 L3 每解析一個程式檔就寫入一筆（worker 索引時、server 修改程式碼後）。`content_hash` 與檔案目前的 hash 不同即視為過期，L3 不會使用過期的 AST。內容格式由 L3 決定（第 3 部 7.2），L4 只負責壓縮與存取。
 
 | 欄位 | 型別 | 限制 | 說明 |
@@ -2927,7 +2779,7 @@ L3 每解析一個程式檔就寫入一筆（worker 索引時、server 修改程
 
 索引：`(language)`、`(has_errors)`。
 
-#### (15) `runs`（L2 的 run）【M4】
+#### (15) `runs`（L2 的 run）
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | `run_id` | TEXT PRIMARY KEY | UUID，由 L4 產生 |
@@ -2942,7 +2794,7 @@ L3 每解析一個程式檔就寫入一筆（worker 索引時、server 修改程
 
 索引：`(session_id, created_at)`、`(status)`、`(parent_run_id)`。
 
-#### (16) `run_events`（L2 推送給 L1 的事件）【M4】
+#### (16) `run_events`（L2 推送給 L1 的事件）
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | `run_id` | TEXT NOT NULL | |
@@ -2953,7 +2805,7 @@ L3 每解析一個程式檔就寫入一筆（worker 索引時、server 修改程
 
 主鍵：`(run_id, seq)`。
 
-#### (17) `state_commits`（`state_commit` 冪等紀錄）【M4】
+#### (17) `state_commits`（`state_commit` 冪等紀錄）
 | 欄位 | 型別 | 說明 |
 |---|---|---|
 | `commit_id` | TEXT PRIMARY KEY | L2 產生 |
@@ -2961,184 +2813,426 @@ L3 每解析一個程式檔就寫入一筆（worker 索引時、server 修改程
 | `seqs` | TEXT NOT NULL | JSON 陣列：該次寫入的事件 `seq` |
 | `created_at` | DATETIME | |
 
-#### (10) `schema_version`（新增）【C10】
-記錄目前 schema 版本，啟動時自動執行遷移（見 5.5）。
-
 ---
 
-## 4. L3 與 L4 對接介面（Python API）
+## 4. StorageManager 方法
 
-統一入口仍為 `StorageManager`。v1.0 的方法全部保留（標 ✓），新方法標 ★。
+`StorageManager` 是 L4 Gateway 程序內的實作；L3 使用的 `StorageClient`（5.7）提供**同名、同參數、同回傳**的方法，經 HTTP 轉呼叫。本節的參數與回傳型別以 Python 表示，在 HTTP 上的編碼見 5.3。
+
+每個方法標示類別，決定它能否放進 `batch`（5.4）、`StorageClient` 能否自動重試（5.7）：
+- **（讀）**：不改變資料。
+- **（寫）**：改變資料；重送可能產生重複資料，不自動重試。
+- **（寫，冪等）**：同樣的參數送兩次，結果與送一次相同，可以安全重試。
 
 ### 4.1 Database 基礎
-- ✓ `save_message(session_id, role, content, *, scope='session', kind='message', metadata=None) -> int`（新增的參數皆有預設值，相容 v1.0 呼叫方式）
-- ✓ `get_messages(session_id, limit=20) -> list[dict]`
-- ✓ `execute_query(sql, params=()) -> list[dict]`：**v1.1 限定只能唯讀查詢 L4 自身資料庫**（僅允許單一 SELECT，供除錯與報表用）。外部資料庫查詢不經過此方法。【C9】
-- ★ `transaction() -> ContextManager`：將多個寫入包成單一交易，例如：
-  ```python
-  with storage.transaction():
-      storage.upsert_item(...)
-      storage.replace_chunks(...)
-      storage.replace_edges_from(...)
-  ```
+- `save_message(session_id, role, content, *, scope='session', kind='message', metadata=None) -> int`（寫）
+- `get_messages(session_id, limit=20) -> list[dict]`（讀）
+- `execute_query(sql, params=()) -> list[dict]`（讀）：**只能唯讀查詢 L4 自己的資料庫**（僅允許單一 SELECT，供除錯與報表用）；其他語句拋 `StorageReadOnlyViolation`。外部資料庫查詢不經過此方法。
+
+多個寫入要在同一個交易內完成時，用 Gateway 的 `batch`（5.4），不提供跨呼叫的 `transaction()`。
 
 ### 4.2 File
-- ✓ `save_file(category, file_name, content) -> str`（source_type = copied）
-- ✓ `read_file(file_id) -> bytes | str`
-- ✓ `delete_file(file_id) -> bool`（external 檔案只刪除登記，**不刪除原始檔**）
-- ★ `register_external_file(category, collection, abs_path) -> str`：登記外部檔案，不複製；回傳 `file_id`
-- ★ `get_file_info(file_id) -> dict`
-- ★ `list_files(collection, *, status=None) -> list[dict]`
-- ★ `detect_changes(collection, current_paths: list[str]) -> ChangeSet`：與登記內容比對（先比 mtime/size，再比 hash），回傳 `added`、`modified`、`deleted` 三組 file_id/路徑，供增量索引使用
-- ★ `update_file_status(file_id, index_status, content_hash=None) -> None`
+- `save_file(category, file_name, content: bytes) -> str`（寫）：source_type = copied，回傳 `file_id`
+- `read_file(file_id) -> bytes`（讀）
+- `delete_file(file_id) -> bool`（寫，冪等）：external 檔案只刪除登記，**不刪除原始檔**；同時刪除對應的 `file_asts`
+- `register_external_file(category, collection, abs_path) -> str`（寫，冪等）：登記外部檔案，不複製；同一 `(collection, abs_path)` 已登記時回傳既有的 `file_id`
+- `get_file_info(file_id) -> dict`（讀）
+- `list_files(collection, *, status=None) -> list[dict]`（讀）
+- `detect_changes(collection, current_paths: list[str]) -> ChangeSet`（讀）：與登記內容比對（先比 mtime/size，再比 hash），回傳 `added`、`modified`、`deleted` 三組 file_id/路徑，供增量索引使用
+- `update_file_status(file_id, index_status, content_hash=None) -> None`（寫，冪等）
 
 ### 4.3 Index（物件與內容）
-- ★ `upsert_item(item: dict) -> None`
-- ★ `get_item(uri) -> dict | None`
-- ★ `list_children(parent_uri, *, limit=100, cursor=None) -> Page`
-- ★ `delete_items(uri_prefix) -> int`：刪除前綴下所有物件，連帶刪除其 chunks、向量、全文索引、edges、contents
-- ★ `save_content(uri, body) -> None`
-- ★ `read_content(uri, *, offset=0, length=None) -> str`：支援分段讀取
+- `upsert_item(item: dict) -> None`（寫，冪等）
+- `get_item(uri) -> dict | None`（讀）
+- `list_children(parent_uri, *, limit=100, cursor=None) -> Page`（讀）
+- `delete_items(uri_prefix) -> int`（寫，冪等）：刪除前綴下所有物件，連帶刪除其 chunks、向量、全文索引、edges、contents
+- `save_content(uri, body) -> None`（寫，冪等）
+- `read_content(uri, *, offset=0, length=None) -> str`（讀）：支援分段讀取
 
-### 4.4 Search（檢索）【C1】
-- ★ `replace_chunks(item_uri, chunks: list[{text, span, embedding}]) -> None`：取代該 item 的全部 chunk，同步更新 FTS 與向量索引；斷詞由 L4 處理
-- ★ `search_fts(query, *, module=None, uri_prefix=None, limit=50) -> list[Hit]`
-- ★ `search_vector(embedding, *, module=None, uri_prefix=None, limit=50) -> list[Hit]`
+### 4.4 Search（檢索）
+- `replace_chunks(item_uri, chunks: list[{text, span, embedding}]) -> None`（寫，冪等）：取代該 item 的全部 chunk，同步更新 FTS 與向量索引；斷詞由 L4 處理
+- `search_fts(query, *, module=None, uri_prefix=None, limit=50) -> list[Hit]`（讀）
+- `search_vector(embedding, *, module=None, uri_prefix=None, limit=50) -> list[Hit]`（讀）
 - `Hit = {chunk_id, item_uri, score, text, span}`
 
-L4 只提供兩種原始檢索；**混合排序（RRF）與 rerank 由 L3 檢索核心負責**，L4 不涉入排序策略。
+L4 只提供兩種原始檢索；**混合排序（RRF）與 rerank 由 L3 檢索核心負責**，L4 不涉入排序策略。L3 對兩路檢索平行呼叫（兩個 HTTP 請求），L4 Gateway 以讀取連線池同時處理。
 
 `uri_prefix` 篩選做法：先以 `module` 縮小範圍，再多取（`limit × 4`）後於 L4 內過濾前綴。
 
-### 4.5 Graph【C7】
-- ★ `add_edges(edges: list[{src_uri, dst_uri, rel, metadata}]) -> None`
-- ★ `replace_edges_from(src_uri_prefix, edges) -> None`：重新索引某檔案時，先刪除其舊的出邊再寫入新邊
-- ★ `get_neighbors(uri, *, rel=None, direction='out' | 'in' | 'both', depth=1, limit=100) -> list[Edge]`：depth > 1 時以遞迴 CTE 實作，深度上限 3
+### 4.5 Graph
+- `add_edges(edges: list[{src_uri, dst_uri, rel, metadata}]) -> None`（寫，冪等）：主鍵重複時覆寫 `metadata`
+- `replace_edges_from(src_uri_prefix, edges) -> None`（寫，冪等）：重新索引某檔案時，先刪除其舊的出邊再寫入新邊
+- `get_neighbors(uri, *, rel=None, direction='out' | 'in' | 'both', depth=1, limit=100) -> list[Edge]`（讀）：depth > 1 時以遞迴 CTE 實作，深度上限 3
 
-### 4.6 Memory【C4、C5】
-- ★ `get_unconsolidated_messages(session_id=None, *, limit=100) -> list[dict]`
-- ★ `mark_consolidated(message_ids: list[int]) -> None`
-- ★ `save_fact(fact: dict) -> str`：寫入 `memory_facts`，並同步寫入 `items`（module = memory）與 chunks，以便共用檢索
-- ★ `invalidate_fact(uri, *, at=None, superseded_by=None) -> None`：設定 `invalid_at`，並寫入 `supersedes` 邊；**不刪除**
-- ★ `get_facts(scope, *, include_invalid=False, limit=100) -> list[dict]`
-- ★ `purge_messages(older_than_days: int) -> int`：清除過期的短期記憶（只清除已整併、且 `metadata.source` 不是 `user` 的）【M5】
-- ★ `list_messages(scope, *, kind=None, metadata_filter: dict | None = None, after_id: int | None = None, limit=100) -> list[dict]`：依 `id` 遞增列出；`metadata_filter` 以 `json_extract` 做鍵值相等比對（鍵只允許 `[A-Za-z0-9_]`，否則 `ValueError`）【M5】
+### 4.6 Memory
+- `get_unconsolidated_messages(session_id=None, *, limit=100) -> list[dict]`（讀）
+- `mark_consolidated(message_ids: list[int]) -> None`（寫，冪等）
+- `save_fact(fact: dict) -> str`（寫）：寫入 `memory_facts`，並同步寫入 `items`（module = memory）與 chunks，以便共用檢索
+- `invalidate_fact(uri, *, at=None, superseded_by=None) -> None`（寫，冪等）：設定 `invalid_at`，並寫入 `supersedes` 邊；**不刪除**
+- `get_facts(scope, *, include_invalid=False, limit=100) -> list[dict]`（讀）
+- `purge_messages(older_than_days: int) -> int`（寫，冪等）：清除過期的短期記憶，只清除已整併、且 `metadata.source` 不是 `user` 的
+- `list_messages(scope, *, kind=None, metadata_filter: dict | None = None, after_id: int | None = None, limit=100) -> list[dict]`（讀）：依 `id` 遞增列出；`metadata_filter` 以 `json_extract` 做鍵值相等比對（鍵只允許 `[A-Za-z0-9_]`，否則 `ValueError`）
 
-### 4.7 Jobs【C6】
-- ★ `enqueue_job(module, kind, payload, *, priority=100, dedupe_key=None) -> int | None`（重複時回傳 None）
-- ★ `claim_job(worker_id, *, kinds=None) -> dict | None`：以單一 `UPDATE ... RETURNING` 原子性取得一個工作，確保多個 worker 不會領到同一筆
-- ★ `complete_job(job_id) -> None`
-- ★ `fail_job(job_id, error, *, max_attempts=3) -> None`：未達上限時以指數退避設定 `run_after` 並放回佇列
-- ★ `requeue_stale_jobs(timeout_seconds=600) -> int`：worker 當機留下的 running 工作重新排入
-- ★ `job_stats(module=None) -> dict`：各狀態數量（給 L3 的 `index_status` 工具）
+### 4.7 Jobs
+- `enqueue_job(module, kind, payload, *, priority=100, dedupe_key=None) -> int | None`（寫；有 `dedupe_key` 時冪等）：重複時回傳 None
+- `claim_job(worker_id, *, kinds=None) -> dict | None`（寫）：以單一 `UPDATE ... RETURNING` 原子性取得一個工作，確保多個 worker 不會領到同一筆
+- `complete_job(job_id) -> None`（寫，冪等）
+- `fail_job(job_id, error, *, max_attempts=3) -> None`（寫）：未達上限時以指數退避設定 `run_after` 並放回佇列
+- `requeue_stale_jobs(timeout_seconds=600) -> int`（寫，冪等）：worker 當機留下的 running 工作重新排入。L4 Gateway 每 60 秒自動執行一次【提案】，L3 不必呼叫
+- `job_stats(module=None) -> dict`（讀）：各狀態數量（給 L3 的 `index_status` 工具）
 
-### 4.8 JSON（不變）
-- ✓ `save_json(name, data) -> str`
-- ✓ `load_json(name) -> dict | list | None`
+### 4.8 JSON
+- `save_json(name, data) -> str`（寫，冪等）
+- `load_json(name) -> dict | list | None`（讀）
 
-### 4.9 RAM Cache【C8】
-- ✓ `cache_set(key, value, ttl_seconds=None) -> None`
-- ✓ `cache_get(key) -> any | None`
-- ✓ `cache_clear(key=None) -> None`
-- ★ `cache_get_or_set(key, factory: Callable, ttl_seconds=None) -> any`
-- 規範：快取**每程序一份**，不跨程序共享；容量上限（預設 10,000 筆，LRU 淘汰）；任何需要持久化或跨程序共享的資料不得只存於快取。
+`name` 只允許 `[A-Za-z0-9_-]`，存放在 `storage/json/{name}.json`。
 
-### 4.10 Checkpoint【C11】
-- ★ `put_checkpoint(thread_id, checkpoint_ns, checkpoint_id, *, parent_checkpoint_id, type, checkpoint: bytes, metadata: dict) -> None`：同主鍵已存在時覆寫
-- ★ `put_checkpoint_writes(thread_id, checkpoint_ns, checkpoint_id, task_id, writes: list[{idx, channel, type, value: bytes}], *, task_path='') -> None`：依 idx 正負套用覆寫/略過規則
-- ★ `get_checkpoint(thread_id, checkpoint_ns='', checkpoint_id=None) -> dict | None`：不給 `checkpoint_id` 時取該 thread + ns 的**最新**一筆（依 `checkpoint_id` 字串排序最大者）；回傳含 `pending_writes`（該 checkpoint 的所有 writes，依 `task_id, idx` 排序）
-- ★ `list_checkpoints(thread_id=None, *, checkpoint_ns=None, before: str | None = None, filter: dict | None = None, limit: int | None = None) -> list[dict]`：新到舊；`before` 為 checkpoint_id（只回傳更早的）；`filter` 對 metadata 做鍵值相等比對；不含 blob 以外的 pending writes
-- ★ `delete_checkpoint_thread(thread_id) -> int`：刪除該 thread 所有 checkpoint 與 writes，回傳刪除的 checkpoint 數
+### 4.9 快取（Gateway 內部）
+- 快取只在 L4 Gateway 程序內使用，**不提供給 L3**：跨 HTTP 無法傳遞 `cache_get_or_set` 需要的函式，而 L3 需要的快取（embedding、tree-sitter 樹）本來就應該放在 L3 程序內。
+- 用途【提案】：`job_stats`、`list_children` 這類重複讀取的結果；任何寫入後清除相關的鍵。
+- 規範：容量上限（預設 10,000 筆，LRU 淘汰）；需要持久化的資料不得只存在快取。
 
-### 4.11 Code Edit【C12】
-- ★ `record_code_edit(edit_id, *, repo, uri, op, files: list[{path, before_hash, after_hash, before_content: bytes, diff}]) -> None`：在同一交易寫入所有檔案的紀錄；`edit_id` 已存在時拋 `ValueError`
-- ★ `get_code_edit(edit_id) -> dict | None`：回傳 `{edit_id, repo, uri, op, status, created_at, undone_at, files: [{path, before_hash, after_hash, before_content: bytes, diff}]}`
-- ★ `mark_code_edit_undone(edit_id) -> bool`：將該 `edit_id` 所有列設為 `undone`；已是 `undone` 或不存在時回傳 False
-- ★ `list_code_edits(*, repo=None, path=None, limit=50) -> list[dict]`：新到舊，每個 `edit_id` 一筆，不含 `before_content`，含 `paths` 清單
-- ★ `purge_code_edits(older_than_days: int = 30) -> int`：刪除過期紀錄，回傳刪除的 `edit_id` 數
+### 4.10 Checkpoint
+- `put_checkpoint(thread_id, checkpoint_ns, checkpoint_id, *, parent_checkpoint_id, type, checkpoint: bytes, metadata: dict) -> None`（寫，冪等）：同主鍵已存在時覆寫
+- `put_checkpoint_writes(thread_id, checkpoint_ns, checkpoint_id, task_id, writes: list[{idx, channel, type, value: bytes}], *, task_path='') -> None`（寫，冪等）：依 idx 正負套用覆寫/略過規則
+- `get_checkpoint(thread_id, checkpoint_ns='', checkpoint_id=None) -> dict | None`（讀）：不給 `checkpoint_id` 時取該 thread + ns 的**最新**一筆（依 `checkpoint_id` 字串排序最大者）；回傳含 `pending_writes`（該 checkpoint 的所有 writes，依 `task_id, idx` 排序）
+- `list_checkpoints(thread_id=None, *, checkpoint_ns=None, before: str | None = None, filter: dict | None = None, limit: int | None = None) -> list[dict]`（讀）：新到舊；`before` 為 checkpoint_id（只回傳更早的）；`filter` 對 metadata 做鍵值相等比對；不含 pending writes
+- `delete_checkpoint_thread(thread_id) -> int`（寫，冪等）：刪除該 thread 所有 checkpoint 與 writes，回傳刪除的 checkpoint 數
 
-### 4.12 State（L2 的 session、run、事件）【M4】
-- ★ `create_session(meta: dict) -> str`：建立 `conversations` 列，回傳 `session_id`（UUID）
-- ★ `get_session(session_id) -> dict | None`：`{session_id, meta, created_at, updated_at}`
-- ★ `list_sessions() -> list[dict]`：依 `updated_at` 新到舊；每筆附 `latest_run: {run_id, status, pause_reason, loop} | None`（該 session 最新的**主** run）與 `pending_approvals`（該 session 所有 run 的加總，含子 run）
-- ★ `update_session(session_id, meta: dict) -> None`：取代 `meta`，同步 `title` 與 `updated_at`；不存在拋 `StorageNotFoundError`
-- ★ `create_run(run: dict) -> str`：`run` 含 `session_id`、`status` 等欄位，未列為欄位的鍵放進 `data`；回傳 `run_id`
-- ★ `get_run(run_id) -> dict | None`：欄位與 `data` 合併成一個 dict 回傳
-- ★ `list_runs(*, session_id=None, status: str | list[str] | None = None) -> list[dict]`
-- ★ `commit_run_state(commit_id, run_id, *, run_fields: dict | None = None, events: list[dict] = (), checkpoint: dict | None = None, writes: list[dict] = ()) -> list[int]`：在**同一個 `BEGIN IMMEDIATE` 交易**內：
+### 4.11 Code Edit
+- `record_code_edit(edit_id, *, repo, uri, op, files: list[{path, before_hash, after_hash, before_content: bytes, diff}]) -> None`（寫）：在同一交易寫入所有檔案的紀錄；`edit_id` 已存在時拋 `StorageConflictError`
+- `get_code_edit(edit_id) -> dict | None`（讀）：回傳 `{edit_id, repo, uri, op, status, created_at, undone_at, files: [{path, before_hash, after_hash, before_content: bytes, diff}]}`
+- `mark_code_edit_undone(edit_id) -> bool`（寫）：將該 `edit_id` 所有列設為 `undone`；已是 `undone` 或不存在時回傳 False
+- `list_code_edits(*, repo=None, path=None, limit=50) -> list[dict]`（讀）：新到舊，每個 `edit_id` 一筆，不含 `before_content`，含 `paths` 清單
+- `purge_code_edits(older_than_days: int = 30) -> int`（寫，冪等）：刪除過期紀錄，回傳刪除的 `edit_id` 數
+
+### 4.12 State（L2 的 session、run、事件）
+- `create_session(meta: dict) -> str`（寫）：建立 `conversations` 列，回傳 `session_id`（UUID）
+- `get_session(session_id) -> dict | None`（讀）：`{session_id, meta, created_at, updated_at}`
+- `list_sessions() -> list[dict]`（讀）：依 `updated_at` 新到舊；每筆附 `latest_run: {run_id, status, pause_reason, loop} | None`（該 session 最新的**主** run）與 `pending_approvals`（該 session 所有 run 的加總，含子 run）
+- `update_session(session_id, meta: dict) -> None`（寫，冪等）：取代 `meta`，同步 `title` 與 `updated_at`；不存在拋 `StorageNotFoundError`
+- `create_run(run: dict) -> str`（寫）：`run` 含 `session_id`、`status` 等欄位，未列為欄位的鍵放進 `data`；回傳 `run_id`
+- `get_run(run_id) -> dict | None`（讀）：欄位與 `data` 合併成一個 dict 回傳
+- `list_runs(*, session_id=None, status: str | list[str] | None = None) -> list[dict]`（讀）
+- `commit_run_state(commit_id, run_id, *, run_fields: dict | None = None, events: list[dict] = (), checkpoint: dict | None = None, writes: list[dict] = ()) -> list[int]`（寫，冪等）：在**同一個 `BEGIN IMMEDIATE` 交易**內：
   1. `commit_id` 已存在 → 直接回傳當時的 `seqs`，不做任何寫入（冪等）；
   2. 更新 `runs`（`run_fields` 中屬於欄位的直接更新，其餘合併進 `data`），並更新該 run 與所屬 session 的 `updated_at`；
   3. 依序寫入 `events`，`seq` = 該 run 目前最大 `seq` + 1、+ 2…；
-  4. 有 `checkpoint` 時呼叫 `put_checkpoint`，有 `writes` 時依 checkpoint 分組呼叫 `put_checkpoint_writes`；
+  4. 有 `checkpoint` 時寫入 `checkpoints`，有 `writes` 時依 checkpoint 分組寫入 `checkpoint_writes`（規則同 4.10）；
   5. 寫入 `state_commits`，回傳 `seqs`。
 
   任何一步失敗整個交易回滾；`run_id` 不存在拋 `StorageNotFoundError`。
-- ★ `read_run_events(run_id, after_seq: int = 0, limit: int = 500) -> list[dict]`：`{seq, type, ts, data}`，依 `seq` 遞增
+- `read_run_events(run_id, after_seq: int = 0, limit: int = 500) -> list[dict]`（讀）：`{seq, type, ts, data}`，依 `seq` 遞增
 
-### 4.13 AST【M3，沿用 v1.2，必用】
-- ★ `save_ast(file_id, language, content_hash, ast_data: dict | str, *, ast_format='json_zlib', has_errors=False, node_count=None) -> None`：UTF-8 編碼後以 zlib 壓縮存入；已存在則覆寫
-- ★ `get_ast(file_id, *, expected_hash=None) -> dict | None`：解壓縮後回傳 `{file_id, language, content_hash, ast_format, ast_data, has_errors, node_count, updated_at}`；給了 `expected_hash` 而與資料庫不符時回傳 None（視為過期）
-- ★ `delete_ast(file_id) -> bool`
-- ★ `list_ast_errors(collection=None) -> list[dict]`：列出 `has_errors=1` 的檔案（`file_id`、路徑、語言），給 L3 `index_status` 用
+### 4.13 AST【決定：必用】
+- `save_ast(file_id, language, content_hash, ast_data: dict | str, *, ast_format='json_zlib', has_errors=False, node_count=None) -> None`（寫，冪等）：UTF-8 編碼後以 zlib 壓縮存入；已存在則覆寫
+- `get_ast(file_id, *, expected_hash=None) -> dict | None`（讀）：解壓縮後回傳 `{file_id, language, content_hash, ast_format, ast_data, has_errors, node_count, updated_at}`；給了 `expected_hash` 而與資料庫不符時回傳 None（視為過期）
+- `delete_ast(file_id) -> bool`（寫，冪等）
+- `list_ast_errors(collection=None) -> list[dict]`（讀）：列出 `has_errors=1` 的檔案（`file_id`、路徑、語言），給 L3 `index_status` 用
+
+### 4.14 管理
+- `health() -> dict`（讀）：`{status, api_version, schema_version, embedding_dim, extensions: {fts5, vec}, writer_queue_depth, uptime_seconds}`
+- `backup(dest_path) -> None`（寫）：使用 SQLite online backup API（WAL 模式下直接複製檔案可能不一致）；`dest_path` 必須在 `storage/backups/` 底下【提案】
 
 ---
 
-## 5. 非功能性需求
+## 5. L4 Storage Gateway【決定：要有；內部設計為提案】
 
-### 5.1 字元編碼（不變）
+### 5.1 程序與內部結構
+
+```
+L3 StorageClient ──HTTP──▶ ┌──────────────── L4 Storage Gateway ────────────────┐
+                           │ HTTP adapter（FastAPI）                              │
+                           │   POST /v1/call/{method} · POST /v1/batch · GET ... │
+                           │ MethodRegistry：每個方法一個 MethodSpec              │
+                           │   （名稱、參數模型、讀／寫／冪等、handler）          │
+                           │ Pipeline：request id → 驗證參數 → 分派 → 逾時       │
+                           │           → 錯誤對應 → 結構化 log                    │
+                           │ 執行：讀取 → 讀取連線池（多執行緒，各自一條連線）    │
+                           │       寫入 → 寫入佇列 → 單一寫入執行緒（一條連線）   │
+                           │ StorageManager → SQLite / 檔案 / JSON / 快取        │
+                           └──────────────────────────────────────────────────────┘
+```
+
+- MethodRegistry 與 L3 的 ToolRegistry（第 3 部 4.4）同一種做法：方法定義一次，HTTP adapter 與測試用的 `LocalStorageClient` 共用。日後要加 gRPC 或 Unix socket，只需新增 adapter。
+- **單一寫入者**：所有寫入（含 `batch`）排進一個先進先出的佇列，由一個寫入執行緒依序執行，因此 L4 內部不會出現兩個寫入交易搶鎖。讀取使用連線池（預設 4 條連線），在 WAL 模式下不會被寫入擋住。
+- 程序啟動順序：取得 `storage/.gateway.lock` → 載入擴充並檢查向量維度（6.3）→ 執行 schema 遷移（6.5） → 開始接受連線。任何一步失敗就結束程序並印出原因。
+
+### 5.2 HTTP API（`/v1`）
+
+| 方法與路徑 | 說明 |
+|---|---|
+| `POST /v1/call/{method}` | 呼叫一個方法。body 為參數物件（`{"uri": "...", "level": "l1"}`），依 MethodSpec 驗證 |
+| `POST /v1/batch` | 在同一個交易內依序執行多個寫入方法（5.4） |
+| `GET /v1/methods` | 方法清單：名稱、類別（讀／寫／冪等）、參數 JSON Schema |
+| `GET /v1/health` | 同 `health()`；不經過寫入佇列，L4 忙碌時也能回應 |
+| `POST /v1/admin/backup` | 同 `backup(dest_path)` |
+
+**回應格式**（與 L3 的 `ToolResult` 相同結構）：
+
+```json
+{"ok": true,  "result": {...}, "request_id": "..."}
+{"ok": false, "error": {"code": "NOT_FOUND", "message": "run r_123 不存在"}, "request_id": "..."}
+```
+
+- header `X-Request-Id`：L3 帶入它自己的 request id，L4 沿用並寫入 log；沒帶時由 L4 產生。
+- 只聽 `127.0.0.1`，不做身分驗證（與全系統非目標一致）。`storage.yaml` 設成其他位址時拒絕啟動。
+- 方法名稱不在 MethodRegistry 中時回 `NOT_FOUND`。`backup` 只能經 `/v1/admin/backup` 呼叫，其他方法都經 `call`。
+
+### 5.3 資料編碼
+
+| Python 型別 | JSON 表示 |
+|---|---|
+| `bytes`（`checkpoint`、`value`、`before_content`、`save_file` 的 `content`、`read_file` 的回傳） | `{"$b64": "<base64>"}` |
+| 向量（`embedding`） | `{"$f32": "<base64 的 little-endian float32 陣列>"}`；也接受一般的數字陣列【提案】 |
+| `datetime` | ISO 8601 字串（UTC，例如 `2026-12-21T08:30:00Z`） |
+| `tuple` | 陣列 |
+
+- 文字一律 UTF-8，JSON 輸出不轉義非 ASCII 字元。
+- 單一請求 body 上限 32 MB【提案】（足以放入 L3 上限 10 MB 的 checkpoint 經 base64 後的大小）；超過回 `INVALID_ARGUMENT`。
+- `StorageClient` 負責兩邊的轉換：L3 程式只看到 `bytes` 與 `list[float]`。L3 的 state 工具收到的 base64 可以包成 `{"$b64": ...}` 直接轉交，不必先解碼。
+
+### 5.4 交易語意與 `batch`
+
+- **一次呼叫 = 一個交易。** 寫入方法在寫入執行緒中以 `BEGIN IMMEDIATE` 開始、在方法結束時提交；失敗則整個回滾。`commit_run_state`、`record_code_edit`、`save_fact`、`delete_items`、`replace_chunks` 這類方法本身就包含多個表的寫入，一次呼叫即可。
+- **`batch`**：需要「多個方法一起成功或一起失敗」時使用，例如 worker 寫入一個檔案的索引結果、`code_edit` 寫入修改紀錄與新 AST：
+
+  ```json
+  POST /v1/batch
+  {"ops": [
+    {"method": "upsert_item",        "args": {"item": {...}}},
+    {"method": "replace_chunks",     "args": {"item_uri": "code://billing/src/invoice.py", "chunks": [...]}},
+    {"method": "replace_edges_from", "args": {"src_uri_prefix": "code://billing/src/invoice.py", "edges": [...]}},
+    {"method": "save_ast",           "args": {...}},
+    {"method": "update_file_status", "args": {"file_id": "f_01", "index_status": "indexed", "content_hash": "..."}}
+  ]}
+  ```
+
+  - 只能放寫入方法（`claim_job`、`backup` 除外）；最多 500 個 op【提案】，與「每個交易不超過約 500 筆寫入」的原則一致。
+  - 全部在同一個交易內依序執行；任何一個失敗就全部回滾，回應指出失敗的 op 序號：`{"ok": false, "error": {..., "op_index": 2}}`。
+  - 成功時 `result` 為各 op 的回傳值陣列。
+  - 整個 batch 只有在所有 op 都是「寫，冪等」時才算冪等。
+- `StorageClient` 提供 `with client.batch() as b: b.upsert_item(...); b.replace_chunks(...)` 的寫法，離開區塊時送出。
+
+### 5.5 並發與逾時
+
+- 寫入佇列上限 1,000 個請求【提案】；滿了直接回 `STORAGE_BUSY`，不讓請求無限排隊。讀取不受影響。
+- 每個請求的伺服端逾時預設 10 秒（含排隊時間），超過回 `TIMEOUT`。已在執行中的寫入交易會做完或回滾，不會停在一半；因此逾時的寫入**可能已經提交**，用戶端只能對冪等方法重試。
+- 寫入交易必須短小：單一方法或單一 batch 不得長時間持有寫入執行緒；`delete_items` 這類可能刪大量資料的方法，內部每 500 筆提交一次並在 log 記錄進度【提案】。
+- `search_fts` 與 `search_vector` 在讀取連線池中執行，同時進行的讀取數 = 連線池大小。
+
+### 5.6 錯誤對應
+
+| L4 例外 | 錯誤碼 | HTTP | L3 的處理 |
+|---|---|---|---|
+| `StorageNotFoundError`、未知的方法 | `NOT_FOUND` | 404 | 轉為 L3 的 `NOT_FOUND` |
+| 參數驗證失敗、`ValueError` | `INVALID_ARGUMENT` | 400 | 輸入來自工具參數時轉為 `INVALID_ARGUMENT`；否則是 L3 的錯誤，轉為 `INTERNAL` |
+| `StorageReadOnlyViolation` | `READONLY_VIOLATION` | 403 | 轉為 `READONLY_VIOLATION` |
+| `StorageConflictError` | `CONFLICT` | 409 | 轉為 `CONFLICT` |
+| `StorageBusyError`、寫入佇列滿 | `STORAGE_BUSY` | 503 | 自動重試（5.7）後仍失敗 → `SOURCE_UNAVAILABLE` |
+| 超過伺服端逾時 | `TIMEOUT` | 504 | 自動重試（只限冪等）後仍失敗 → `TIMEOUT` |
+| 其他例外 | `INTERNAL` | 500 | 轉為 `SOURCE_UNAVAILABLE`；訊息不含堆疊，堆疊只寫 L4 log |
+| 連不上 L4（用戶端偵測） | — | — | `SOURCE_UNAVAILABLE`，hint：「請確認 L4 Storage Gateway 已啟動」 |
+
+L4 的例外一律在 Gateway 內轉成上表的錯誤回應，不會讓 Gateway 程序結束。
+
+### 5.7 StorageClient（L3 使用）
+
+L4 隨附一個 Python 套件 `ctxstore-client`，L3 只依賴它，不依賴 L4 的實作：
+
+```python
+class StorageClient:                     # 同步版，給 worker、CLI
+    def __init__(self, base_url="http://127.0.0.1:8650/v1", *, timeout=10.0, retries=2): ...
+    # 第 4 節的每個方法都有同名方法，例如：
+    def upsert_item(self, item: dict) -> None: ...
+    def commit_run_state(self, commit_id, run_id, **kw) -> list[int]: ...
+    def batch(self) -> BatchBuilder: ...
+    def health(self) -> dict: ...
+
+class AsyncStorageClient: ...            # 非同步版，給 L3 Gateway（asyncio）
+class LocalStorageClient: ...            # 同介面，在程序內直接呼叫 StorageManager；只供測試與開發
+```
+
+- **方法清單由 MethodRegistry 產生**（或依 `GET /v1/methods` 檢查），確保三個用戶端與 Gateway 的方法一致。
+- **自動重試**：只在連線失敗、`STORAGE_BUSY`、`TIMEOUT` 時重試，而且只限「讀」與「寫，冪等」的方法；最多 `retries` 次，指數退避（0.2、0.4 秒）。其他方法不重試，直接回報錯誤，由 L3 決定怎麼處理。
+- **啟動檢查**：建立後呼叫 `health()`，`api_version` 主版本不同、或 `embedding_dim` 與 L3 設定不同時拋 `StorageVersionError`，L3 拒絕啟動。L4 暫時連不上時不拋錯，第一次呼叫時再檢查。
+- **`LocalStorageClient`**：在同一程序內建立 `StorageManager`，不經 HTTP；啟動時若 `storage/.gateway.lock` 已被 Gateway 持有就拒絕，避免兩邊同時寫入。用途是單元測試、以及在沒有 Gateway 的情況下開發 L3。
+- 連線重用：用 HTTP keep-alive 連線池，避免每次呼叫重新建立連線。
+
+### 5.8 設定檔 `storage.yaml`
+
+```yaml
+listen: {host: 127.0.0.1, port: 8650}     # 只允許 loopback 位址
+root: ./storage                           # 一定要在本機磁碟
+embedding_dim: 1024                       # 與 L3 的 embedding 模型一致；改變時須重建索引（6.3）
+writer: {queue_max: 1000}
+readers: {pool_size: 4}
+call_timeout_seconds: 10
+batch_max_ops: 500
+max_body_mb: 32
+cache: {max_items: 10000}
+jobs: {requeue_stale_seconds: 600, requeue_interval_seconds: 60}
+log: {format: json, level: info}
+```
+
+### 5.9 可觀測性
+- 結構化 JSON log：每次呼叫記錄 `request_id`、方法、類別、排隊時間、執行時間、影響筆數、錯誤碼。
+- `GET /v1/health` 回報寫入佇列深度與擴充載入狀態，L3 的 `index_status` 會一併顯示。
+
+---
+
+## 6. 非功能性需求
+
+### 6.1 字元編碼
 所有文字一律 UTF-8；JSON 寫入使用 `ensure_ascii=False`。
 
-### 5.2 並發與交易【C10】
-- 每次連線設定：`journal_mode=WAL`、`busy_timeout=5000`、`foreign_keys=ON`、`synchronous=NORMAL`。
-- SQLite 同時只允許一個寫入者：
-  - 寫入交易必須短小；worker 批次寫入時每個交易不超過約 500 筆。
-  - 寫入交易以 `BEGIN IMMEDIATE` 開始，避免交易中途升級為寫鎖而失敗。
-- 每個執行緒使用各自的連線（不共用 `sqlite3.Connection`）。
-- 讀取（MCP server 的檢索）不得因 worker 寫入而失敗。
+### 6.2 SQLite 設定與交易
+- 每條連線設定：`journal_mode=WAL`、`busy_timeout=5000`、`foreign_keys=ON`、`synchronous=NORMAL`。
+- 只有寫入執行緒的連線會寫入；寫入交易以 `BEGIN IMMEDIATE` 開始。
+- 每條連線只在一個執行緒中使用（不共用 `sqlite3.Connection`）。
+- 讀取（L3 的檢索）不得因寫入而失敗。
 
-### 5.3 擴充載入
-- 啟動時載入 sqlite-vec，並檢查 FTS5 可用；任一失敗即拋出 `StorageInitError`，附上安裝說明。
-- 向量維度（預設 1024）寫在 `config.json`，啟動時與資料庫中的定義比對，不一致時拒絕啟動（避免換了 embedding 模型卻沒重建索引）。
+### 6.3 擴充載入與向量維度
+- 啟動時載入 sqlite-vec，並檢查 FTS5 可用；任一失敗即拋出 `StorageInitError`，附上安裝說明，Gateway 不啟動。
+- 向量維度寫在 `storage.yaml`，啟動時與資料庫中的定義比對，不一致時拒絕啟動（避免換了 embedding 模型卻沒重建索引）。
 
-### 5.4 容量與效能界線
-- sqlite-vec 為暴力（brute-force）KNN。練習階段目標：**≤ 300,000 個 chunk**，`search_vector` p95 < 500 ms。
-- `commit_run_state` 本機 p95 < 50 ms（L3 `state_commit` 的目標是 100 ms，含 MCP 往返）【M4】。
-- `file_asts.ast_blob` 一律以 zlib 壓縮【M3】。容量估計【提案】：只存具名節點時，壓縮後約為原始碼大小的 1–3 倍；10 萬行（約 4 MB）的 repo 約增加 4–12 MB。
-- 超過此規模時可採用的做法（不在 v1.1 範圍）：改用 int8 量化向量、依 module 分表，或在 L4 介面不變的前提下替換底層儲存。
+### 6.4 容量與效能界線【提案，練習階段參考值】
+- sqlite-vec 為暴力（brute-force）KNN。目標：**≤ 300,000 個 chunk**，`search_vector` p95 < 500 ms。
+- `commit_run_state` 在 Gateway 內 p95 < 50 ms；加上 HTTP 往返，L3 看到的 p95 < 60 ms（L3 `state_commit` 的目標是 100 ms，含 MCP 往返）。
+- HTTP 本身的額外延遲：本機、body < 100 KB 時 p95 < 5 ms。
+- `file_asts.ast_blob` 一律以 zlib 壓縮。容量估計：只存具名節點時，壓縮後約為原始碼大小的 1–3 倍；10 萬行（約 4 MB）的 repo 約增加 4–12 MB。
+- 超過此規模時可採用的做法（不在本版範圍）：改用 int8 量化向量、依 module 分表，或在 API 不變的前提下替換底層儲存。
 
-### 5.5 Schema 遷移
-- 啟動時讀取 `schema_version`，依序執行 `migrations/` 中的遷移腳本。
-- v1.0 → v1.1 遷移：為 `messages`、`file_registry` 新增欄位（皆有預設值），建立新表；既有資料不受影響。
-- → v2.0 遷移【M1、M4】：建立 3.3 (11)–(17) 中尚不存在的表、為 `conversations` 加 `meta`、為 `messages` 加 `(scope, created_at)` 索引。若資料庫是 v1.2 建立的，其 `checkpoints` 表（以 `session_id` 為鍵）先改名為 `checkpoints_v12_legacy` 再建立新表；資料不轉換，因為 v1.2 的 checkpoint 無法對應到 LangGraph。
+### 6.5 Schema 遷移
+- `schema_version` 記錄目前版本；Gateway 啟動時依序執行 `migrations/` 中尚未執行的腳本。
+- 第一個版本直接建立 3.3 的全部資料表。之後每次修改 schema 都新增一個遷移腳本，不修改已發布的腳本。
+- API 版本與 schema 版本分開：schema 改變但方法不變時，`api_version` 不變。
 
-### 5.6 備份
-- 提供 `backup(dest_path) -> None`，使用 SQLite online backup API（WAL 模式下直接複製檔案可能不一致）。
+### 6.6 備份
+- 以 `backup(dest_path)` 或 `POST /v1/admin/backup` 執行；Gateway 執行中也可以備份。
 
-### 5.7 路徑相容性（不變）
-全面使用 `pathlib.Path`。external 檔案的路徑以絕對路徑儲存。
+### 6.7 路徑相容性
+全面使用 `pathlib.Path`。external 檔案的路徑以絕對路徑儲存。Windows 與 macOS 都要能執行。
 
-### 5.8 錯誤處理（擴充）
-自訂例外：`StorageNotFoundError`、`StorageInitError`、`StorageReadOnlyViolation`（`execute_query` 收到非 SELECT）、`StorageBusyError`（超過 busy_timeout 仍無法寫入）。L4 不讓例外直接導致上層程序崩潰。
+### 6.8 錯誤處理
+自訂例外：`StorageNotFoundError`、`StorageInitError`、`StorageReadOnlyViolation`（`execute_query` 收到非 SELECT）、`StorageConflictError`（`record_code_edit` 的 `edit_id` 重複）、`StorageBusyError`（超過 busy_timeout 仍無法寫入）、`StorageVersionError`（用戶端與 Gateway 版本不相容）。Gateway 對外的錯誤格式見 5.6。
 
 ---
 
-## 6. 驗收標準
+## 7. 驗收標準
 
-保留 v1.0 的四項（初始化、CRUD、持久化、中文與特殊字元），新增：
-
-5. **遷移測試**：以 v1.0 建立的資料庫啟動 v1.1，自動遷移成功且舊資料完整。
+**StorageManager**
+1. **初始化**：空的 `storage/` 啟動後建立所有目錄與資料表，`schema_version` 為最新版。
+2. **CRUD**：每一類方法（第 4 節）都能寫入並讀回相同內容。
+3. **持久化**：Gateway 重啟後資料完整。
+4. **中文與特殊字元**：中文、emoji、CRLF、NUL 以外的控制字元都能原樣寫入與讀回。
+5. **遷移**：以前一版 schema 建立的資料庫啟動新版，自動遷移成功且舊資料完整。
 6. **全文檢索（中文）**：寫入含中文的 chunk 後，以兩字中文詞（如「請假」）查詢可命中。
 7. **識別字檢索**：以 `user name` 可查到含 `getUserName` 的 chunk。
 8. **向量檢索**：寫入已知向量後，`search_vector` 回傳最近鄰順序正確；`module` 篩選正確。
 9. **一致性**：`replace_chunks`、`delete_items` 後，`chunks`、`chunks_fts`、`chunks_vec` 三者筆數一致，無孤兒資料。
-10. **並發**：一個程序持續寫入（每秒數百筆）時，另一個程序的檢索不出現 `database is locked`。
-11. **工作佇列**：兩個 worker 同時 `claim_job` 1,000 筆工作，每筆恰好被領取一次；當機遺留的工作可被 `requeue_stale_jobs` 收回。
-12. **外部檔案**：`register_external_file` 不複製檔案；`delete_file` 不刪除原始檔；`detect_changes` 正確回報新增、修改、刪除。
-13. **記憶時效**：`invalidate_fact` 後，`get_facts` 預設不回傳該事實，`include_invalid=True` 時回傳。
-14. **Checkpoint 存取**：同一 thread 寫入 cp1→cp2→cp3 後，`get_checkpoint` 不給 id 回傳 cp3；給 cp1 回傳 cp1；從 cp1 分支寫入 cp2' 後，`list_checkpoints` 能看到兩條分支（以 `parent_checkpoint_id` 可還原樹狀結構）；blob 原樣讀回（逐 byte 相同）。
-15. **Checkpoint writes**：`idx ≥ 0` 重複寫入不覆蓋原值，`idx < 0` 覆蓋；`delete_checkpoint_thread` 後該 thread 的 checkpoint 與 writes 全部消失，其他 thread 不受影響。
-16. **Code edit 紀錄**：一個跨 2 檔的 `record_code_edit` 後，`get_code_edit` 讀回兩個檔案，`before_content`（含 CRLF 與中文）逐 byte 相同；`mark_code_edit_undone` 第一次回傳 True、第二次 False；`list_code_edits(path=...)` 只回傳涉及該檔的修改；`purge_code_edits` 只刪除超過天數的紀錄。
-17. **State 交易與冪等**【M4】：`commit_run_state` 帶同一 `commit_id` 呼叫兩次，事件只有一份、兩次回傳相同 `seqs`；在寫入 checkpoint 時模擬例外，run 欄位與事件都沒有寫入；兩個執行緒同時對同一 run 各 commit 100 次，`seq` 為 1–200 連續且不重複。
-18. **Session 摘要**【M4】：一個 session 有主 run（`paused`）與兩個子 run（各 1 個待核准），`list_sessions` 回傳 `latest_run.status = paused`、`pending_approvals = 2`；`update_session` 後 `title` 與 `meta.title` 一致。
-19. **使用者指示保留**【M5】：寫入 `metadata.source=user` 與 `source=step` 的事件各一筆，標為已整併並設為 40 天前，`purge_messages(30)` 只刪除後者；`list_messages(scope, metadata_filter={"source": "user"})` 只回傳前者。
-20. **AST 存取**【M3】：`save_ast` 存入大型 JSON 後 `get_ast` 還原內容完全一致，`ast_blob` 明顯小於原始 JSON；`expected_hash` 不符時回傳 None；`delete_file` 後對應的 `file_asts` 一併刪除。
+10. **工作佇列**：兩個 worker 同時 `claim_job` 1,000 筆工作，每筆恰好被領取一次；當機遺留的工作在 `requeue_stale_seconds` 後自動回到佇列。
+11. **外部檔案**：`register_external_file` 不複製檔案、重複登記回傳同一個 `file_id`；`delete_file` 不刪除原始檔；`detect_changes` 正確回報新增、修改、刪除。
+12. **記憶時效**：`invalidate_fact` 後，`get_facts` 預設不回傳該事實，`include_invalid=True` 時回傳。
+13. **Checkpoint 存取**：同一 thread 寫入 cp1→cp2→cp3 後，`get_checkpoint` 不給 id 回傳 cp3；給 cp1 回傳 cp1；從 cp1 分支寫入 cp2' 後，`list_checkpoints` 能看到兩條分支（以 `parent_checkpoint_id` 可還原樹狀結構）；blob 原樣讀回（逐 byte 相同）。
+14. **Checkpoint writes**：`idx ≥ 0` 重複寫入不覆蓋原值，`idx < 0` 覆蓋；`delete_checkpoint_thread` 後該 thread 的 checkpoint 與 writes 全部消失，其他 thread 不受影響。
+15. **Code edit 紀錄**：一個跨 2 檔的 `record_code_edit` 後，`get_code_edit` 讀回兩個檔案，`before_content`（含 CRLF 與中文）逐 byte 相同；同一 `edit_id` 再寫一次回 `CONFLICT`；`mark_code_edit_undone` 第一次回傳 True、第二次 False；`list_code_edits(path=...)` 只回傳涉及該檔的修改；`purge_code_edits` 只刪除超過天數的紀錄。
+16. **State 交易與冪等**：`commit_run_state` 帶同一 `commit_id` 呼叫兩次，事件只有一份、兩次回傳相同 `seqs`；在寫入 checkpoint 時模擬例外，run 欄位與事件都沒有寫入；兩個用戶端同時對同一 run 各 commit 100 次，`seq` 為 1–200 連續且不重複。
+17. **Session 摘要**：一個 session 有主 run（`paused`）與兩個子 run（各 1 個待核准），`list_sessions` 回傳 `latest_run.status = paused`、`pending_approvals = 2`；`update_session` 後 `title` 與 `meta.title` 一致。
+18. **使用者指示保留**：寫入 `metadata.source=user` 與 `source=step` 的事件各一筆，標為已整併並設為 40 天前，`purge_messages(30)` 只刪除後者；`list_messages(scope, metadata_filter={"source": "user"})` 只回傳前者。
+19. **AST 存取**：`save_ast` 存入大型 JSON 後 `get_ast` 還原內容完全一致，`ast_blob` 明顯小於原始 JSON；`expected_hash` 不符時回傳 None；`delete_file` 後對應的 `file_asts` 一併刪除。
+
+**L4 Storage Gateway**
+
+20. **用戶端一致性**：同一組測試（1–19）分別透過 `StorageClient`、`AsyncStorageClient`、`LocalStorageClient` 執行，結果完全相同。
+21. **bytes 與向量編碼**：含 CRLF、中文、`\x00` 的 bytes 與 1024 維向量經 HTTP 往返後逐 byte／逐值相同；`$f32` 與數字陣列兩種寫法寫入的向量檢索結果相同。
+22. **batch**：5 個 op 的 batch 中第 4 個失敗時，前 3 個都沒有寫入，回應的 `op_index` 為 3；batch 放入讀取方法或 `claim_job` 時回 `INVALID_ARGUMENT`；超過 `batch_max_ops` 時回 `INVALID_ARGUMENT`。
+23. **錯誤對應**：5.6 的每一種例外都回傳對應的錯誤碼與 HTTP 狀態，Gateway 程序不中止。
+24. **讀寫並行**：一個用戶端持續寫入（每秒數百筆）時，另一個用戶端的檢索 p95 不超過 6.4 的目標，且沒有任何 `database is locked`。
+25. **寫入佇列滿**：把 `queue_max` 設為 10 並同時送 50 個寫入，多出來的立即回 `STORAGE_BUSY`；同時間 `health` 與讀取照常回應。
+26. **重試只限冪等**：在 `commit_run_state` 回應前切斷連線，`StorageClient` 自動重試，事件不重複；對 `create_run` 做同樣的事，用戶端不重試並回報錯誤。
+27. **獨佔**：Gateway 執行中時，第二個 Gateway 與 `LocalStorageClient` 指向同一個 `storage/` 都拒絕啟動。
+28. **版本檢查**：`api_version` 主版本不同或 `embedding_dim` 不同時，`StorageClient` 拋 `StorageVersionError`。
+29. **Gateway 重啟**：L3 server 與 worker 執行中重啟 Gateway，L3 不需重啟即恢復；重啟期間的呼叫回 `SOURCE_UNAVAILABLE`，不當機。
+30. **只聽本機**：`listen.host` 設成 `0.0.0.0` 時 Gateway 拒絕啟動。
+31. **跨平台**：Windows 與 macOS 上 1–30 都通過。
+
+---
+
+## 8. 專案結構【提案】
+
+```
+ctxstore/
+├─ storage.yaml
+├─ src/ctxstore/
+│  ├─ manager/       # StorageManager：各類方法、斷詞、遷移
+│  ├─ gateway/       # MethodRegistry、pipeline、寫入佇列、讀取連線池、HTTP adapter
+│  └─ __main__.py    # python -m ctxstore（啟動 Gateway）
+├─ client/           # ctxstore-client 套件：StorageClient、AsyncStorageClient、LocalStorageClient、編碼
+├─ migrations/
+└─ tests/
+   ├─ manager/       # 驗收 1–19（以 LocalStorageClient 執行）
+   └─ gateway/       # 驗收 20–31
+```
+
+`client/` 是獨立發布的小套件（只依賴 httpx 與 pydantic），L3 只安裝它；`LocalStorageClient` 放在 `ctxstore` 主套件，避免 L3 正式執行時依賴 L4 的實作。
+
+## 9. 建議實作順序【提案】
+1. StorageManager 的 schema、遷移、File、Index、Search（含 jieba 斷詞與 sqlite-vec），以 `LocalStorageClient` 跑驗收 1–9
+2. Jobs、Memory、JSON、Graph，驗收 10–12
+3. State、Checkpoint、Code Edit、AST，驗收 13–19（L2–L3 的狀態保存要靠這一步）
+4. Gateway：MethodRegistry、HTTP adapter、編碼、錯誤對應、寫入佇列，驗收 20–25
+5. `StorageClient` 的重試、版本檢查、`batch` 寫法，以及獨佔鎖，驗收 26–31
+
+## 10. 留給實作者決定
+- HTTP 框架（FastAPI、Starlette 或 aiohttp）與用戶端的連線池大小。
+- 寫入佇列的實作方式（`queue.Queue` + 執行緒，或 asyncio + 專用執行緒）。
+- `$f32` 以外是否支援其他向量編碼（例如 int8）。
+- 快取要放哪些查詢結果，以及寫入後如何清除。
+- log 的存放位置與輪替方式。
+- 測試框架與 CI；Windows / macOS 的 CI runner 設定。
+
+---
+
+# 第 5 部　全系統驗收、待決事項、實作順序
+
+## 5.1 系統驗收（端到端）
+
+各部的驗收標準照舊（第 1 部 15、第 2 部 20、第 3 部 11、第 4 部 7）。以下是只有在四層一起跑時才能驗證的項目：
+
+1. **完整流程**：在 L1 送出「找出 `Invoice.total` 被誰呼叫，並說明計算方式」，L2 選 ReAct，呼叫 `l3.search` 與 `l3.code_symbol`，回答中引用 `code://` URI；L4 的 `runs`、`run_events`、`checkpoints` 都有對應資料。
+2. **重開舊 session**：關掉 L1、重啟 L2，再打開該 session，看到完整對話與使用者指示（來自 `memory_list`）。
+3. **L3 中斷與恢復**：執行中停掉 L3 server，run 進入 `paused(state_unavailable)`，L1 顯示 L3 不可用；重啟 L3 後補寫成功，按繼續可以完成，`run_events` 的 `seq` 連續、無重複。
+4. **L4 中斷與恢復**：執行中停掉 L4 Gateway，run 進入 `paused(state_unavailable)`，L3 不當機、`index_status` 顯示 L4 不可用；重啟 L4 後不需重啟 L3、L2，按繼續可以完成，`seq` 連續、無重複。
+5. **code_edit 核准**：agent 呼叫 `l3.code_edit`（`dry_run=false`）時 L1 出現核准卡片；拒絕後 repo 檔案不變；核准後檔案改變、`code_edits` 有紀錄、`index_status` 看到 priority 0 的 job。
+6. **code_edit 與 L4 失敗**：核准後、L3 寫入 L4 前停掉 L4 Gateway，repo 檔案還原為修改前內容，agent 收到 `SOURCE_UNAVAILABLE`。
+7. **state 工具隱藏**：L2 的 agent 工具清單、L1 的工具時間軸都看不到 `state_*`、`memory_write`、`memory_list`。
+8. **只有 L4 碰儲存**：L1、L2 的設定與程式碼中沒有 SQLite 路徑、L4 位址或任何資料庫連線；L3 的設定只有 L4 Gateway 的 URL，沒有 `storage/` 路徑；系統執行中，`storage/db/agent_system.db` 只被 L4 Gateway 程序開啟。
+9. **追查一次呼叫**：同一個 `request_id` 可以在 L3 與 L4 的 log 中找到對應的紀錄。
+10. **跨平台**：Windows 與 macOS 上，L3、L4 以 Python 直接執行時，1–9 都通過。
+
+## 5.2 待決事項
+
+| # | 事項 | 建議 |
+|---|---|---|
+| P1 | 是否要讓 agent 直接查詢 AST 節點（`file_asts` 已定為必用，但目前只有 L3 內部使用） | 需要時另外設計查詢工具，並注意 agent 工具數上限 10 |
+| P2 | `run_events`、session、run 的保留期限與刪除方式 | 本版不自動清除；之後新增「刪除 session」的 REST 端點、state 工具與 L4 方法 |
+| P3 | L2 的 tool call 與 L3、L4 的 log 如何對應 | L2 呼叫 L3 時帶 `X-Run-Id` header，L3 寫進 log 並連同 `request_id` 轉給 L4【提案】 |
+| P4 | L4 Gateway 日後是否開放給 L3 以外的服務（例如報表、離線分析） | 本版只給 L3【決定】；若要開放，需要先加上身分驗證與唯讀權限 |
+| P5 | 練習階段之後若要部署到公司伺服器（L3、L4 共用，L1、L2 在個人電腦） | 需要身分驗證與多使用者，屬下一版；L4 Gateway 已經是獨立服務，這部分不需改架構 |
+
+## 5.3 全系統實作順序【提案】
+
+L1、L2、L3 都有假的下一層可以先開發（`fake_l2.py`、`InMemoryStateStore`、`LocalStorageClient`），所以可以平行進行：
+
+| 階段 | L4 | L3 | L2 | L1 |
+|---|---|---|---|---|
+| 1 | StorageManager 全部方法，以 `LocalStorageClient` 驗收（第 4 部 9 的 1–3） | — | StateStore（記憶體版）、Surface、ReAct、REST/SSE | fake_l2、Client、reducer |
+| 2 | L4 Gateway、`StorageClient`（第 4 部 9 的 4–5） | Core + 應用層（ToolRegistry）+ L3 Gateway（三個端點）+ CLI + **state 模組** + worker 骨架 | 停止／繼續、上限、重啟復原 | 版面、對話、控制列 |
+| 3 | — | Docs 模組 | 換成 `L3McpStateStore`，**第一次整合 L2–L3–L4** | 對接真正的 L2 |
+| 4 | — | Code 模組（含 `code_edit`） | Plan-and-Execute、核准流程（含 `code_edit`） | 核准卡片、儀表板 |
+| 5 | — | DB 模組 | Graph、Router、子 agent | 子 agent、評分面板 |
+| 6 | — | Memory 模組（`memory_list`、整併） | Memory Bridge、Context Manager、內建 Graph | 設定、多語系、打包 |
+| 7 | 全系統驗收（5.1） |||  |
+
+L3 在階段 2 開始前可以先用 `LocalStorageClient` 開發；L4 Gateway 完成後，只要把設定換成 Gateway 的 URL，L3 程式不需修改。
