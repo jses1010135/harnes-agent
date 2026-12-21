@@ -12,43 +12,63 @@
 
 使用者在桌面 App（L1）下任務。L2 選擇推理方式（loop）並執行，透過 MCP 呼叫 L3 取得程式碼、文件、資料庫與記憶等知識，也透過外部 MCP server（GitHub、Slack 等）做動作。L3 的所有內部資料存在 L4，並且只經過 L4 Storage Gateway 存取。
 
+每一層都拆成相同的三段：**對外介面**（接收上一層的呼叫）→ **核心**（這一層的邏輯）→ **對下層的用戶端**（呼叫下一層）。L4 是最底層，沒有對下層的用戶端，核心直接操作儲存。
+
 ```mermaid
 flowchart LR
-    U((使用者)) --> L1
+    U((使用者)) --> UI
     subgraph PC [使用者電腦（Windows / macOS）]
-      L1["L1 桌面 App<br/>NiceGUI native"]
-      L2["L2 Agent Loop<br/>FastAPI 127.0.0.1:8700"]
+      subgraph L1P ["L1（一個程序）"]
+        UI["畫面<br/>NiceGUI native"]
+        C1["L2 Client<br/>REST + SSE 用戶端"]
+        UI --> C1
+      end
+      subgraph L2P ["L2（一個程序）"]
+        WS["L2 Web Server<br/>FastAPI 127.0.0.1:8700<br/>REST + SSE"]
+        AL["Agent Loop<br/>Run Manager · Router · loops · 子 agent<br/>核准 · 上限 · Context Manager"]
+        MC["MCP Client<br/>Tool Gateway · StateStore"]
+        WS --> AL --> MC
+      end
       subgraph L3P ["L3（兩個程序）"]
-        GW["L3 Gateway<br/>127.0.0.1:8600<br/>/mcp · /state-mcp · /admin-mcp"]
-        WK["L3 索引 worker"]
+        subgraph L3S ["server 程序"]
+          GW["L3 Gateway<br/>127.0.0.1:8600<br/>/mcp · /state-mcp · /admin-mcp"]
+          MOD["知識模組<br/>code · docs · db · memory · state<br/>Core：檢索 · URI · 預算"]
+          SC3["StorageClient"]
+          GW --> MOD --> SC3
+        end
+        subgraph L3W ["worker 程序"]
+          WK["索引 worker<br/>解析 · 切塊 · embedding · 摘要"]
+          SCW["StorageClient"]
+          WK --> SCW
+        end
       end
       subgraph L4P ["L4（一個程序）"]
         SG["L4 Storage Gateway<br/>127.0.0.1:8650 /v1"]
+        SM["StorageManager<br/>寫入佇列 · 讀取連線池"]
         DB[("storage/<br/>SQLite + FTS5 + sqlite-vec<br/>檔案、JSON")]
+        SG --> SM --> DB
       end
       OL["Ollama + 本地 embedding"]
     end
-    L1 -- "REST + SSE" --> L2
-    L2 -- "MCP /mcp（agent 工具）" --> GW
-    L2 -- "MCP /state-mcp（狀態、記憶寫入）" --> GW
-    L2 -- MCP --> EXT["外部 MCP server<br/>GitHub / Slack ..."]
-    L2 -- HTTPS --> LLM["雲端 LLM（可換本地）"]
-    GW -- "HTTP（StorageClient）" --> SG
-    WK -- "HTTP（StorageClient）" --> SG
-    SG --> DB
-    GW -- 唯讀 --> XDB[("公司資料庫<br/>PG / MySQL / Mongo / ES / Neo4j")]
-    WK -- 就地讀取 --> REPO["Git repos / 文件資料夾"]
-    GW -- "code_edit（核准後）" --> REPO
+    C1 -- "REST + SSE" --> WS
+    MC -- "MCP /mcp（agent 工具）<br/>MCP /state-mcp（狀態、記憶寫入）" --> GW
+    MC -- MCP --> EXT["外部 MCP server<br/>GitHub / Slack ..."]
+    AL -- HTTPS --> LLM["雲端 LLM（可換本地）"]
+    SC3 -- "HTTP /v1" --> SG
+    SCW -- "HTTP /v1" --> SG
+    MOD -- 唯讀 --> XDB[("公司資料庫<br/>PG / MySQL / Mongo / ES / Neo4j")]
+    MOD -- "code_edit（核准後）" --> REPO["Git repos / 文件資料夾"]
+    WK -- 就地讀取 --> REPO
     WK --> OL
-    GW --> OL
+    MOD --> OL
 ```
 
-| 層 | 職責 | 技術 | 程序與位址 |
-|---|---|---|---|
-| L1 | 桌面 App：送任務、看進度、核准、停止 | Python、NiceGUI native、httpx | 1 個視窗 |
-| L2 | Agent 的大腦：loop、子 agent、核准、上限 | Python、LangGraph、FastAPI、MCP client | `127.0.0.1:8700` |
-| L3 | 知識層：code / docs / db / memory 四模組，加上保存 L2 狀態的 state 模組 | Python、FastMCP、tree-sitter、Docling、本地模型 | L3 Gateway `127.0.0.1:8600`、索引 worker |
-| L4 | 儲存：SQLite + FTS5 + sqlite-vec、檔案、JSON | Python、SQLite、HTTP（JSON） | L4 Storage Gateway `127.0.0.1:8650` |
+| 層 | 對外介面 | 核心 | 對下層的用戶端 | 程序與位址 |
+|---|---|---|---|---|
+| L1 | 畫面（NiceGUI native）：送任務、看進度、核准、停止 | 畫面狀態 `RunView` 與事件處理 | L2 Client（httpx、httpx-sse）→ L2 Web Server | 1 個視窗 |
+| L2 | L2 Web Server（FastAPI）：REST + SSE | Agent Loop（LangGraph）：Run Manager、Router、loops、子 agent、核准、上限、Context Manager | MCP Client：Tool Gateway（知識工具、外部工具）、StateStore（`/state-mcp`）→ L3 Gateway | `127.0.0.1:8700` |
+| L3 | L3 Gateway（FastMCP）：`/mcp`、`/state-mcp`、`/admin-mcp` | 知識模組（code、docs、db、memory、state）與 Core（檢索、URI、預算）；索引 worker（獨立程序，沒有對外介面） | StorageClient（httpx）→ L4 Storage Gateway | L3 Gateway `127.0.0.1:8600`、索引 worker |
+| L4 | L4 Storage Gateway（FastAPI）：HTTP `/v1` | StorageManager：寫入佇列、讀取連線池、資料表與索引 | —（直接操作 `storage/`） | `127.0.0.1:8650` |
 
 **連線規則**：每一層只連它的下一層。L1 只連 L2；L2 只連 L3（另可直接連外部 MCP server 與 LLM）；L3 只連 L4（另以唯讀帳號直連公司資料庫）；L4 不主動連任何層。下層只回應呼叫，不主動連上層。
 
