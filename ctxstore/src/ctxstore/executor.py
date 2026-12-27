@@ -80,25 +80,30 @@ class _ReadJob:
         self._fn = fn
         # Held while interrupting, so that the thread's next job is never interrupted.
         self._lock = threading.Lock()
-        self._connections: tuple = ()
+        self._connections: list = []
 
     def run(self) -> Any:
-        connections = (self._manager._conn(), self._manager._query_only_conn())
+        # The live list: a connection that fn is the first on this thread to open (the
+        # query-only one) joins it, so interrupt() reaches it too.
+        connections = self._manager._thread_connections()
         with self._lock:
             self._connections = connections
         try:
             return self._fn()
         finally:
             with self._lock:
-                self._connections = ()
+                self._connections = []
             # An interrupted COMMIT would leave this thread reading an old snapshot.
             for conn in connections:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                except Exception:
+                    log.exception("cannot roll back after a read")
 
     def interrupt(self) -> None:
         with self._lock:
-            for conn in self._connections:
+            for conn in list(self._connections):
                 conn.interrupt()
 
 

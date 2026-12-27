@@ -13,7 +13,7 @@ from ctxstore.errors import (
     StorageNotFoundError,
     StorageTimeoutError,
 )
-from ctxstore.executor import Executor
+from ctxstore.executor import Executor, _ReadJob
 from ctxstore.manager import StorageManager
 from ctxstore.registry import MethodRegistry
 
@@ -388,6 +388,21 @@ async def test_batch_timeout_says_the_write_may_still_complete(slow_executor_tim
         await first
 
 
+@pytest.fixture
+def bounded_queries(manager, monkeypatch):
+    """SLOW_SQL gives up after 8 s by itself, so a lost interrupt fails a test (at
+    pool_is_free's 3 s) instead of hanging the teardown that waits for the reader."""
+    give_up = time.monotonic() + 8
+    open_connection = manager._open
+
+    def bounded():
+        conn = open_connection()
+        conn.set_progress_handler(lambda: time.monotonic() > give_up, 10_000)
+        return conn
+
+    monkeypatch.setattr(manager, "_open", bounded)
+
+
 # Counts for a very long time unless it is interrupted.
 SLOW_SQL = ("SELECT count(*) FROM (WITH RECURSIVE c(x) AS "
             "(SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT x FROM c)")
@@ -402,7 +417,7 @@ async def pool_is_free(ex):
             assert time.monotonic() < deadline, "the reader thread is still busy"
 
 
-async def test_read_timeout_interrupts_the_query(make_executor):
+async def test_read_timeout_interrupts_the_query(make_executor, bounded_queries):
     ex = make_executor(pool_size=1, timeout=0.2)
     with pytest.raises(StorageTimeoutError) as caught:
         await ex.call("execute_query", {"sql": SLOW_SQL})
@@ -410,7 +425,8 @@ async def test_read_timeout_interrupts_the_query(make_executor):
     assert await pool_is_free(ex) == []
 
 
-async def test_read_timeout_reaches_a_query_that_starts_later(make_executor, manager, monkeypatch):
+async def test_read_timeout_reaches_a_query_that_starts_later(
+        make_executor, manager, monkeypatch, bounded_queries):
     """The timeout fires between statements, where one interrupt() would be lost."""
     ex = make_executor(pool_size=1, timeout=0.1)
 
@@ -426,3 +442,30 @@ async def test_read_timeout_reaches_a_query_that_starts_later(make_executor, man
     # The interrupted thread's connection is not left inside the old transaction.
     await ex.call("save_message", {"session_id": "s", "role": "user", "content": "a"})
     assert len(await ex.call("get_messages", {"session_id": "s"})) == 1
+
+
+# --- the read job's connections ---
+
+async def test_a_read_does_not_open_the_query_only_connection(make_executor, manager, monkeypatch):
+    ex = make_executor(pool_size=1)
+    opened = []
+    open_connection = manager._open
+    monkeypatch.setattr(manager, "_open", lambda: opened.append(1) or open_connection())
+    await ex.call("get_messages", {"session_id": "s"})
+    assert len(opened) == 1                    # the reader's own connection, no second one
+
+
+def test_a_failing_cleanup_rollback_does_not_hide_the_error(caplog):
+    class Broken:
+        in_transaction = True
+
+        def execute(self, sql):
+            raise sqlite3.OperationalError("rollback failed")
+
+    def fail():
+        raise StorageNotFoundError("the original")
+
+    job = _ReadJob(SimpleNamespace(_thread_connections=lambda: [Broken()]), fail)
+    with pytest.raises(StorageNotFoundError, match="the original"):
+        job.run()
+    assert "rollback failed" in caplog.text

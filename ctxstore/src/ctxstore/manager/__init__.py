@@ -84,6 +84,7 @@ class StorageManager(
         conn = getattr(self._local, "conn", None)
         if conn is None:
             conn = self._local.conn = self._open()
+            self._thread_connections().append(conn)
         return conn
 
     def _query_only_conn(self) -> sqlite3.Connection:
@@ -93,7 +94,15 @@ class StorageManager(
             conn = self._open()
             conn.execute("PRAGMA query_only=ON")
             self._local.query_only_conn = conn
+            self._thread_connections().append(conn)
         return conn
+
+    def _thread_connections(self) -> list[sqlite3.Connection]:
+        """The connections this thread has opened; the same list, which grows, on every call."""
+        opened = getattr(self._local, "opened", None)
+        if opened is None:
+            opened = self._local.opened = []
+        return opened
 
     def _open(self) -> sqlite3.Connection:
         conn = open_connection(self._db_path)

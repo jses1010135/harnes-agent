@@ -76,6 +76,8 @@ async def _serve(
     refusal = _refusal(request, hosts)
     try:
         if refusal is not None:
+            # R21: a refusal is INVALID_ARGUMENT in the body with HTTP 403/415 (set below);
+            # clients go by error.code, not the status.
             raise StorageInvalidArgument(refusal[1])
         wire = await work()
         # A write has committed by now, so a failure here is not the caller's bad argument.
