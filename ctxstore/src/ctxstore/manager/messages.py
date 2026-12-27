@@ -8,6 +8,12 @@ from ctxstore.registry import method
 
 _TRANSIENT = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRUPT)
 
+MESSAGE_COLUMNS = "id, session_id, role, content, scope, kind, consolidated, metadata, created_at"
+
+
+def message_row(row: sqlite3.Row) -> dict:
+    return {**dict(row), "metadata": json.loads(row["metadata"])}
+
 
 class MessagesMixin:
     @method("write")
@@ -37,11 +43,10 @@ class MessagesMixin:
         if limit < 1:
             raise ValueError("limit must be at least 1")
         rows = self._conn().execute(
-            "SELECT id, session_id, role, content, scope, kind, consolidated, metadata, created_at"
-            " FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            f"SELECT {MESSAGE_COLUMNS} FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
             (session_id, limit),
         ).fetchall()
-        return [{**dict(row), "metadata": json.loads(row["metadata"])} for row in reversed(rows)]
+        return [message_row(row) for row in reversed(rows)]
 
     @method("read")
     def execute_query(self, sql: str, params: list = []) -> list[dict]:
