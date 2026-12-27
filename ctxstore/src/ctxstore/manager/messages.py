@@ -18,7 +18,7 @@ def to_json(value) -> str:
     """JSON text of a caller's value; ValueError if it has no JSON form."""
     try:
         return json.dumps(value, ensure_ascii=False, allow_nan=False)
-    except (TypeError, OverflowError) as error:
+    except (TypeError, OverflowError, RecursionError) as error:
         raise ValueError(f"not JSON serialisable: {error}") from None
 
 
