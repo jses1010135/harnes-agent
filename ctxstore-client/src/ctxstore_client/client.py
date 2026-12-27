@@ -204,7 +204,8 @@ class _ClientBase:
         """_transport_error, saying so if a write that is not sent again may have happened."""
         failure, again = _transport_error(error)
         if verb == "POST" and not retry and isinstance(error, _AFTER_SENDING):
-            failure = StorageUnavailableError(f"{failure.message}; the write may have completed")
+            # A timeout stays TIMEOUT; a cut connection stays UNAVAILABLE.
+            failure = type(failure)(f"{failure.message}; the write may have completed")
             failure.__cause__ = error
             again = False
         return failure, again

@@ -440,8 +440,10 @@ def test_backup_timeout_is_a_parameter():
 
 # --- V2: a write whose answer was lost ---
 
-SENT = [httpx.ReadError, httpx.RemoteProtocolError, httpx.ReadTimeout,
-        httpx.WriteError, httpx.WriteTimeout]
+CUT = [httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError]
+TIMED_OUT = [httpx.ReadTimeout, httpx.WriteTimeout]
+SENT = CUT + TIMED_OUT
+LOST = [(e, StorageUnavailableError) for e in CUT] + [(e, StorageTimeoutError) for e in TIMED_OUT]
 MAYBE = "the write may have completed"
 
 
@@ -452,21 +454,22 @@ def raiser(error):
     return raising
 
 
-@pytest.mark.parametrize("error", SENT)
+@pytest.mark.parametrize("error, kind", LOST)
 @pytest.mark.parametrize("call", [
     lambda c: c.save_message(session_id="s", role="user", content="a"),
     lambda c: c.backup(dest_path="x"),
 ])
-def test_a_lost_answer_to_a_write_says_it_may_have_completed(naps, error, call):
+def test_a_lost_answer_to_a_write_says_it_may_have_completed(naps, error, kind, call):
     c, calls = mocked(raiser(error))
-    with pytest.raises(StorageUnavailableError, match=MAYBE):
+    with pytest.raises(kind, match=MAYBE):
         call(c)
     assert len(calls) == 1
 
 
-def test_a_lost_answer_to_a_batch_says_it_may_have_completed(naps):
-    c, _ = mocked(raiser(httpx.ReadTimeout))
-    with pytest.raises(StorageUnavailableError, match=MAYBE):
+@pytest.mark.parametrize("error, kind", LOST)
+def test_a_lost_answer_to_a_batch_says_it_may_have_completed(naps, error, kind):
+    c, _ = mocked(raiser(error))
+    with pytest.raises(kind, match=MAYBE):
         with c.batch() as b:
             b.upsert_item(item={})
 
@@ -487,10 +490,21 @@ def test_a_retryable_call_does_not_say_the_write_may_have_completed(naps, error)
     assert MAYBE not in str(caught.value)
 
 
-async def test_async_lost_answer_to_a_write():
-    c, _ = await amocked(raiser(httpx.ReadError))
-    with pytest.raises(StorageUnavailableError, match=MAYBE):
+@pytest.mark.parametrize("error, kind", LOST)
+async def test_async_lost_answer_to_a_write(error, kind):
+    c, calls = await amocked(raiser(error))
+    with pytest.raises(kind, match=MAYBE):
         await c.save_message(session_id="s", role="user", content="a")
+    assert len(calls) == 1
+    await c.close()
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+async def test_async_write_that_never_connected(error):
+    c, _ = await amocked(raiser(error))
+    with pytest.raises(StorageUnavailableError) as caught:
+        await c.save_message(session_id="s", role="user", content="a")
+    assert "請確認 L4 Storage Gateway 已啟動" in str(caught.value) and MAYBE not in str(caught.value)
     await c.close()
 
 
