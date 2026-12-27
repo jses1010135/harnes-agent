@@ -244,7 +244,8 @@ async def wait_status(client, rid: str, wanted: str, reason: str | None = None,
 
 def assert_valid_history(messages: list[dict]) -> None:
     """As the API takes it: user and assistant take turns, starting and ending with user,
-    and the results of a turn's calls, one each, open the next message."""
+    the results of a turn's calls, one each, open the next message, and no turn ends in
+    thinking."""
     assert [m["role"] for m in messages] == [
         "user" if i % 2 == 0 else "assistant" for i in range(len(messages))]
     assert messages[-1]["role"] == "user"
@@ -253,6 +254,7 @@ def assert_valid_history(messages: list[dict]) -> None:
         blocks = message["content"] if isinstance(message["content"], list) else []
         if message["role"] == "assistant":
             calls = [b["id"] for b in blocks if b["type"] == "tool_use"]
+            assert not blocks or blocks[-1]["type"] not in ("thinking", "redacted_thinking")
             continue
         results = [b["tool_use_id"] for b in blocks if b["type"] == "tool_result"]
         assert sorted(results) == sorted(calls)

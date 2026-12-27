@@ -12,8 +12,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from agentloop.config import L2Config
 from agentloop.llm.client import LLMResponse, Usage
+from agentloop.llm.fake import FakeLLM
 from agentloop.loop.deps import LoopDeps
-from agentloop.loop.react import build_react
+from agentloop.loop.react import REPEATED_ID, build_react
 from agentloop.loop.state import OUTCOME_UNKNOWN, UNEXECUTED
 from agentloop.mcp.state_store import InMemoryStateStore, StateError
 from agentloop.mcp.tool_gateway import ToolCallError, ToolGateway
@@ -757,6 +758,51 @@ async def test_calls_with_the_same_id_are_not_run(client, fake_llm, fake_mcp):
     said = fake_llm.requests[1]["messages"][1]["content"]
     assert [b["id"] for b in said if b["type"] == "tool_use"] == ["x", "y"]  # the API wants that
     assert_valid_requests(fake_llm)
+
+
+async def _with_turn(client, content, stop_reason, then):
+    """A run whose first turn has these very blocks, and then the texts given."""
+    llm, sent = client.services.llm, []
+
+    async def complete(**kwargs):
+        sent.append(kwargs["messages"])
+        if len(sent) == 1:
+            return LLMResponse(content=content, stop_reason=stop_reason, compacted=False,
+                               usage=Usage(input_tokens=1, output_tokens=1), model="fake")
+        return await FakeLLM([{"text": then}]).complete(**kwargs)
+
+    llm.complete = complete
+    _, rid = await start_run(client, "q")
+    return rid, sent
+
+
+@pytest.mark.parametrize("last", [
+    {"type": "thinking", "thinking": "再一次", "signature": "s"},
+    {"type": "redacted_thinking", "data": "x"}])
+async def test_a_turn_left_ending_in_thinking_is_trimmed(client, last):
+    """Without the repeated call, the thinking before it would end the turn."""
+    call = {"type": "tool_use", "id": "same", **SEARCH}
+    first = {"type": "thinking", "thinking": "想", "signature": "s"}
+    rid, sent = await _with_turn(client, [first, call, last, call], "tool_use", "done")
+    await wait_status(client, rid, "completed")
+    assert_valid_history(sent[1])
+    assert sent[1][1]["content"] == [first, call]
+    assert _repeated(sent[1][2])
+
+
+async def test_a_turn_cut_off_while_thinking_adds_no_thinking(client):
+    """An edit after such a turn goes on from a history the API takes."""
+    call = {"type": "tool_use", "id": "a", **SEARCH}
+    cut = {"type": "thinking", "thinking": "想到一半", "signature": "s"}
+    rid, sent = await _with_turn(client, [call, cut], "max_tokens", "done")
+    await wait_status(client, rid, "completed")
+    assert_valid_history(sent[1])
+    assert sent[1][1]["content"] == [call]
+    assert (await _of(client, rid, "llm.thinking"))[0]["text"] == "想到一半"
+
+
+def _repeated(message):
+    return [b["content"] for b in message["content"]] == [REPEATED_ID]
 
 
 @pytest.mark.parametrize("request_", ["approve", "stop"])

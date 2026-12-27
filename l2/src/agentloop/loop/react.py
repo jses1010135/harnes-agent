@@ -84,6 +84,15 @@ def _unique(content: list[dict]) -> list[dict]:
     return kept
 
 
+def _trimmed(content: list[dict]) -> list[dict]:
+    """Without the thinking it ends in, if any (a repeated call left out, or a turn cut off):
+    the API takes no assistant message that ends so."""
+    end = len(content)
+    while end and content[end - 1]["type"] in ("thinking", "redacted_thinking"):
+        end -= 1
+    return content[:end]
+
+
 def _file_of(uri: str) -> str:
     """The path in code://repo/PATH#symbol, as L3 names the file in base_hashes."""
     return uri.partition("://")[2].partition("#")[0].partition("/")[2]
@@ -109,8 +118,9 @@ def build_react(deps: LoopDeps) -> StateGraph:
         response = await deps.llm.complete(
             system=deps.system, messages=state["messages"], tools=tools, on_delta=on_delta)
         answered = sendable(response["content"])
-        content = _unique(answered)
-        if thinking := _text(content, "thinking"):
+        unique = _unique(answered)
+        content = _trimmed(unique)
+        if thinking := _text(answered, "thinking"):
             await deps.emit("llm.thinking", {"step_id": step_id, "text": thinking, "final": True})
         text = _text(content, "text")
         if text:
@@ -122,7 +132,7 @@ def build_react(deps: LoopDeps) -> StateGraph:
         if not calls:
             return {"messages": added, "final": text}
         cut_off = response["stop_reason"] != "tool_use"
-        if cut_off or len(content) < len(answered):
+        if cut_off or len(unique) < len(answered):
             # Cut off (max_tokens or the like), or ids that do not tell the calls apart: they
             # are not run, but each needs a result for the history to be valid, and the model
             # goes on from there.
