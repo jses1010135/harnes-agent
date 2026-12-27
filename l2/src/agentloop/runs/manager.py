@@ -37,7 +37,8 @@ from agentloop.llm.client import LLMClient, LLMError, LLMRefusal, LLMResponse, U
 from agentloop.loop.checkpointer import CommitCheckpointer
 from agentloop.loop.deps import LoopDeps
 from agentloop.loop.registry import LoopSpec
-from agentloop.loop.state import answer_so_far, first_input, further_input, handover
+from agentloop.loop.state import (
+    answer_so_far, first_input, further_input, handover, perhaps_run)
 from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.models import (
     ACTIVE_STATUSES, TRANSIENT, ApiError, CreateRun, EditIn, Event, ResumeIn)
@@ -384,12 +385,17 @@ class RunManager:
             added = self.checkpointer.take(thread_id)
         return added
 
-    async def _add_edits(self, run: _Run, edits: list[str]) -> dict:
-        """The edits not in the run's thread yet go into it (_add_input)."""
+    async def _add_edits(
+        self, run: _Run, edits: list[str], unknown: list[str] | None = None
+    ) -> dict:
+        """The edits not in the run's thread yet go into it (_add_input). unknown are the
+        calls that may have run before a crash, if not as in the record."""
+        if unknown is None:
+            unknown = run.record.get("perhaps_run") or []
         graph = self._graph(run)
         history = (await graph.aget_state(_config(run.thread_id))).values.get("messages")
         if history:
-            values = further_input(history, edits[run.edits_applied:])
+            values = further_input(history, edits[run.edits_applied:], unknown)
         else:
             values = first_input(run.record["prompt"], *edits)
         return await self._add_input(graph, run.thread_id, values, new=not history)
@@ -562,16 +568,25 @@ class RunManager:
             return
         self._hub.finish(run.root_id)
         if run.status == "aborted":
-            await self._delete_threads(run)
+            await self._delete_threads(run.record)
         if run.status == "completed" and run.record.get("parent_run_id") is None:
             self._services.sessions.start_auto_title(run.session_id, run.record["prompt"])
 
-    async def _delete_threads(self, run: _Run) -> None:
+    async def _delete_threads(self, record: dict) -> None:
+        """Those of an aborted run. What cannot be deleted now is left to recover()."""
+        run, left = _Run(record), False
         for thread in run.loop_history:
             try:
                 await self.checkpointer.adelete_thread(thread["thread_id"])
             except Exception as error:  # the run is over all the same
                 log.warning("thread %s is not deleted: %s", thread["thread_id"], error)
+                left = True
+        if not left:
+            try:
+                await self.committer.commit(run.run_id, run_fields={"threads_left": False})
+            except Exception as error:  # kept, or deleted again later: no harm
+                log.warning("run %s: not stored that its threads are gone: %s",
+                            run.run_id, error)
 
     # -- requests to a run
 
@@ -608,6 +623,8 @@ class RunManager:
 
     async def _restarted(self, run: _Run) -> None:
         fields = {"pending_approvals": 0, "approval_ids": []}
+        if run.status in ("running", "pausing"):
+            fields["cut_off"] = True  # maybe in the middle of a tool
         if run.record.get("parent_run_id") is not None:
             # Its events belong in the root's log, whose own pause says what happened.
             fields = {**fields, "status": "paused", "pause_reason": "server_restart"}
@@ -630,12 +647,15 @@ class RunManager:
             "approval_id": approval_id, "run_id": run.run_id, "decision": "void",
             "by": "system"}) for approval_id in run.record.get("approval_ids") or []]
 
-    async def _remember(self, run: _Run, text: str, message_kind: str) -> list[Event]:
-        """Keep what the user said in L3's memory (D15): the events to tell of it."""
+    async def _remember(self, run: _Run, text: str, message_kind: str) -> None:
+        """Keep what the user said in L3's memory (D15), once the run has it."""
         if await self._services.sessions.save_instruction(
                 run.session_id, run.run_id, text, message_kind):
-            return []
-        return [self._event(run, "memory.error", _lost(message_kind))]
+            return
+        try:
+            await self._commit(run, events=[self._event(run, "memory.error", _lost(message_kind))])
+        except Exception as error:  # kept, or not: the request is done either way
+            log.warning("run %s: its memory.error is not stored yet: %s", run.run_id, error)
 
     async def stop(self, run_id: str) -> dict:
         async with self._requested(
@@ -643,14 +663,15 @@ class RunManager:
             at_work = run.status in ("running", "pausing")
             if run.status == "pausing" and run.record["pause_reason"] == "user_stop":
                 raise ApiError(409, "the run is stopping already")
-            if run.status == "queued":
-                await self._cancel(run)
+            queued = run.status == "queued"
             fields = {} if at_work else {"pending_approvals": 0, "approval_ids": []}
             try:
                 await self._set_status(run, "pausing" if at_work else "paused", "user_stop",
                                        fields=fields, events=self._voided(run))
             except StateUnavailable:
                 pass  # kept
+            if queued:  # only now: a run whose stop is refused still needs its task
+                await self._cancel(run)
             return run.summary
 
     async def edit(self, run_id: str, body: EditIn) -> dict:
@@ -658,16 +679,15 @@ class RunManager:
             edits = [*run.edits, body.prompt]
             if run.status == "awaiting_approval":  # its step has ended: it goes on at once
                 cp = await self._add_edits(run, edits)
-                events = [*self._voided(run), *await self._remember(run, body.prompt, "edit")]
-                await self._resumed(
-                    run, events, {"edits": edits, "edits_applied": len(edits)}, cp)
-                return run.summary
-            events = await self._remember(run, body.prompt, "edit")
-            try:
-                await self._set_status(run, "pausing", "edit_pending",
-                                       fields={"edits": edits}, events=events)
-            except StateUnavailable:
-                pass  # kept
+                await self._resumed(run, self._voided(run),
+                                    {"edits": edits, "edits_applied": len(edits)}, cp)
+            else:
+                try:
+                    await self._set_status(run, "pausing", "edit_pending",
+                                           fields={"edits": edits}, events=[])
+                except StateUnavailable:
+                    pass  # kept
+            await self._remember(run, body.prompt, "edit")
             return run.summary
 
     async def resume(self, run_id: str, body: ResumeIn) -> dict:
@@ -677,6 +697,11 @@ class RunManager:
             events: list[Event] = []
             fields: dict = {"edits": edits, "edits_applied": len(edits)}
             cp = None
+            if run.record.get("cut_off"):
+                values = (await self._graph(run).aget_state(_config(run.thread_id))).values
+                fields["cut_off"] = False
+                found = perhaps_run(values, self._services.tools.needs_approval)
+                fields["perhaps_run"] = [*(run.record.get("perhaps_run") or []), *found]
             if body.limits is not None:
                 fields["limits"] = run.limits.replaced(body.limits).to_dict()
             if spec.name != run.loop:
@@ -685,10 +710,10 @@ class RunManager:
                 events.append(self._event(
                     run, "loop.selected", {"loop": spec.name, "reason": "使用者指定"}))
             elif len(edits) > run.edits_applied:
-                cp = await self._add_edits(run, edits)
-            if body.edit_prompt is not None:
-                events += await self._remember(run, body.edit_prompt, "resume_edit")
+                cp = await self._add_edits(run, edits, fields.get("perhaps_run"))
             await self._resumed(run, events, fields, cp)
+            if body.edit_prompt is not None:
+                await self._remember(run, body.edit_prompt, "resume_edit")
             return run.summary
 
     async def _other_loop(
@@ -728,7 +753,8 @@ class RunManager:
     async def abort(self, run_id: str) -> dict:
         async with self._requested(run_id, "paused") as run:
             try:
-                await self._set_status(run, "aborted", events=[])
+                await self._set_status(run, "aborted", events=[],
+                                       fields={"threads_left": True})
             except StateUnavailable:
                 pass  # kept: the run ends once it is sent
             else:
@@ -773,6 +799,9 @@ class RunManager:
                         raise
                     except Exception:
                         log.exception("run %s is not recovered", run_id)
+        for record in await self._store.run_list(None, ["aborted"]):
+            if record.get("threads_left"):
+                await self._delete_threads(record)
 
     # -- reading
 

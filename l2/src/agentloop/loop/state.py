@@ -1,8 +1,10 @@
 """The state every loop graph shares, and how what the user says later joins its history."""
 
+from collections.abc import Callable, Collection
 from typing import Annotated, TypedDict
 
 UNEXECUTED = "使用者修改了指示，工具未執行"
+OUTCOME_UNKNOWN = "伺服器中斷，工具可能已執行，請先確認結果"
 
 
 def _blocks(content: str | list[dict]) -> list[dict]:
@@ -57,12 +59,28 @@ def tool_result(call: dict, text: str, is_error: bool) -> dict:
             "is_error": is_error}
 
 
-def further_input(history: list[dict], texts: list[str]) -> dict:
-    """What the user says next in a thread. The calls of the last turn that were not run are
-    answered as such, and an answer given before no longer ends the run."""
-    unrun = [tool_result(call, UNEXECUTED, True) for call in tool_calls(history[-1])]
+def further_input(
+    history: list[dict], texts: list[str], unknown: Collection[str] = ()
+) -> dict:
+    """What the user says next in a thread. The calls of the last turn without a result are
+    answered as not run, or, those in unknown (ids), as perhaps run; and an answer given
+    before no longer ends the run."""
+    unrun = [tool_result(call, OUTCOME_UNKNOWN if call["id"] in unknown else UNEXECUTED, True)
+             for call in tool_calls(history[-1])]
     message = {"role": "user", "content": [*unrun, *_text_blocks(texts)]}
     return {"messages": [message], "final": None}
+
+
+def perhaps_run(values: dict, needs_approval: Callable[[str, dict], bool]) -> list[str]:
+    """For a thread whose process ended while the run was at work: the ids of the calls that
+    may have been run without a result. None while a call still had to be approved, as a
+    turn's calls are run after all its approvals."""
+    messages = values.get("messages")
+    calls = tool_calls(messages[-1]) if messages else []
+    if not values.get("decisions") and any(
+            needs_approval(call["name"], call["input"]) for call in calls):
+        return []
+    return [call["id"] for call in calls]
 
 
 def answer_so_far(values: dict) -> str:

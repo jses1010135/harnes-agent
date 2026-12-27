@@ -5,8 +5,9 @@ import asyncio
 import pytest
 
 from agentloop.loop.react import build_react
-from agentloop.loop.state import UNEXECUTED, append_only
-from agentloop.mcp.state_store import StateUnavailable
+from agentloop.loop.state import OUTCOME_UNKNOWN, UNEXECUTED, append_only
+from agentloop.mcp.state_store import StateError, StateUnavailable
+from agentloop.models import EditIn, ResumeIn
 from conftest import (
     all_events, assert_valid_requests, start_run, status, wait_event, wait_status, wait_until)
 
@@ -896,3 +897,141 @@ async def test_a_request_for_a_run_not_recovered_yet(services_factory, store, cl
     client = client_for(services_factory(store))
     await _post(client, rid, "resume")
     assert (await wait_status(client, rid, "completed"))["result"] == "ok"
+
+
+# -- follow-ups of the control requests (Task 8 A)
+
+class _Refusing:
+    """The store refuses the commits when() holds for, until it is ended."""
+
+    def __init__(self, store, when):
+        self._store, self._real, self._when = store, store.commit, when
+        store.commit = self._commit
+
+    async def _commit(self, commit_id, run_id, **kwargs):
+        if self._when(kwargs):
+            raise StateError("INVALID_ARGUMENT", "refused")
+        return await self._real(commit_id, run_id, **kwargs)
+
+    def end(self):
+        self._store.commit = self._real
+
+
+def _status_is(wanted):
+    return lambda kwargs: (kwargs["run_fields"] or {}).get("status") == wanted
+
+
+async def _crashed_in_a_tool(client, llm, fake_mcp, restart, turn=SEARCH):
+    """A run whose process ended while its first turn's tools ran."""
+    _, rid = await start_run(client, "q")
+    started, never = asyncio.Event(), asyncio.Event()
+
+    async def stall():
+        started.set()
+        await never.wait()
+
+    fake_mcp.stall = stall
+    llm.release_turn(turn)
+    await started.wait()
+    client = await restart(client)
+    fake_mcp.stall = None
+    never.set()
+    await wait_status(client, rid, "paused", reason="server_restart")
+    return client, rid
+
+
+async def test_an_edit_after_a_crash_in_a_tool_says_the_outcome_is_unknown(
+        client, gated_llm, fake_mcp, restart):
+    """A1: the tool may have run."""
+    client, rid = await _crashed_in_a_tool(client, gated_llm, fake_mcp, restart)
+    await _post(client, rid, "resume", edit_prompt="改")
+    await gated_llm.wait_called(2)
+    last = gated_llm.requests[1]["messages"][-1]
+    assert [(r["content"], r["is_error"]) for r in _results(last)] == [(OUTCOME_UNKNOWN, True)]
+    assert OUTCOME_UNKNOWN == "伺服器中斷，工具可能已執行，請先確認結果"
+    await _post(client, rid, "edit", prompt="別查")  # of later calls it is known
+    gated_llm.release_turn(SEARCH)
+    await gated_llm.wait_called(3)
+    last = gated_llm.requests[2]["messages"][-1]
+    assert [r["content"] for r in _results(last)] == [UNEXECUTED]
+    await _completes(client, gated_llm, rid)
+
+
+async def test_an_edit_after_a_crash_before_the_tools_says_they_did_not_run(
+        client, gated_llm, fake_mcp, restart):
+    """A1: while awaiting an approval, no tool of the turn has run."""
+    turn = {"tool_calls": SEARCH["tool_calls"] + CODE_EDIT["tool_calls"]}
+    rid, _ = await _awaiting(client, gated_llm, turn)
+    client = await restart(client)
+    await _post(client, rid, "resume", edit_prompt="改")
+    await gated_llm.wait_called(2)
+    last = gated_llm.requests[1]["messages"][-1]
+    assert [r["content"] for r in _results(last)] == [UNEXECUTED] * 2
+    await _completes(client, gated_llm, rid)
+
+
+async def test_a_refused_stop_of_a_queued_run_leaves_it_queued(
+        client, gated_llm, full_semaphore, store):
+    """A2: it still has the task that will run it."""
+    _, rid = await start_run(client, "q")
+    refusing = _Refusing(store, _status_is("paused"))
+    with pytest.raises(StateError):
+        await client.services.runs.stop(rid)
+    refusing.end()
+    assert await status(client, rid) == "queued"
+    client.services.runs._semaphore.release()
+    await _completes(client, gated_llm, rid)
+
+
+async def test_a_refused_edit_or_resume_is_not_remembered(client, gated_llm, store):
+    """A3."""
+    sid, rid = await start_run(client, "q")
+    await gated_llm.wait_called(1)
+    refusing = _Refusing(store, _status_is("pausing"))
+    with pytest.raises(StateError):
+        await client.services.runs.edit(rid, EditIn(prompt="一"))
+    refusing.end()
+    await _post(client, rid, "stop")
+    gated_llm.release_turn(SEARCH)
+    await wait_status(client, rid, "paused")
+    refusing = _Refusing(store, _status_is("running"))
+    with pytest.raises(StateError):
+        await client.services.runs.resume(rid, ResumeIn(edit_prompt="二"))
+    refusing.end()
+
+    async def said():
+        messages = (await client.get(f"/sessions/{sid}/messages")).json()
+        return [m["content"] for m in messages]
+
+    assert await said() == ["q"]
+    await _post(client, rid, "resume", edit_prompt="三")
+    assert await said() == ["q", "三"]
+    await gated_llm.wait_called(2)
+    assert _texts(gated_llm.requests[1]["messages"][-1]) == ["三"]
+    await _completes(client, gated_llm, rid)
+
+
+async def test_recover_deletes_the_threads_an_abort_could_not(
+        client, gated_llm, store, restart):
+    """A4."""
+    _, rid = await _stopped_in_first_turn(client, gated_llm, SEARCH)
+    real, tried = store.thread_delete, []
+
+    async def thread_delete(thread_id):
+        tried.append(thread_id)
+        raise StateError("INTERNAL", "not now")
+
+    store.thread_delete = thread_delete
+    assert (await _post(client, rid, "abort"))["status"] == "aborted"
+    client = await restart(client)
+    assert tried == [f"{rid}:0"] * 2 and await store.checkpoint_list(f"{rid}:0")
+
+    async def works(thread_id):
+        tried.append(thread_id)
+        return await real(thread_id)
+
+    store.thread_delete = works
+    client = await restart(client)
+    assert await store.checkpoint_list(f"{rid}:0") == []
+    await restart(client)
+    assert len(tried) == 3 and (await store.run_get(rid))["status"] == "aborted"
