@@ -80,13 +80,13 @@ async def search(ctx: Ctx, params: SearchParams) -> dict:
         _require(ctx, module)
     modules = list(dict.fromkeys(params.modules or (
         m for m in every if ctx.config.modules.enabled(m))))
-    hits = await hybrid_search(
+    hits, degraded = await hybrid_search(
         ctx, params.query, modules=None if len(modules) == len(every) else modules,
         scope=params.scope, mode=params.mode,
         filters=None if params.filters is None else params.filters.model_dump(exclude_none=True),
         limit=params.limit)
     hits, truncated = fit_list(hits, ctx.config.budget.max_tokens)
-    return {"hits": hits, "truncated": truncated}
+    return {"hits": hits, "truncated": truncated, "degraded": degraded}
 
 
 # --- read ---
@@ -249,10 +249,10 @@ async def index_status(ctx: Ctx, params: IndexStatusParams) -> dict:
         if params.module in (None, "code"):
             errors = await ctx.storage.list_ast_errors()
         unsupported = await _unsupported(ctx, params.module)
-    except _L4_DOWN:
+    except _L4_DOWN:  # the databases are pinged without L4
         return {"jobs": None, "ast_errors": None, "unsupported": None,
                 "l4": {"reachable": False, "writer_queue_depth": None},
-                "databases": None, "truncated": False}
+                "databases": await _databases(ctx), "truncated": False}
     errors, truncated = fit_list(errors, ctx.config.budget.max_tokens)
     return {"jobs": jobs, "ast_errors": errors, "unsupported": unsupported,
             "l4": {"reachable": True, "writer_queue_depth": health["writer_queue_depth"]},
@@ -307,7 +307,8 @@ async def memory_context(ctx: Ctx, params: MemoryContextParams) -> dict:
 _TOOLS = (
     (search, SearchParams,
      "Search code, documents, database schemas and memory. scope is a URI prefix; "
-     "mode=exact matches words only; filters may name kind and language."),
+     "mode=exact matches words only; filters may name kind and language. If the embedder "
+     "is unavailable, a hybrid search gives full-text results only and degraded says so."),
     (read, ReadParams,
      "Read what a URI names: level l1 is its summary, l2 the full text. A long text comes "
      "in parts: pass next_cursor back as cursor."),

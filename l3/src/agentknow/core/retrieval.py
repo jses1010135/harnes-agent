@@ -1,9 +1,15 @@
 """Search over every module: full text and vectors, merged by reciprocal rank (D6)."""
 
 import asyncio
+import logging
 from typing import Literal, TypedDict
 
+from agentknow.app.errors import ToolError
 from agentknow.app.pipeline import Ctx
+
+log = logging.getLogger(__name__)
+
+DEGRADED_NO_EMBEDDER = "embedder unavailable: full-text results only"
 
 _RRF_K = 60
 _CANDIDATES_PER_HIT = 3
@@ -65,16 +71,30 @@ async def hybrid_search(
     mode: Literal["hybrid", "exact"],
     filters: dict | None,
     limit: int,
-) -> list[SearchHit]:
-    """modules=None searches all of them; filters may name kind and language."""
+) -> tuple[list[SearchHit], str | None]:
+    """(hits, why they are fewer than asked for, or None). modules=None searches all of
+    them; filters may name kind and language. With the embedder unavailable, a hybrid
+    search is a full-text one, and says so."""
     if modules == []:
-        return []
+        return [], None
     prefix = scope or None
     candidates = limit * _CANDIDATES_PER_HIT
-    searches = [_ranked(ctx.storage.search_fts, query, modules, prefix, candidates)]
+    vector, degraded = None, None
     if mode == "hybrid":
-        [vector] = await ctx.embedder.embed([query])
+        try:
+            [vector] = await ctx.embedder.embed([query])
+        except ToolError as error:
+            if error.code != "SOURCE_UNAVAILABLE":
+                raise
+            log.warning("search without vectors: %s", error.message)
+            degraded = DEGRADED_NO_EMBEDDER
+    searches = [_ranked(ctx.storage.search_fts, query, modules, prefix, candidates)]
+    if vector is not None:
         searches.append(_ranked(ctx.storage.search_vector, vector, modules, prefix, candidates))
+    return await _hits(ctx, searches, filters, limit), degraded
+
+
+async def _hits(ctx: Ctx, searches: list, filters: dict | None, limit: int) -> list[SearchHit]:
     hits: list[SearchHit] = []
     ranked = _fuse(await asyncio.gather(*searches))
     for start in range(0, len(ranked), limit):  # limit at a time: concurrent, but bounded

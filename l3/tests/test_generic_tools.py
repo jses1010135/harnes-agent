@@ -238,7 +238,8 @@ async def test_disabled_modules(ctx, call, cfg):
     cfg.modules.memory = False
     assert await error_code(call("memory_context", session_id="s")) == "MODULE_DISABLED"
     cfg.modules.code = cfg.modules.db = False
-    assert await call("search", query="alpha") == {"hits": [], "truncated": False}
+    assert await call("search", query="alpha") == {
+        "hits": [], "truncated": False, "degraded": None}
 
 
 @pytest.mark.parametrize("args", [
@@ -345,7 +346,20 @@ async def test_index_status_when_l4_down(l4, call):
     l4.stop()
     r = await call("index_status")
     assert r["l4"] == {"reachable": False, "writer_queue_depth": None}
-    assert r["jobs"] is r["ast_errors"] is r["unsupported"] is r["databases"] is None
+    assert r["jobs"] is r["ast_errors"] is r["unsupported"] is None
+    assert r["databases"] == {}
+
+
+async def test_index_status_pings_databases_when_l4_down(l4, call, cfg, ctx):
+    class Adapter:
+        async def ping(self):
+            return True
+
+    cfg.databases = [type("Db", (), {"name": n})() for n in ("up", "down")]
+    ctx.db["up"] = Adapter()
+    l4.stop()
+    r = await call("index_status")
+    assert r["l4"]["reachable"] is False and r["databases"] == {"up": True, "down": False}
 
 
 # --- memory_context ---
@@ -401,3 +415,35 @@ def test_generic_tools_are_core_agent_tools(cfg):
     specs = {s.name: s for s in build_registry(cfg).for_endpoint("mcp")}
     for name in ("search", "read", "browse", "index_status", "memory_context"):
         assert specs[name].module == "core" and specs[name].profiles == {"agent"}
+
+
+# --- search without the embedder (final review, item 9) ---
+
+class _DownEmbedder:
+    dim = 4
+
+    async def embed(self, texts):
+        raise ToolError("SOURCE_UNAVAILABLE", "embedding failed: connection refused",
+                        "請確認 Ollama 已啟動且 model 為 bge-m3")
+
+
+@pytest.fixture
+def embedder_down(ctx, monkeypatch):
+    monkeypatch.setattr(ctx, "embedder", _DownEmbedder())
+
+
+async def test_search_falls_back_to_full_text_when_the_embedder_is_down(
+        ctx, call, embedder_down):
+    await ctx.storage.upsert_item({"uri": "doc://hr/a.md", "module": "docs", "kind": "document",
+                                   "title": "a", "l0": "a"})
+    await ctx.storage.replace_chunks("doc://hr/a.md", [
+        {"text": "vacation policy", "span": None, "embedding": [1.0, 0.0, 0.0, 0.0]}])
+    r = await call("search", query="vacation")
+    assert [h["uri"] for h in r["hits"]] == ["doc://hr/a.md"]
+    assert r["degraded"] == "embedder unavailable: full-text results only"
+    exact = await call("search", query="vacation", mode="exact")
+    assert exact["degraded"] is None and exact["hits"] == r["hits"]
+
+
+async def test_search_with_the_embedder_up_is_not_degraded(ctx, call):
+    assert (await call("search", query="vacation"))["degraded"] is None
