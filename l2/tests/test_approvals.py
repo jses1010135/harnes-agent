@@ -15,7 +15,7 @@ from agentloop.llm.client import LLMResponse, Usage
 from agentloop.llm.fake import FakeLLM
 from agentloop.loop.deps import LoopDeps
 from agentloop.loop.react import REPEATED_ID, build_react
-from agentloop.loop.state import OUTCOME_UNKNOWN, UNEXECUTED
+from agentloop.loop.state import OUTCOME_UNKNOWN, UNEXECUTED, first_input
 from agentloop.mcp.state_store import InMemoryStateStore, StateError
 from agentloop.mcp.tool_gateway import ToolCallError, ToolGateway
 from agentloop.models import ApiError, ApprovalIn, CreateRun, EditIn, ResumeIn
@@ -141,17 +141,6 @@ async def _pending(client, store, rid):
     count = (await store.run_get(rid))["pending_approvals"]
     assert listed["pending_approvals"] == count
     return count
-
-
-@pytest.fixture
-async def restart(services_factory, client_for, store):
-    async def go(client):
-        await client.services.shutdown()
-        services = services_factory(store)
-        await services.runs.recover()
-        return client_for(services)
-
-    return go
 
 
 class _Held:
@@ -847,9 +836,9 @@ async def _driven(gateway, llm, decisions, approvals=None):
     config = {"configurable": {"thread_id": "t"}}
     calls = [{"type": "tool_use", "id": f"toolu_{i}", **call}
              for i, call in enumerate([SEARCH, _edit("a.py")])]
-    await graph.aupdate_state(config, {
-        "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": calls}],
-        "plan": None, "final": None, "decisions": decisions, "round": 0}, as_node="approve")
+    state = {**first_input("q"), "decisions": decisions}
+    state["messages"].append({"role": "assistant", "content": calls})
+    await graph.aupdate_state(config, state, as_node="approve")
     assert (await graph.aget_state(config)).next == ("tools",)
     await graph.ainvoke(None, config, durability="sync")
     return (await graph.aget_state(config)).interrupts
@@ -1006,9 +995,15 @@ class _Editing:
     def __init__(self, rnd):
         self._rnd, self._made, self.tired = rnd, 0, False
 
-    async def complete(self, *, messages, tools, **_):
+    async def complete(self, *, messages, tools, output_schema=None, **_):
         assert_valid_history(messages)
         await asyncio.sleep(self._rnd.random() * .002)
+        if output_schema is not None:  # the planner's, or replan's
+            return LLMResponse(
+                content=[], stop_reason="end_turn", compacted=False, model="x",
+                usage=Usage(input_tokens=1, output_tokens=1),
+                json={"steps": ["a", "b"]} if "steps" in output_schema["properties"]
+                else {"done": True} if self.tired else {"done": False, "plan": ["c"]})
         content = []
         if tools and not self.tired and self._rnd.random() < .9:
             for _ in range(self._rnd.choice([1, 2, 2, 3])):
@@ -1032,7 +1027,7 @@ class _Slow(InMemoryStateStore):
         return await super().commit(*args, **kwargs)
 
 
-async def _probe(seed):
+async def _probe(seed, loop="react"):
     """One run under random requests, restarts and outages. Returns how many edits were made."""
     rnd = random.Random(seed)
     store = _Slow(rnd)
@@ -1046,7 +1041,7 @@ async def _probe(seed):
 
     services = process()
     sid = (await services.sessions.create())["session_id"]
-    rid = (await services.runs.create(sid, CreateRun(prompt="q")))["run_id"]
+    rid = (await services.runs.create(sid, CreateRun(prompt="q", loop=loop)))["run_id"]
 
     async def approvals():
         """Those stored, asked for in any round: old ones are to be refused."""
@@ -1105,6 +1100,7 @@ async def _probe(seed):
     return sum(tools.edited.values())
 
 
-async def test_at_random_no_edit_is_made_without_its_approval():
-    made = [await _probe(seed) for seed in range(12)]
+@pytest.mark.parametrize("loop", ["react", "plan_execute"])
+async def test_at_random_no_edit_is_made_without_its_approval(loop):
+    made = [await _probe(seed, loop) for seed in range(12)]
     assert sum(made) > 10  # else this shows nothing

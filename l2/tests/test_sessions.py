@@ -56,7 +56,7 @@ async def test_title_failure_is_ignored(client, fake_llm):
 async def test_only_the_first_run_names_the_session(client, fake_llm):
     fake_llm.load([{"text": "ok"}, {"text": "第一"}, {"text": "ok"}])
     sid, _ = await run_to_end(client, "q")
-    r = await client.post(f"/sessions/{sid}/runs", json={"prompt": "again"})
+    r = await client.post(f"/sessions/{sid}/runs", json={"prompt": "again", "loop": "react"})
     await wait_status(client, r.json()["run_id"], "completed")
     await client.services.runs.wait_idle()
     await client.services.sessions.wait_idle()
@@ -92,7 +92,7 @@ async def test_a_failed_first_run_leaves_the_title_to_the_next(client, fake_llm)
     await wait_status(client, rid, "failed")
     await client.services.runs.wait_idle()
     fake_llm.load([{"text": "ok"}, {"text": "第二"}])
-    r = await client.post(f"/sessions/{sid}/runs", json={"prompt": "again"})
+    r = await client.post(f"/sessions/{sid}/runs", json={"prompt": "again", "loop": "react"})
     await wait_status(client, r.json()["run_id"], "completed")
     await client.services.runs.wait_idle()
     await client.services.sessions.wait_idle()
@@ -100,7 +100,7 @@ async def test_a_failed_first_run_leaves_the_title_to_the_next(client, fake_llm)
 
 
 async def _next_run(client, sid, prompt="again"):
-    r = await client.post(f"/sessions/{sid}/runs", json={"prompt": prompt})
+    r = await client.post(f"/sessions/{sid}/runs", json={"prompt": prompt, "loop": "react"})
     assert r.status_code == 201, r.text
     await wait_status(client, r.json()["run_id"], "completed")
     await client.services.runs.wait_idle()

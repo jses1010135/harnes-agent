@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from agentloop.loop.state import further_input
+
 Kind = Literal["loop", "graph"]
 
 
@@ -16,6 +18,9 @@ class LoopSpec:
     builder: Callable  # (deps) -> StateGraph, or (deps, args) with an args_model
     args_model: type[BaseModel] | None
     description: str
+    # (a thread's state, the user's further texts, ids of calls perhaps run) -> the input the
+    # thread goes on with, from the graph's start
+    further: Callable = further_input
 
 
 class LoopRegistry:
@@ -25,10 +30,11 @@ class LoopRegistry:
     def register(
         self, name: str, kind: Kind, builder: Callable,
         args_model: type[BaseModel] | None = None, description: str = "",
+        further: Callable = further_input,
     ) -> None:
         if name in self._specs:
             raise ValueError(f"a loop is registered as {name!r} already")
-        self._specs[name] = LoopSpec(name, kind, builder, args_model, description)
+        self._specs[name] = LoopSpec(name, kind, builder, args_model, description, further)
 
     def get(self, name: str) -> LoopSpec | None:
         return self._specs.get(name)
@@ -47,9 +53,12 @@ class LoopRegistry:
 
 
 def default_registry() -> LoopRegistry:
+    from agentloop.loop.plan_execute import build_plan_execute, further_plan_input
     from agentloop.loop.react import build_react
 
     registry = LoopRegistry()
     registry.register("react", "loop", build_react,
                       description="ReAct：思考、呼叫工具、看結果，直到完成")
+    registry.register("plan_execute", "loop", build_plan_execute, further=further_plan_input,
+                      description="先列出計畫，逐步執行，每一步之後重新檢視計畫；適合多步驟的工作")
     return registry

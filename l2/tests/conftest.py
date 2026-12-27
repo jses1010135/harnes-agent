@@ -67,7 +67,7 @@ class GatedLLM:
 
     async def complete(self, **kwargs) -> LLMResponse:
         self.requests.append(copy.deepcopy(
-            {key: kwargs.get(key) for key in ("system", "messages", "tools", "effort")}))
+            {key: kwargs.get(key) for key in ("system", "messages", "tools", "effort", "output_schema")}))
         async with self._called:
             self._called.notify_all()
         self._answer.load([await self._released.get()])
@@ -118,7 +118,7 @@ def full_semaphore(cfg):
 
 @pytest.fixture
 def app_llm(request):
-    for name in ("gated_llm", "slow_llm"):
+    for name in ("gated_llm", "slow_llm", "planned_llm"):
         if name in request.fixturenames:
             return request.getfixturevalue(name)
     return request.getfixturevalue("fake_llm")
@@ -179,6 +179,18 @@ async def app_services(services_factory, store) -> Services:
 @pytest.fixture
 async def client(app_services, client_for):
     return client_for(app_services)
+
+
+@pytest.fixture
+async def restart(services_factory, client_for, store):
+    """restart(client): its process ends, and the client of a new one, recovered."""
+    async def go(client):
+        await client.services.shutdown()
+        services = services_factory(store)
+        await services.runs.recover()
+        return client_for(services)
+
+    return go
 
 
 class UnavailableStore(InMemoryStateStore):
@@ -265,6 +277,14 @@ def assert_valid_requests(llm) -> None:
     """Every history the LLM double was sent."""
     assert llm.requests
     for request in llm.requests:
+        assert_valid_history(request["messages"])
+
+
+@pytest.fixture
+def valid_requests(app_llm):
+    """Every history the app's LLM double is sent in the test is valid."""
+    yield
+    for request in app_llm.requests:
         assert_valid_history(request["messages"])
 
 

@@ -141,18 +141,6 @@ def _results(message):
     return [b for b in message["content"] if b["type"] == "tool_result"]
 
 
-@pytest.fixture
-async def restart(services_factory, client_for, store):
-    """restart(client): its process ends, and the client of a new one, recovered."""
-    async def go(client):
-        await client.services.shutdown()
-        services = services_factory(store)
-        await services.runs.recover()
-        return client_for(services)
-
-    return go
-
-
 # -- which status takes which request
 
 async def test_requests_a_status_does_not_take_are_409(client, gated_llm):
@@ -682,7 +670,8 @@ async def test_resume_with_another_loop_takes_a_new_thread(client, gated_llm, st
     assert (run["loop"], run["thread_id"]) == ("other", f"{rid}:1")
     assert run["loop_history"] == [{"loop": "react", "thread_id": f"{rid}:0"},
                                    {"loop": "other", "thread_id": f"{rid}:1"}]
-    assert await _data(client, rid, "loop.selected") == [{"loop": "other", "reason": "使用者指定"}]
+    assert await _data(client, rid, "loop.selected") == [
+        {"loop": "react", "reason": "使用者指定"}, {"loop": "other", "reason": "使用者指定"}]
 
 
 async def test_resume_with_the_same_loop_stays_in_the_thread(client, gated_llm):

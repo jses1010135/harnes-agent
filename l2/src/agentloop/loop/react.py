@@ -7,6 +7,10 @@ approval that still counts (LoopDeps.approvals): it goes back to approve, which 
 The history is only added to (D3). A turn is appended as the model gave it, except that
 before a turn's last fallback block the blocks the API says not to send back are left
 out, and their tool calls are never run.
+
+add_react puts the three nodes into any graph, as plan_execute and the built-in graphs do:
+there are no subgraphs, so each node stays a step of the run, with its commit, its limits
+check, its stop and edit point and its approvals.
 """
 
 import json
@@ -17,7 +21,8 @@ from langgraph.types import interrupt
 
 from agentloop.llm.client import validate_tool_input
 from agentloop.loop.deps import LoopDeps
-from agentloop.loop.state import AgentState, tool_calls, tool_result
+from agentloop.loop.state import AgentState, conversation, tool_calls, tool_result, turn_added
+from agentloop.loop.structured import stop_at_limit
 from agentloop.mcp.tool_gateway import CallWithdrawn, ToolCallError, ToolInfo, ToolResult
 
 TRUNCATED_CALL = "工具呼叫未完成（輸出被截斷）"
@@ -99,13 +104,29 @@ def _file_of(uri: str) -> str:
 
 
 def build_react(deps: LoopDeps) -> StateGraph:
+    graph = StateGraph(AgentState)
+    add_react(graph, deps)
+    graph.add_edge(START, "agent")
+    return graph
+
+
+def add_react(
+    graph: StateGraph, deps: LoopDeps, *, then: str = END, activity: bool = True
+) -> None:
+    """Add the nodes agent, approve and tools, and the edges between them. The graph's state
+    extends AgentState; the caller leads to "agent", which goes on with the conversation, or
+    begins a new one if the state has an `opening`. When the model has answered, its text is
+    in `final` and the graph goes to `then`. activity: whether to report the nodes' own
+    progress."""
+    async def working(label: str) -> None:
+        if activity:
+            await deps.emit("progress", {"mode": "activity", "label": label})
+
     def listed() -> dict[str, ToolInfo]:
         return {t["name"]: t for t in deps.tools.tools(for_subagent=deps.for_subagent)}
 
     async def agent(state: AgentState) -> dict:
-        reason = await deps.limits_check()
-        if reason is not None:
-            interrupt({"limit": reason})
+        await stop_at_limit(deps)
         await deps.tools.refresh()
         tools = [{"name": t["name"], "description": t["description"],
                   "input_schema": t["input_schema"]} for t in listed().values()]
@@ -116,7 +137,7 @@ def build_react(deps: LoopDeps) -> StateGraph:
             await deps.emit(event, {"step_id": step_id, "text": text, "final": False})
 
         response = await deps.llm.complete(
-            system=deps.system, messages=state["messages"], tools=tools, on_delta=on_delta)
+            system=deps.system, messages=conversation(state), tools=tools, on_delta=on_delta)
         answered = sendable(response["content"])
         unique = _unique(answered)
         content = _trimmed(unique)
@@ -125,12 +146,12 @@ def build_react(deps: LoopDeps) -> StateGraph:
         text = _text(content, "text")
         if text:
             await deps.emit("llm.token", {"step_id": step_id, "text": text, "final": True})
-        await deps.emit("progress", {"mode": "activity", "label": "思考中"})
+        await working("思考中")
 
         added = [{"role": "assistant", "content": content}] if content else []
         calls = [b for b in content if b["type"] == "tool_use"]
         if not calls:
-            return {"messages": added, "final": text}
+            return {**turn_added(state, added), "final": text}
         cut_off = response["stop_reason"] != "tool_use"
         if cut_off or len(unique) < len(answered):
             # Cut off (max_tokens or the like), or ids that do not tell the calls apart: they
@@ -138,13 +159,13 @@ def build_react(deps: LoopDeps) -> StateGraph:
             # goes on from there.
             text = TRUNCATED_CALL if cut_off else REPEATED_ID
             results = [tool_result(call, text, True) for call in calls]
-            return {"messages": [*added, {"role": "user", "content": results}]}
-        return {"messages": added}
+            return turn_added(state, [*added, {"role": "user", "content": results}])
+        return turn_added(state, added)
 
     def after_agent(state: AgentState) -> str:
         calls = tool_calls(state["messages"][-1]) if state["messages"] else []
         if not calls:
-            return "agent" if state["messages"] and state["final"] is None else END
+            return "agent" if state["messages"] and state["final"] is None else then
         if any(deps.tools.needs_approval(c["name"], c["input"]) for c in calls):
             return "approve"
         return "tools"
@@ -289,18 +310,15 @@ def build_react(deps: LoopDeps) -> StateGraph:
         results = [await run_call(call, infos, decisions.get(call["id"]) or {})
                    for call in calls]
         names = "、".join(dict.fromkeys(call["name"] for call in calls))
-        await deps.emit("progress", {"mode": "activity", "label": f"執行 {names}"})
+        await working(f"執行 {names}")
         return {"messages": [{"role": "user", "content": results}], "decisions": {}}
 
     def after_tools(state: AgentState) -> str:
         return "approve" if tool_calls(state["messages"][-1]) else "agent"
 
-    graph = StateGraph(AgentState)
     graph.add_node("agent", agent)
     graph.add_node("approve", approve)
     graph.add_node("tools", tools)
-    graph.add_edge(START, "agent")
-    graph.add_conditional_edges("agent", after_agent, ["agent", "approve", "tools", END])
+    graph.add_conditional_edges("agent", after_agent, ["agent", "approve", "tools", then])
     graph.add_edge("approve", "tools")
     graph.add_conditional_edges("tools", after_tools, ["approve", "agent"])
-    return graph

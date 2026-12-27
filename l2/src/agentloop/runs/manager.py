@@ -22,6 +22,11 @@ A turn's approvals (runs/approvals.py) are collected here, and the graph is give
 in one resume when the last is decided: LangGraph keeps every resume value with the
 checkpoint, so one given early would count again later. Any status in which a run rests or
 is about to, other than awaiting_approval, voids those not used.
+
+A run whose loop the Router is to choose has `route` in its record until the commit that
+stores the choice, with loop.selected. The Router is asked in the run's task, before the
+graph goes on; until then what the user adds is kept in edits only, as the thread it belongs
+in is not known.
 """
 
 import asyncio
@@ -29,7 +34,7 @@ import contextlib
 import functools
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -43,8 +48,8 @@ from agentloop.llm.client import LLMClient, LLMError, LLMRefusal, LLMResponse, U
 from agentloop.loop.checkpointer import CommitCheckpointer
 from agentloop.loop.deps import LoopDeps
 from agentloop.loop.registry import LoopSpec
-from agentloop.loop.state import (
-    answer_so_far, first_input, further_input, handover, perhaps_run)
+from agentloop.loop.router import ROUTED, route
+from agentloop.loop.state import answer_so_far, first_input, handover, perhaps_run
 from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.models import (
     ACTIVE_STATUSES, TRANSIENT, ApiError, ApprovalIn, CreateRun, EditIn, Event, ResumeIn)
@@ -57,6 +62,8 @@ from agentloop.sessions import now
 log = logging.getLogger(__name__)
 
 DEFAULT_LOOP = "react"
+AUTO = "auto"  # the loop's name in a request that leaves it to the Router
+USERS_CHOICE = "使用者指定"
 SYSTEM_PROMPT = (
     "你是一個在使用者的程式碼與文件上工作的助理。需要資料時使用工具，"
     "工具回傳錯誤時依錯誤內容修正後再試。完成後直接回答使用者。")
@@ -152,6 +159,11 @@ class _Run:
         return self.record.get("loop") or DEFAULT_LOOP
 
     @property
+    def to_route(self) -> bool:
+        """Whether the Router is to choose the loop before the graph goes on."""
+        return bool(self.record.get("route"))
+
+    @property
     def thread_id(self) -> str:
         return self.record.get("thread_id") or f"{self.run_id}:0"
 
@@ -159,7 +171,11 @@ class _Run:
     def loop_history(self) -> list[dict]:
         """The loop of each thread the run has used, the present one last."""
         return (self.record.get("loop_history")
-                or [{"loop": self.loop, "thread_id": self.thread_id}])
+                or [{"loop": self.record.get("loop"), "thread_id": self.thread_id}])
+
+    def first_loop(self, name: str) -> dict:
+        """The fields for the loop chosen for a run that had none yet."""
+        return {"loop": name, "loop_history": [{"loop": name, "thread_id": self.thread_id}]}
 
     @property
     def edits(self) -> list[str]:
@@ -223,7 +239,10 @@ class RunManager:
     async def create(self, session_id: str, body: CreateRun) -> dict:
         if self.committer.unavailable:
             raise ApiError(503, "the state store is unavailable")
-        spec = self._loop(body.loop)
+        routed = body.loop in (None, AUTO)
+        spec = self._loop(None if routed else body.loop)
+        if routed and body.graph_args:
+            raise ApiError(422, "graph_args need a loop that takes them")
         args = self._graph_args(spec, body.graph_args)
         try:
             # Check and create under one lock: of two at once, only one is created.
@@ -234,7 +253,8 @@ class RunManager:
                 if any(r.get("parent_run_id") is None for r in active):
                     raise ApiError(409, "the session has an active run")
                 fields = {
-                    "session_id": session_id, "status": "queued", "loop": spec.name,
+                    "session_id": session_id, "status": "queued",
+                    "loop": None if routed else spec.name, "route": routed,
                     "prompt": body.prompt, "graph_args": args,
                     "limits": Limits.of(self._config.limits, body.limits).to_dict(),
                     "usage": Usage().to_dict(),
@@ -252,7 +272,8 @@ class RunManager:
                     session_id, run_id, body.prompt, "prompt"):
                 self._add(run, "memory.error", _lost("prompt"))
             try:
-                await self._set_status(run, "queued", fields={
+                chosen = [] if routed else [self._event(run, *self._selected(spec.name))]
+                await self._set_status(run, "queued", then=chosen, fields={
                     "thread_id": run.thread_id, "loop_history": run.loop_history})
             except StateError as error:  # the run is there: it is paused if this stays so
                 log.warning("run %s: its queued status is not stored yet: %s", run_id, error)
@@ -269,6 +290,10 @@ class RunManager:
         run.task.add_done_callback(self._tasks.discard)
         if has_slot:  # here, as a task cancelled before it starts runs nothing
             run.task.add_done_callback(lambda task: self._semaphore.release())
+
+    @staticmethod
+    def _selected(loop: str, reason: str = USERS_CHOICE) -> tuple[str, dict]:
+        return "loop.selected", {"loop": loop, "reason": reason}
 
     # -- events and commits
 
@@ -332,10 +357,11 @@ class RunManager:
     async def _set_status(
         self, run: _Run, status: str, reason: str | None = None, *, cp: dict | None = None,
         detail: str | None = None, fields: dict | None = None,
-        events: list[Event] | None = None, void: bool = False,
+        events: list[Event] | None = None, void: bool = False, then: Sequence[Event] = (),
     ) -> None:
         """Given events, a request's commit: the step's under way are left to the step.
-        void: the approvals not used are void, whatever the status."""
+        void: the approvals not used are void, whatever the status. then: events to follow
+        the run.status."""
         approvals = run.approvals.saved()
         # Void before the commit, not after: nothing may be run on them meanwhile.
         voided = self._void(run) if void or status not in _KEEPS_APPROVALS else []
@@ -345,9 +371,9 @@ class RunManager:
         event = self._event(run, "run.status", data)
         of_request = events is not None
         if of_request:
-            events = [*voided, *events, event]
+            events = [*voided, *events, event, *then]
         else:
-            run.pending += [*voided, event]
+            run.pending += [*voided, event, *then]
         fields = {"status": status, "pause_reason": reason, **run.approvals.fields(),
                   **(fields or {})}
         try:
@@ -439,16 +465,20 @@ class RunManager:
         return added
 
     async def _add_edits(
-        self, run: _Run, edits: list[str], unknown: list[str] | None = None
+        self, run: _Run, edits: list[str], unknown: list[str] | None = None,
+        spec: LoopSpec | None = None,
     ) -> dict:
         """The edits not in the run's thread yet go into it (_add_input). unknown are the
-        calls that may have run before a crash, if not as in the record."""
+        calls that may have run before a crash, if not as in the record; spec is the loop, if
+        not the record's."""
+        spec = spec or self._loop(run.loop)
         if unknown is None:
             unknown = run.record.get("perhaps_run") or []
-        graph = self._graph(run)
-        history = (await graph.aget_state(_config(run.thread_id))).values.get("messages")
+        graph = self._graph(run, spec, run.record.get("graph_args"))
+        state = (await graph.aget_state(_config(run.thread_id))).values
+        history = state.get("messages")
         if history:
-            values = further_input(history, edits[run.edits_applied:], unknown)
+            values = spec.further(state, edits[run.edits_applied:], unknown)
         else:
             values = first_input(run.record["prompt"], *edits)
         return await self._add_input(graph, run.thread_id, values, new=not history)
@@ -466,9 +496,13 @@ class RunManager:
         self._hub.reopen(run.root_id)
         run.usage.start()
         try:
-            interrupts = None
-            graph = self._graph(run)
+            interrupts = graph = None
             while await self._goes_on(run, graph, interrupts):
+                if run.to_route:
+                    if not await self._route(run):
+                        return
+                    continue  # it may have been stopped or edited meanwhile
+                graph = graph or self._graph(run)
                 interrupts = await self._stream(run, graph)
         except asyncio.CancelledError:
             raise  # the process is ending: nothing more is committed
@@ -506,9 +540,8 @@ class RunManager:
             if run.status == "queued":
                 await self._set_status(run, "running")
             elif run.status == "pausing" and run.record["pause_reason"] == "edit_pending":
-                cp = await self._add_edits(run, run.edits)
-                await self._set_status(run, "running", cp=cp,
-                                       fields={"edits_applied": len(run.edits)})
+                fields, cp = await self._edits_left(run)
+                await self._set_status(run, "running", cp=cp, fields=fields)
             elif run.status == "pausing":
                 await self._pause(run, "user_stop", cp=self.checkpointer.take(thread_id))
                 return False
@@ -523,7 +556,43 @@ class RunManager:
                 final = (await graph.aget_state(_config(thread_id))).values.get("final")
                 await self._completed(run, final, self.checkpointer.take(thread_id))
                 return False
+            else:  # edits kept while the loop was not chosen
+                fields, cp = await self._edits_left(run)
+                if fields:
+                    await self._commit(run, fields, cp, [])
             return True
+
+    async def _edits_left(self, run: _Run) -> tuple[dict, dict | None]:
+        """Put the edits not applied yet in the thread: the fields that say so, and what to
+        commit with them. Nothing, if there are none or the loop is still to be chosen."""
+        if run.to_route or run.edits_applied == len(run.edits):
+            return {}, None
+        return {"edits_applied": len(run.edits)}, await self._add_edits(run, run.edits)
+
+    async def _route(self, run: _Run) -> bool:
+        """The Router chooses the run's loop (D5, D13), which is stored with loop.selected.
+        False if the run rests instead, at a limit."""
+        reason = run_limits.check(run.usage, run.limits)
+        if reason is not None:
+            async with self._lock(run.run_id):
+                if run.status != "running":
+                    return True  # stopped or edited: that is settled first
+                await self._at_limit(run, reason, None)
+                return False
+        loops = [loop for loop in self._services.loops.describe() if loop["name"] in ROUTED]
+        said = "\n\n".join([run.record["prompt"], *run.edits])
+        choice = await route(_MeteredLLM(self._services.llm, run.count), said, loops)
+        async with self._lock(run.run_id):
+            fields, cp = {}, None
+            if run.record.get("loop") is None:
+                fields = run.first_loop(choice["loop"])
+            elif choice["loop"] != run.loop:
+                fields, cp = await self._other_loop(run, self._loop(choice["loop"]), run.edits)
+                fields["edits_applied"] = len(run.edits)
+            fields |= {"route": False, "usage": run.usage.to_dict()}
+            await self._commit(
+                run, fields, cp, [self._event(run, *self._selected(**choice))])
+        return True
 
     async def _stream(self, run: _Run, graph) -> list[Any]:
         """Run the graph on from the thread's checkpoint until it stops, or until the run is
@@ -581,11 +650,14 @@ class RunManager:
         except StateError as error:
             await self._failed(run, _refusal(error))
 
+    async def _at_limit(self, run: _Run, reason: str, cp: dict | None) -> None:
+        self._add(run, "limit.reached", {"kind": reason.removeprefix("limit_")})
+        await self._pause(run, reason, cp=cp)
+
     async def _interrupted(self, run: _Run, values: list[Any], cp: dict) -> None:
         limit = next((v["limit"] for v in values if isinstance(v, dict) and "limit" in v), None)
         if limit is not None:
-            self._add(run, "limit.reached", {"kind": limit.removeprefix("limit_")})
-            await self._pause(run, limit, cp=cp)
+            await self._at_limit(run, limit, cp)
             return
         [ask] = values  # one node asks, for the whole turn
         run.pending += self._void(run)
@@ -749,10 +821,14 @@ class RunManager:
     @_to_the_end
     async def resume(self, run_id: str, body: ResumeIn) -> dict:
         async with self._requested(run_id, "paused") as run:
-            spec = self._loop(body.loop or run.loop)
+            # Without a loop in the request, a routing not done yet is still to be done.
+            routed = body.loop == AUTO or (body.loop is None and run.to_route)
+            spec = self._loop(run.loop if routed else body.loop or run.loop)
             edits = run.edits if body.edit_prompt is None else [*run.edits, body.edit_prompt]
             events: list[Event] = []
-            fields: dict = {"edits": edits, "edits_applied": len(edits)}
+            fields: dict = {"edits": edits, "route": routed}
+            if not routed:  # else they are applied once the loop is chosen
+                fields["edits_applied"] = len(edits)
             cp = None
             if run.record.get("cut_off"):
                 values = (await self._graph(run).aget_state(_config(run.thread_id))).values
@@ -761,11 +837,17 @@ class RunManager:
                 fields["perhaps_run"] = [*(run.record.get("perhaps_run") or []), *found]
             if body.limits is not None:
                 fields["limits"] = run.limits.replaced(body.limits).to_dict()
-            if spec.name != run.loop:
+            if routed:
+                pass  # by the run's task, as it goes on
+            elif run.record.get("loop") is None:
+                fields.update(run.first_loop(spec.name))
+                events.append(self._event(run, *self._selected(spec.name)))
+                if len(edits) > run.edits_applied:
+                    cp = await self._add_edits(run, edits, fields.get("perhaps_run"), spec)
+            elif spec.name != run.loop:
                 changed, cp = await self._other_loop(run, spec, edits)
                 fields.update(changed)
-                events.append(self._event(
-                    run, "loop.selected", {"loop": spec.name, "reason": "使用者指定"}))
+                events.append(self._event(run, *self._selected(spec.name)))
             elif len(edits) > run.edits_applied:
                 cp = await self._add_edits(run, edits, fields.get("perhaps_run"))
             await self._resumed(run, events, fields, cp)
