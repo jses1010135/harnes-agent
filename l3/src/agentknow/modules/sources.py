@@ -293,6 +293,22 @@ async def index_refresh(ctx: Ctx, params: UriPrefixParams) -> dict:
     return {"jobs": jobs}
 
 
+async def queue_configured(ctx: Ctx) -> list[int]:
+    """Queue the indexing of every source of server.yaml whose module is on; the worker
+    does this when it starts. Returns the jobs queued: one already queued or running under
+    the same key (D15) is not queued again."""
+    jobs = []
+    for key, (_, module, field, kind, payload_key) in _KINDS.items():
+        if not ctx.config.modules.enabled(module):
+            continue
+        for source in getattr(ctx.config, key):
+            name = getattr(source, field)
+            job_id = await enqueue(ctx, module, kind, {payload_key: name}, name)
+            if job_id is not None:
+                jobs.append(job_id)
+    return jobs
+
+
 async def source_remove(ctx: Ctx, params: UriPrefixParams) -> dict:
     wanted = params.uri_prefix.rstrip("/")
     async with _lock(ctx):

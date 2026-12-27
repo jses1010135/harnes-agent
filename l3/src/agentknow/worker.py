@@ -27,6 +27,7 @@ from agentknow.modules.code.index import handle_index_file, handle_index_repo
 from agentknow.modules.db.adapters import make_adapters
 from agentknow.modules.db.index import handle_introspect_db
 from agentknow.modules.docs.index import handle_index_doc, handle_index_docs
+from agentknow.modules.sources import queue_configured
 from ctxstore_client import (
     AsyncStorageClient,
     StorageBusyError,
@@ -148,9 +149,11 @@ async def _run_job(ctx: Ctx, job: dict, worker_id: str, stop: asyncio.Event,
 
 async def run_worker(make_ctx: CtxFactory, *, worker_id: str, stop: asyncio.Event,
                      idle_sleep: float = 0.5, retry_sleep: float = 5.0,
-                     job_timeout: float = JOB_TIMEOUT) -> None:
+                     job_timeout: float = JOB_TIMEOUT,
+                     on_ready: Callable[[Ctx], Awaitable[object]] | None = None) -> None:
     """Run jobs, one at a time, until stop is set; the job in hand is finished first.
-    StorageVersionError ends it."""
+    on_ready runs before the first claim, again until it succeeds. StorageVersionError
+    ends it."""
     check = False  # whether something failed since L4 was last known to fit
     while not stop.is_set():
         ctx = make_ctx()
@@ -161,6 +164,17 @@ async def run_worker(make_ctx: CtxFactory, *, worker_id: str, stop: asyncio.Even
             check = False
             if stop.is_set():  # told to stop while L4 was slow to answer
                 break
+        if on_ready is not None:
+            try:
+                await on_ready(ctx)
+                on_ready = None
+            except StorageVersionError:
+                raise
+            except Exception as error:  # L4 away, most often
+                log.warning("start-up work failed: %s", type(error).__name__)
+                check = True
+                await _sleep(stop, retry_sleep)
+                continue
         try:
             job = await ctx.storage.claim_job(worker_id, kinds=list(HANDLERS))
         except StorageVersionError:
@@ -177,6 +191,11 @@ async def run_worker(make_ctx: CtxFactory, *, worker_id: str, stop: asyncio.Even
 
 
 # --- python -m agentknow.worker ---
+
+async def _queue_configured(ctx: Ctx) -> None:
+    jobs = await queue_configured(ctx)
+    log.info("queued %d indexing jobs for the sources of server.yaml", len(jobs))
+
 
 def _install_signals(stop: asyncio.Event) -> dict:
     """The first SIGINT or SIGTERM sets stop; a second one ends the process at once.
@@ -212,7 +231,9 @@ async def _serve(config: ServerConfig) -> int:
             try:
                 await _l4_ready(storage)  # if it is away, the loop waits for it (D19)
                 log.info("worker %s started", worker_id)
-                await run_worker(lambda: ctx, worker_id=worker_id, stop=stop)
+                # server.yaml's sources are indexed without an index_refresh.
+                await run_worker(lambda: ctx, worker_id=worker_id, stop=stop,
+                                 on_ready=_queue_configured)
             except StorageVersionError as error:
                 log.error("%s: %s", type(error).__name__, error)
                 return _EXIT_WRONG_VERSION

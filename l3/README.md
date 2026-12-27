@@ -18,13 +18,17 @@ Four programs, started in this order:
 ```sh
 (cd ctxstore && python -m ctxstore --config storage.yaml)   # L4, 127.0.0.1:8650
 cd l3
-python -m agentknow.worker --config server.yaml             # indexes what is added
+python -m agentknow.worker --config server.yaml             # indexes server.yaml's sources and what is added
 python -m agentknow.server --config server.yaml             # MCP, 127.0.0.1:8600
 python -m agentknow.cli call code_add_repo name=myapp path=/path/to/myapp
 python -m agentknow.cli call search query=my_function
 ```
 
-Edit `server.yaml` first. `code_add_repo` and `docs_add` accept paths under `allowed_roots`
+Edit `server.yaml` first. The repos, docs folders and databases listed there are indexed
+without anything more: each time the worker starts, once L4 answers, it queues one indexing
+job for each of them whose module is on (a job already queued or running is not queued
+twice). To pick up later changes on disk, call `index_refresh`, e.g.
+`cli call index_refresh uri_prefix=code://` (or `doc://`, `db://`). `code_add_repo` and `docs_add` accept paths under `allowed_roots`
 only, and it is empty by default. `embedding.dim` must equal L4's `embedding_dim`. The
 default embedder is Ollama with `bge-m3`; `provider: hash` needs no model, for trying out.
 

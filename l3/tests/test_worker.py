@@ -504,3 +504,67 @@ async def test_main_exits_when_l4_restarts_with_another_version(l4, tmp_path, pr
     l4.start()
     assert await asyncio.to_thread(child.wait, TIMEOUT) == 2
     assert "StorageVersionError" in child.stderr.read()
+
+
+# --- sources of server.yaml are queued at start (final review, item 2) ---
+
+def configured_sources(cfg, tmp_path, monkeypatch):
+    """cfg with a repo, a docs folder and a database of its own, as from server.yaml."""
+    from agentknow.config import DocsConfig, RepoConfig
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / "a.py").write_bytes(b"def f():\n    pass\n")
+    (tmp_path / "manual").mkdir()
+    (tmp_path / "manual" / "a.md").write_bytes(b"# Alpha\n\nbody\n")
+    database = tmp_path / "erp.db"
+    conn = sqlite3.connect(database)
+    conn.execute("create table orders(id integer)")
+    conn.close()
+    monkeypatch.setenv("L3_W_ERP", str(database))
+    cfg.repos = [RepoConfig(name="r", path=tmp_path / "repo")]
+    cfg.docs = [DocsConfig(collection="manual", path=tmp_path / "manual")]
+    cfg.databases = [DatabaseConfig(name="erp", type="sqlite", dsn_env="L3_W_ERP")]
+    # The same, as server.yaml in tmp_path has it.
+    return {"repos": [{"name": "r", "path": "repo"}],
+            "docs": [{"collection": "manual", "path": "manual"}],
+            "databases": [{"name": "erp", "type": "sqlite", "dsn_env": "L3_W_ERP"}]}
+
+
+async def test_queue_configured_queues_each_source_once(ctx, cfg, tmp_path, monkeypatch):
+    from agentknow.modules.sources import queue_configured
+    configured_sources(cfg, tmp_path, monkeypatch)
+    first = await queue_configured(ctx)
+    assert len(first) == 3
+    assert await queue_configured(ctx) == []  # the same jobs are still queued
+    kinds = {m: await ctx.storage.job_stats(m) for m in ("code", "docs", "db")}
+    assert all(s["queued"] == 1 for s in kinds.values())
+
+
+async def test_queue_configured_skips_disabled_modules(ctx, cfg, tmp_path, monkeypatch):
+    from agentknow.modules.sources import queue_configured
+    configured_sources(cfg, tmp_path, monkeypatch)
+    cfg.modules.db = False
+    assert len(await queue_configured(ctx)) == 2
+    assert (await ctx.storage.job_stats("db"))["queued"] == 0
+
+
+async def test_on_ready_is_tried_again_until_it_succeeds(ctx, start):
+    calls = []
+
+    async def on_ready(job_ctx):
+        calls.append(job_ctx)
+        if len(calls) == 1:
+            raise StorageUnavailableError("away")
+
+    start(on_ready=on_ready)
+    await wait_for(lambda: len(calls), lambda n: n == 2)
+    await asyncio.sleep(0.2)
+    assert len(calls) == 2
+
+
+async def test_main_indexes_the_configured_sources(l4, ctx, cfg, tmp_path, process, monkeypatch):
+    yaml = configured_sources(cfg, tmp_path, monkeypatch)
+    child = process("-m", "agentknow.worker", "--config", write_config(tmp_path, l4.url, **yaml))
+    for uri in ("code://r/a.py#f", "doc://manual/a.md#s1", "db://erp/main/orders"):
+        await wait_for(lambda: ctx.storage.get_item(uri), lambda item: item is not None)
+    child.send_signal(signal.SIGTERM)
+    assert await asyncio.to_thread(child.wait, TIMEOUT) == 0
