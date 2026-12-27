@@ -79,3 +79,63 @@ def test_cli_cannot_connect(process, args):
     assert child.wait(TIMEOUT) == 2
     error = child.stderr.read()
     assert len(error.splitlines()) == 1 and "Traceback" not in error, error
+
+
+# --- final review: errors, Ctrl+C and a closed stdout ---
+
+def test_cli_unknown_tool_is_not_found(cli):
+    code, out = cli("call", "no_such_tool")
+    assert code == 1 and json.loads(out)["code"] == "NOT_FOUND"
+
+
+@pytest.mark.parametrize("text, code", [
+    ("Unknown tool: 'x'", "NOT_FOUND"),
+    ("Error calling tool 'read': something inside fastmcp", "INTERNAL"),
+    ("", "INTERNAL"),
+])
+def test_cli_text_that_is_not_a_tools_json(text, code):
+    from agentknow.cli import error_of
+    assert error_of(text) == {"code": code, "message": text, "hint": ""}
+
+
+def test_cli_tool_json_is_kept():
+    from agentknow.cli import error_of
+    error = {"code": "CONFLICT", "message": "m", "hint": "h"}
+    assert error_of(json.dumps(error)) == error
+
+
+def test_cli_ctrl_c_exits_130(tmp_path):
+    import signal
+    import subprocess
+    import sys
+    import time
+    from conftest import _listen
+    sock = _listen(0)  # connections are taken, and never answered
+    try:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "agentknow.cli", "--url",
+             f"http://127.0.0.1:{sock.getsockname()[1]}/admin-mcp", "list"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1.5)  # imported, and waiting for the server
+        assert child.poll() is None
+        child.send_signal(signal.SIGINT)
+        out, err = child.communicate(timeout=TIMEOUT)
+    finally:
+        sock.close()
+    assert child.returncode == 130
+    assert not out and len(err.splitlines()) == 1 and "Traceback" not in err, err
+
+
+def test_cli_closed_stdout_exits_quietly(l3_full_server):
+    import os
+    import subprocess
+    import sys
+    read, write = os.pipe()
+    os.close(read)  # as `cli list | head -0` leaves it
+    try:
+        child = subprocess.run(
+            [sys.executable, "-m", "agentknow.cli", "--url", l3_full_server.url("admin-mcp"),
+             "list"], stdout=write, stderr=subprocess.PIPE, text=True, timeout=TIMEOUT)
+    finally:
+        os.close(write)
+    assert child.returncode == 141 and child.stderr == ""

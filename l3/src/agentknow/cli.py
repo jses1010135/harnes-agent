@@ -1,12 +1,14 @@
 """`python -m agentknow.cli`: list and call the tools of a running server.
 
 Exit codes: 0 done, 1 the tool gave an error (its JSON is printed), 2 a usage error or the
-server cannot be reached.
+server cannot be reached, 130 interrupted (Ctrl+C), 141 stdout was closed (as by
+`| head`), as a shell reports a process that SIGPIPE ended.
 """
 
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 import httpx2
@@ -16,6 +18,9 @@ from fastmcp.client.transports import StreamableHttpTransport
 DEFAULT_URL = "http://127.0.0.1:8600/admin-mcp"
 _EXIT_TOOL_ERROR = 1
 _EXIT_USAGE = 2
+_EXIT_INTERRUPTED = 130
+_EXIT_BROKEN_PIPE = 141  # 128 + SIGPIPE
+_UNKNOWN_TOOL = "Unknown tool:"  # how fastmcp answers a call of a tool it does not have
 _MAX_REASON_CHARS = 300
 
 
@@ -90,13 +95,21 @@ async def _run(args: argparse.Namespace) -> int:
     if not result.is_error:
         _print_json(result.structured_content)
         return 0
-    text = result.content[0].text
+    _print_json(error_of(result.content[0].text if result.content else ""))
+    return _EXIT_TOOL_ERROR
+
+
+def error_of(text: str) -> dict:
+    """A tool's error is its JSON; any other text comes from fastmcp itself: NOT_FOUND if
+    it has no such tool, INTERNAL otherwise."""
     try:
         error = json.loads(text)
-    except ValueError:  # not from a tool: there is no such tool, for one
-        error = {"code": "NOT_FOUND", "message": text, "hint": ""}
-    _print_json(error)
-    return _EXIT_TOOL_ERROR
+    except ValueError:
+        error = None
+    if isinstance(error, dict) and "code" in error:
+        return error
+    code = "NOT_FOUND" if text.startswith(_UNKNOWN_TOOL) else "INTERNAL"
+    return {"code": code, "message": text, "hint": ""}
 
 
 def _one_line(text: str) -> str:
@@ -113,7 +126,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"agentknow.cli: {_one_line(str(error))}", file=sys.stderr)
         return _EXIT_USAGE
     try:
-        return asyncio.run(_run(args))
+        code = asyncio.run(_run(args))
+        sys.stdout.flush()  # here, so that a closed stdout is caught below
+        return code
+    except KeyboardInterrupt:
+        print("agentknow.cli: interrupted", file=sys.stderr)
+        return _EXIT_INTERRUPTED
+    except BrokenPipeError:
+        # Python's advice: point stdout at devnull, or flushing it at exit fails again.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return _EXIT_BROKEN_PIPE
     except Exception as error:
         reason = _one_line(f"{type(error).__name__}: {error}")
         print(f"agentknow.cli: cannot talk to {args.url}: {reason}", file=sys.stderr)

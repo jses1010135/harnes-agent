@@ -48,9 +48,10 @@ down (tools then give `SOURCE_UNAVAILABLE`), and the worker waits for it.
 | Code | server | worker | cli |
 |---|---|---|---|
 | 0 | stopped by a signal | stopped by a signal | done |
-| 1 | bad config, or cannot listen | bad config, or a `host` that is not loopback | the tool gave an error (its JSON is printed) |
+| 1 | bad config, or cannot listen | bad config, or a `host` that is not loopback | the tool gave an error (its JSON is printed; text that is not a tool's JSON is shown as `INTERNAL`, or `NOT_FOUND` for an unknown tool) |
 | 2 | `host` is not loopback, or L4 is of another version at startup (also: bad command line) | L4 is of another version, at any time (also: bad command line) | usage error, or the server cannot be reached |
-| 130 | second signal | second signal | |
+| 130 | second signal | second signal | interrupted (Ctrl+C) |
+| 141 | | | stdout was closed, as by `cli list \| head` (nothing is printed) |
 
 ## Databases
 
