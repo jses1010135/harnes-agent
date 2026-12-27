@@ -725,7 +725,7 @@ async def test_full_stack_run(l4_gateway, l3_server, l2_app, fake_llm):     # �
 
 L3 已實作完成（見 `2026-12-26-l3-execution-notes.md`）。L2 依下列實際行為實作與測試：
 
-- `code_edit` 核准流程：`dry_run=true` 的結果帶 `diff`（受 token 預算限制，可能 `truncated`）、`files`、`base_hashes {path: sha256}`；核准後以 `dry_run=false, expected_hash=base_hashes[uri 的檔案]` 套用，檔案在中間被改過時回 `CONFLICT`。`expected_hash` 只保護主檔案；多檔 rename 的其他檔案不檢查（`approval.requested` 事件應顯示 `files` 全部清單）。rename 以名稱比對，可能改到同名的無關識別字，核准前要讓使用者看 diff。
+- `code_edit` 核准流程（規格 §2.2，補 D10）：`approve` node 遇到需要核准的 `code_edit(dry_run=false)` 時，先以相同參數加 `dry_run=true` 呼叫一次（無副作用，免核准），把結果的 `diff`（受 token 預算限制，可能 `truncated`）、`files`、`base_hashes {相對路徑: sha256}` 放進 `approval.requested.data.preview`；dry run 本身回錯誤時不請求核准，直接把錯誤當工具結果。核准後 `tools` node 以 `dry_run=false` 呼叫，模型沒給 `expected_hash` 時補上 `base_hashes[uri 的檔案路徑]`（`code://repo/路徑#符號` 的路徑部分）；檔案在中間被改過時 L3 回 `CONFLICT`，照一般工具錯誤交給模型。`expected_hash` 只保護主檔案；多檔 rename 的其他檔案列在 `files`。rename 以名稱比對，可能改到同名的無關識別字，所以 preview 要完整給使用者看。測試中計算「工具被執行幾次」時只算 `dry_run=false` 的呼叫。
 - `search` 結果多一個 `degraded` 欄位：embedder（Ollama）停掉時為 `"embedder unavailable: full-text results only"`，否則為 null。L2 不需處理，可原樣交給模型。
 - `code_symbol` 的 `references` 這一版永遠是空的；`inherits` 有值。
 - L3 錯誤一律是 `isError` 的 JSON `{code, message, hint}`；`READONLY_VIOLATION`（`db_query` 拒絕寫入）屬於模型可自行修正的錯誤，與 `INVALID_ARGUMENT` 同等處理。
