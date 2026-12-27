@@ -2,11 +2,15 @@
 
 import re
 import sqlite3
+from importlib.resources import files
 from pathlib import Path
 
 import sqlite_vec
 
-DEFAULT_MIGRATIONS = Path(__file__).resolve().parents[2] / "migrations"
+from ctxstore.errors import StorageInitError
+
+# Shipped inside the package (package data), so a wheel install has them too.
+DEFAULT_MIGRATIONS = Path(str(files("ctxstore") / "migrations"))
 
 
 def open_connection(db_path: Path) -> sqlite3.Connection:
@@ -43,16 +47,25 @@ def _current_version(conn: sqlite3.Connection) -> int:
 
 
 def _migration_files(migrations_dir: Path) -> list[tuple[int, Path]]:
-    """The NNNN_name.sql files in order; two with the same number are an error."""
-    files: dict[int, Path] = {}
-    for path in sorted(Path(migrations_dir).glob("[0-9][0-9][0-9][0-9]_*.sql")):
+    """The NNNN_name.sql files in order.
+
+    A missing folder or one without migrations is a StorageInitError (it would leave the
+    database without a schema); two files with the same number are a ValueError.
+    """
+    migrations_dir = Path(migrations_dir)
+    if not migrations_dir.is_dir():
+        raise StorageInitError(f"migrations folder not found: {migrations_dir}")
+    found: dict[int, Path] = {}
+    for path in sorted(migrations_dir.glob("[0-9][0-9][0-9][0-9]_*.sql")):
         number = int(path.name[:4])
-        if number in files:
+        if number in found:
             raise ValueError(
-                f"two migrations numbered {number:04d}: {files[number].name} and {path.name}"
+                f"two migrations numbered {number:04d}: {found[number].name} and {path.name}"
             )
-        files[number] = path
-    return list(files.items())
+        found[number] = path
+    if not found:
+        raise StorageInitError(f"no NNNN_*.sql migrations in {migrations_dir}")
+    return list(found.items())
 
 
 def migrate(conn: sqlite3.Connection, migrations_dir: Path, embedding_dim: int) -> int:

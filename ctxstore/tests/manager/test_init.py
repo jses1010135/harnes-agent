@@ -1,4 +1,5 @@
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -74,3 +75,24 @@ def test_outer_write_commits_nested_writes(store):
         assert conn.in_transaction
     assert not store._conn().in_transaction
     assert _session_ids(store) == ["inner", "outer"]
+
+
+def test_default_migrations_are_package_data():                          # FR1
+    import ctxstore
+
+    package = Path(ctxstore.__file__).resolve().parent
+    assert DEFAULT_MIGRATIONS == package / "migrations"
+    assert (DEFAULT_MIGRATIONS / "0001_init.sql").is_file()
+
+
+def test_missing_migrations_dir_refuses(tmp_path):                       # FR1
+    with pytest.raises(StorageInitError, match="migrations"):
+        StorageManager(tmp_path / "s", embedding_dim=4, migrations_dir=tmp_path / "nope")
+
+
+def test_empty_migrations_dir_refuses(tmp_path):                         # FR1
+    mig = tmp_path / "mig"
+    mig.mkdir()
+    (mig / "README.txt").write_text("not a migration")
+    with pytest.raises(StorageInitError, match="no NNNN_"):
+        StorageManager(tmp_path / "s", embedding_dim=4, migrations_dir=mig)

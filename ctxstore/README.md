@@ -35,6 +35,12 @@ Only one process may use a storage directory (the gateway or a `LocalStorageClie
 | 3 | the storage directory is in use |
 | 4 | could not start: bad config (including out-of-range values), database or dictionary, or the port is taken |
 
+## Schema migrations
+
+The schema is in `src/ctxstore/migrations/NNNN_name.sql`, shipped inside the package.
+The gateway applies newer files at startup; a missing or empty migrations folder stops
+startup (exit code 4).
+
 ## macOS
 
 Some Python builds (including the one shipped with macOS) cannot load SQLite
