@@ -1,5 +1,6 @@
 """The tools that read the code graph: code_symbol and code_overview."""
 
+import hashlib
 import json
 from typing import Literal
 
@@ -14,6 +15,7 @@ from agentknow.core.uri import parse_uri
 from agentknow.modules import generic, indexing
 
 _SYMBOLS = ("class", "function", "method")
+_HASH_TOKENS = 40  # file_hash, with its key
 _EDGES = 200  # per relation; more would not fit a budget
 
 Relation = Literal["callers", "callees", "references", "imports", "inherits"]
@@ -94,12 +96,14 @@ async def code_symbol(ctx: Ctx, params: CodeSymbolParams) -> dict:
         room, used = max(room - size, 0), used + size
         relations[relation] = found
         truncated |= cut
-    head = estimate_tokens(signature) + estimate_tokens(doc or "")
-    source, source_end = truncate_text(
-        await generic.L2_READERS["code"](ctx, item), budget - used - head)
+    head = estimate_tokens(signature) + estimate_tokens(doc or "") + _HASH_TOKENS
+    data = await ctx.storage.read_file(item["file_id"])
+    source, source_end = truncate_text(generic.code_source(data, item), budget - used - head)
     return {
         "symbol": {"uri": params.uri, "signature": signature, "doc": doc,
-                   "span": item["span"], "source": source},
+                   "span": item["span"], "source": source,
+                   # code_edit's expected_hash: the file as the source was read from it
+                   "file_hash": hashlib.sha256(data).hexdigest()},
         "relations": relations, "truncated": truncated or source_end is not None}
 
 
@@ -151,7 +155,8 @@ async def code_overview(ctx: Ctx, params: CodeOverviewParams) -> dict:
 _TOOLS = (
     (code_symbol, CodeSymbolParams,
      "A function, class or method: signature, docstring, source, and what calls it or what "
-     "it calls (depth 1-3). If truncated, read it with level=l2 for the whole source."),
+     "it calls (depth 1-3). If truncated, read it with level=l2 for the whole source. "
+     "file_hash is the SHA-256 of its file, code_edit's expected_hash."),
     (code_overview, CodeOverviewParams,
      "The shape of a repo or directory (two levels), or every symbol of a file with its "
      "signature. If truncated, ask about a directory or file further down."),

@@ -100,7 +100,12 @@ async def _code_l2(ctx: Ctx, item: dict) -> str:
     from 1, both included. Without a file (a repo, a directory) there is only l1."""
     if item["file_id"] is None:
         return _l1(item)
-    text = (await ctx.storage.read_file(item["file_id"])).decode("utf-8-sig", errors="replace")
+    return code_source(await ctx.storage.read_file(item["file_id"]), item)
+
+
+def code_source(data: bytes, item: dict) -> str:
+    """The file's bytes cut to the item's span."""
+    text = data.decode("utf-8-sig", errors="replace")
     span = item["span"]
     if span is None:
         return text

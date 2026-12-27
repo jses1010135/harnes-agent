@@ -509,9 +509,13 @@ async def _commit(ctx: Ctx, files: list[_File], written: list[_File], content: s
 
 def _result(edit_id: str | None, op: str, dry_run: bool, files: list[_File], content: str,
             reindex: str | None) -> dict:
+    """base_hashes are of the files as they were (for an undo, as the edit left them):
+    a dry run's base_hashes[file] is the expected_hash of applying it."""
+    base = "after" if content == "before" else "before"
     return {"edit_id": edit_id, "op": op, "dry_run": dry_run,
             "diff": _diff(files, undo=content == "before"),
             "files": [f.relative for f in files],
+            "base_hashes": {f.relative: _sha256(getattr(f, base)) for f in files},
             "new_hashes": {f.relative: _sha256(getattr(f, content)) for f in files},
             "reindex": reindex}
 
@@ -587,7 +591,9 @@ def register(registry: ToolRegistry) -> None:
         "Change a symbol (code://repo/path.py#Qualified.name) of an editable repo: replace, "
         "replace_body, insert_before, insert_after, delete, rename (also where it is called "
         "or imported), or undo an earlier edit by edit_id. dry_run shows the diff only. "
-        "expected_hash is the SHA-256 of the file as you read it. rename goes by name: in "
+        "expected_hash is the SHA-256 of the file as you read it: pass base_hashes[file] "
+        "of the dry run (or code_symbol's file_hash), so that a file changed since is a "
+        "CONFLICT, not a different edit. rename goes by name: in "
         "the files that call or import the symbol, every identifier of that name is renamed, "
         "unrelated locals and attributes of the same name too; check with dry_run first.",
         CodeEditParams, code_edit, frozenset({"agent"}), "code"))

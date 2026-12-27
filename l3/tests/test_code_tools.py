@@ -1,3 +1,5 @@
+import hashlib
+
 import pytest
 
 from agentknow.app.errors import ToolError
@@ -30,7 +32,8 @@ async def test_code_symbol_describes_the_symbol(indexed_billing, call):
     assert r["symbol"] == {
         "uri": INVOICE + "#Invoice", "signature": "class Invoice:", "doc": "Bill.",
         "span": {"start_line": 3, "end_line": 8},
-        "source": SRC.decode().split("\n", 2)[2].rstrip("\n")}
+        "source": SRC.decode().split("\n", 2)[2].rstrip("\n"),
+        "file_hash": hashlib.sha256(SRC).hexdigest()}
     assert set(r["relations"]) == {"callers", "callees"} and r["truncated"] is False
     total = await call("code_symbol", uri=INVOICE + "#Invoice.total")
     assert total["symbol"]["doc"] is None

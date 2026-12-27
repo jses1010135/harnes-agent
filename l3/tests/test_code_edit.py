@@ -63,6 +63,39 @@ async def test_expected_hash_conflict(indexed_billing, call):
     assert e.value.code == "CONFLICT"
 
 
+async def test_result_has_the_base_hashes(indexed_billing, call):
+    r = await call("code_edit", uri=U, op="delete", dry_run=True)
+    assert r["base_hashes"] == {INVOICE: hashlib.sha256(SRC).hexdigest()}
+    r = await call("code_edit", uri=U, op="delete")
+    assert r["base_hashes"] == {INVOICE: hashlib.sha256(SRC).hexdigest()}
+    u = await call("code_edit", uri=U, op="undo", edit_id=r["edit_id"], dry_run=True)
+    assert u["base_hashes"] == r["new_hashes"]
+
+
+async def test_dry_run_then_apply_with_its_base_hash(indexed_billing, call):
+    """Spec 2.2: dry_run, the user approves, then apply with expected_hash."""
+    plan = await call("code_edit", uri=U, op="replace_body", new_code="return 2", dry_run=True)
+    applied = await call("code_edit", uri=U, op="replace_body", new_code="return 2",
+                         expected_hash=plan["base_hashes"][INVOICE])
+    assert applied["diff"] == plan["diff"] and applied["new_hashes"] == plan["new_hashes"]
+    assert indexed_billing.read(INVOICE) != SRC
+
+
+async def test_a_file_changed_after_the_dry_run_is_a_conflict(indexed_billing, call):
+    plan = await call("code_edit", uri=U, op="replace_body", new_code="return 2", dry_run=True)
+    indexed_billing.write(INVOICE, SRC + b"# changed\n")
+    with pytest.raises(ToolError) as e:
+        await call("code_edit", uri=U, op="replace_body", new_code="return 2",
+                   expected_hash=plan["base_hashes"][INVOICE])
+    assert e.value.code == "CONFLICT" and indexed_billing.read(INVOICE) == SRC + b"# changed\n"
+
+
+async def test_code_symbol_hash_is_the_expected_hash(indexed_billing, call):
+    symbol = (await call("code_symbol", uri=U))["symbol"]
+    assert symbol["file_hash"] == hashlib.sha256(SRC).hexdigest()
+    await call("code_edit", uri=U, op="delete", expected_hash=symbol["file_hash"])
+
+
 async def test_not_editable(indexed_readonly_repo, call):
     with pytest.raises(ToolError) as e: await call("code_edit", uri=indexed_readonly_repo.symbol, op="delete")
     assert e.value.code == "READONLY_VIOLATION"
