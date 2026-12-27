@@ -4,8 +4,9 @@ through them, and `python -m agentknow.worker`.
 A job is reported with the worker's id, so that once L4 has taken it back (600 s without
 an update) and given it to another worker, a late report is ignored.
 
-L4 may come back from being away as another version, so after a claim or report that failed
-its health is checked before the next one; a version that does not fit ends the worker.
+L4 may come back from being away as another version, so after a claim, job or report that
+failed its health is checked before the next claim; a version that does not fit ends the
+worker.
 """
 
 import argparse
@@ -116,7 +117,7 @@ async def _report(storage: AsyncStorageClient, send: Callable[[], Awaitable[None
 
 async def _run_job(ctx: Ctx, job: dict, worker_id: str, stop: asyncio.Event,
                    retry_sleep: float, job_timeout: float) -> bool:
-    """Run one job and report it; False if the report did not reach L4."""
+    """Run one job and report it; False if it failed or the report did not reach L4."""
     started = time.perf_counter()
     failure = None
     try:
@@ -143,7 +144,8 @@ async def _run_job(ctx: Ctx, job: dict, worker_id: str, stop: asyncio.Event,
         else:
             await ctx.storage.fail_job(job["id"], failure, worker_id=worker_id)
 
-    return await _report(ctx.storage, send, job, stop, retry_sleep)
+    reported = await _report(ctx.storage, send, job, stop, retry_sleep)
+    return reported and failure is None
 
 
 async def run_worker(make_ctx: CtxFactory, *, worker_id: str, stop: asyncio.Event,
@@ -159,6 +161,8 @@ async def run_worker(make_ctx: CtxFactory, *, worker_id: str, stop: asyncio.Even
                 await _sleep(stop, retry_sleep)
                 continue
             check = False
+            if stop.is_set():  # told to stop while L4 was slow to answer
+                break
         try:
             job = await ctx.storage.claim_job(worker_id, kinds=list(HANDLERS))
         except StorageVersionError:

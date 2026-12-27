@@ -309,6 +309,41 @@ async def test_version_mismatch_from_a_call_ends_the_worker(ctx, monkeypatch, na
             await run_worker(lambda: ctx, worker_id="w", stop=asyncio.Event())
 
 
+async def test_stop_during_the_health_check_claims_no_new_job(ctx, monkeypatch):
+    stop, claims = asyncio.Event(), []
+
+    async def claim(*args, **kwargs):
+        claims.append(args)
+        raise StorageUnavailableError("x")
+
+    async def health():
+        stop.set()  # the signal arrives while L4 is slow to answer
+
+    monkeypatch.setattr(ctx.storage, "claim_job", claim)
+    monkeypatch.setattr(ctx.storage, "health", health)
+    async with asyncio.timeout(TIMEOUT):
+        await run_worker(lambda: ctx, worker_id="w", stop=stop, retry_sleep=0.05)
+    assert len(claims) == 1
+
+
+async def test_version_is_checked_after_a_failed_job(ctx, monkeypatch):
+    async def work(job_ctx, payload):
+        raise RuntimeError("x")
+
+    async def health():
+        raise StorageVersionError("x")
+
+    handler(monkeypatch, work)
+    monkeypatch.setattr(ctx.storage, "health", health)
+    await enqueue(ctx, payload={"file_id": "a"})
+    await enqueue(ctx, payload={"file_id": "b"})
+    with pytest.raises(StorageVersionError):
+        async with asyncio.timeout(TIMEOUT):
+            await run_worker(lambda: ctx, worker_id="w", stop=asyncio.Event())
+    s = await stats(ctx)
+    assert s["running"] == 0 and s["queued"] == 2  # reported, and the next one not taken
+
+
 async def test_handler_that_raises_cancelled_error_is_a_failure(ctx, start, monkeypatch):
     async def work(job_ctx, payload):
         cancelled = asyncio.get_running_loop().create_future()
