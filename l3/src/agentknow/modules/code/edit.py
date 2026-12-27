@@ -607,5 +607,6 @@ def register(registry: ToolRegistry) -> None:
         "CONFLICT, not a different edit. A diff longer than the token budget is cut "
         "(truncated true); files and new_hashes still name the whole change. rename goes "
         "by name: in the files that call or import the symbol, every identifier of that "
-        "name is renamed, unrelated locals and attributes of the same name too; check with dry_run first.",
+        "name is renamed, unrelated locals and attributes of the same name too; check with "
+        "dry_run first.",
         CodeEditParams, code_edit, frozenset({"agent"}), "code"))

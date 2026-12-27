@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 _DATABASE_TYPES = ("sqlite", "postgres")
@@ -13,6 +13,13 @@ _DATABASE_TYPES = ("sqlite", "postgres")
 
 class _Section(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+def _source_name(kind: str, value: str) -> str:
+    """A source's name is part of its URIs: code://name/..., doc://name/..., db://name/..."""
+    if not re.fullmatch(r"[\w.\-]+", value) or not value.strip("."):
+        raise ValueError(f"{kind} name: letters, digits, '_', '-' and '.' only, and not all dots")
+    return value
 
 
 class EmbeddingConfig(_Section):
@@ -41,10 +48,20 @@ class RepoConfig(_Section):
     branch: str | None = None
     editable: bool = False
 
+    @field_validator("name")
+    @classmethod
+    def _fits_a_uri(cls, value: str) -> str:
+        return _source_name("repo", value)
+
 
 class DocsConfig(_Section):
     collection: str
     path: Path
+
+    @field_validator("collection")
+    @classmethod
+    def _fits_a_uri(cls, value: str) -> str:
+        return _source_name("docs collection", value)
 
 
 class DatabaseConfig(_Section):
@@ -56,9 +73,7 @@ class DatabaseConfig(_Section):
     @field_validator("name")
     @classmethod
     def _fits_a_uri(cls, value: str) -> str:
-        if not re.fullmatch(r"[\w.\-]+", value) or not value.strip("."):
-            raise ValueError("database name: letters, digits, '_', '-' and '.' only, and not all dots")
-        return value
+        return _source_name("database", value)
 
     @field_validator("type")
     @classmethod
@@ -93,6 +108,19 @@ class ServerConfig(_Section):
         if host not in _LOOPBACK_HOSTS:
             raise ValueError(f"host must be a loopback address {_LOOPBACK_HOSTS}, not {host!r}")
         return host
+
+    @model_validator(mode="after")
+    def _unique_source_names(self):
+        """Repos and docs collections share L4's file registry, and an operator who gives
+        two sources one name means two things by one name."""
+        seen = set()
+        for name in (*(r.name for r in self.repos), *(d.collection for d in self.docs),
+                     *(db.name for db in self.databases)):
+            if name in seen:
+                raise ValueError(f"more than one source named {name!r} (repos, docs and "
+                                 "databases must all have different names)")
+            seen.add(name)
+        return self
 
 
 def load_config(path: Path) -> ServerConfig:

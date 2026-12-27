@@ -87,3 +87,41 @@ def test_core_module_is_always_on():
     assert ServerConfig().modules.enabled("core")
     with pytest.raises(ValidationError):
         ServerConfig(modules={"core": False})
+
+
+@pytest.mark.parametrize("text", [
+    "repos: [{name: a/b, path: .}]\n",
+    "repos: [{name: 'a#b', path: .}]\n",
+    "repos: [{name: '..', path: .}]\n",
+    "repos: [{name: '', path: .}]\n",
+    "docs: [{collection: a/b, path: .}]\n",
+    "docs: [{collection: '.', path: .}]\n",
+    "docs: [{collection: 'x#', path: .}]\n",
+])
+def test_source_names_must_fit_a_uri(tmp_path, text):
+    path = tmp_path / "server.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValidationError, match="name"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("text", [
+    "repos: [{name: a, path: .}, {name: a, path: x}]\n",
+    "repos: [{name: a, path: .}]\ndocs: [{collection: a, path: .}]\n",
+    "docs: [{collection: a, path: .}]\ndatabases: [{name: a, type: sqlite, dsn_env: D}]\n",
+])
+def test_source_names_are_unique_across_kinds(tmp_path, text):
+    path = tmp_path / "server.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValidationError, match="more than one source named 'a'"):
+        load_config(path)
+
+
+def test_a_bad_source_name_is_a_config_error_for_server_and_worker(tmp_path, capsys):
+    from agentknow import worker
+    from agentknow.server import main as server_main
+    path = tmp_path / "server.yaml"
+    path.write_text("repos: [{name: a/b, path: .}]\n", encoding="utf-8")
+    assert server_main(["--config", str(path)]) == 1
+    assert worker.main(["--config", str(path)]) == 1
+    assert "repos.0.name" in capsys.readouterr().err
