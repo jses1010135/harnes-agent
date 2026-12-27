@@ -1,28 +1,10 @@
 import pytest
 
 from agentknow.app.errors import ToolError
+from samples import SRC
 
-from test_code_index import SRC, UTIL
 
 INVOICE = "code://billing/src/invoice.py"
-
-
-@pytest.fixture
-def indexed(ctx, repo_factory, run_jobs, call):
-    """indexed(files) adds them as the repo "billing" and indexes it; returns its folder."""
-
-    async def add(files):
-        repo = repo_factory(files)
-        await call("code_add_repo", name="billing", path=str(repo), editable=True)
-        await run_jobs(ctx)
-        return repo
-
-    return add
-
-
-@pytest.fixture
-async def indexed_billing(indexed):
-    return await indexed({"src/invoice.py": SRC, "src/util.py": UTIL})
 
 
 def uris(entries):

@@ -20,6 +20,7 @@ from ctxstore.http import create_app
 from ctxstore.manager import StorageManager
 from ctxstore.registry import MethodRegistry
 from ctxstore_client import AsyncStorageClient
+from samples import SRC, UTIL
 
 WAIT = 10
 
@@ -205,3 +206,37 @@ def repo_factory(tmp_path):
         return root
 
     return make
+
+
+class Repo:
+    """A repo's folder: read(path) and write(path, data) of its files; repo / path too."""
+
+    def __init__(self, root):
+        self.root = root
+
+    def __truediv__(self, relative):
+        return self.root / relative
+
+    def read(self, relative: str) -> bytes:
+        return (self.root / relative).read_bytes()
+
+    def write(self, relative: str, data: bytes) -> None:
+        (self.root / relative).write_bytes(data)
+
+
+@pytest.fixture
+def indexed(ctx, repo_factory, run_jobs, call):
+    """indexed(files, name="billing", editable=True) adds them as a repo and indexes it."""
+
+    async def add(files, name="billing", editable=True) -> Repo:
+        root = repo_factory(files)
+        await call("code_add_repo", name=name, path=str(root), editable=editable)
+        await run_jobs(ctx)
+        return Repo(root)
+
+    return add
+
+
+@pytest.fixture
+async def indexed_billing(indexed):
+    return await indexed({"src/invoice.py": SRC, "src/util.py": UTIL})
