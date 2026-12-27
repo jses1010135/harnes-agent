@@ -2,12 +2,13 @@
 
 Exit codes: 0 stopped by SIGINT/SIGTERM, 1 failed while running, 2 listen.host is not
 loopback, 3 the storage directory is in use, 4 it could not start (bad config, database,
-port in use, ...).
+port in use, ...), 130 a second SIGINT/SIGTERM while starting.
 """
 
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -27,6 +28,7 @@ EXIT_RUNTIME_FAILED = 1
 EXIT_NOT_LOOPBACK = 2
 EXIT_IN_USE = 3
 EXIT_INIT_FAILED = 4
+EXIT_FORCED = 130  # a second signal before serving
 
 _SIGNALS = [signal.SIGINT, signal.SIGTERM]
 if hasattr(signal, "SIGBREAK"):  # Windows
@@ -39,14 +41,20 @@ class _StopSignal:
     """The handler for SIGINT and SIGTERM, from before the storage is opened.
 
     It never interrupts what is running: a server that exists, or is made later, is told to
-    exit.
+    exit. A second signal before the server has started (opening the storage can be slow)
+    calls force_exit, which ends the process at once.
     """
 
-    def __init__(self):
+    def __init__(self, force_exit=lambda: os._exit(EXIT_FORCED)):
         self.received = False
         self.server: uvicorn.Server | None = None
+        self._force_exit = force_exit
 
     def __call__(self, signum, frame) -> None:
+        starting = self.server is None or not self.server.started
+        if self.received and starting:
+            self._force_exit()
+            return
         self.received = True
         if self.server is not None:
             self.server.should_exit = True
@@ -163,7 +171,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # uvicorn handles the signals while serving, then raises them again for the handlers it
     # found. With the default ones the process would die before cleaning up.
-    stop = _StopSignal()
+    def force_exit() -> None:
+        print("ctxstore: second signal while starting, forced exit", file=sys.stderr)
+        try:
+            lock.release(force=True)
+        finally:
+            os._exit(EXIT_FORCED)
+
+    stop = _StopSignal(force_exit)
     previous = {sig: signal.signal(sig, stop) for sig in _SIGNALS}
     try:
         return _run(config, stop)

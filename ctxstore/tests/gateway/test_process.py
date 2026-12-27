@@ -347,3 +347,63 @@ def test_a_signal_stops_cleanly_and_releases_the_lock(gateway_proc, client, sig)
     with FileLock(gateway_proc.root / ".gateway.lock", timeout=0):
         pass
     assert "Traceback" not in gateway_proc.log.read_text(encoding="utf-8")
+
+
+# --- a second signal during a slow start (FR8) ---
+
+def test_a_second_signal_before_serving_forces_the_exit():
+    exits = []
+    stop = entry._StopSignal(force_exit=lambda: exits.append(130))
+    stop(signal.SIGINT, None)
+    assert (stop.received, exits) == (True, [])
+    stop(signal.SIGINT, None)
+    assert exits == [130]
+
+
+def test_a_second_signal_while_serving_is_left_to_the_server():
+    exits = []
+    stop = entry._StopSignal(force_exit=lambda: exits.append(130))
+
+    class Server:
+        started = True
+        should_exit = False
+
+    stop.server = Server()
+    stop(signal.SIGTERM, None)
+    stop(signal.SIGTERM, None)
+    assert exits == [] and stop.server.should_exit
+
+
+_SLOW_START = """
+import sys, time
+import ctxstore.__main__ as entry
+
+def slow_init(self, *args, **kwargs):
+    print("opening", flush=True)
+    time.sleep(60)
+
+entry.StorageManager.__init__ = slow_init
+raise SystemExit(entry.main(["--config", sys.argv[1]]))
+"""
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_a_second_signal_during_a_slow_start_exits_at_once(tmp_path, sig):
+    config, _ = write_config(tmp_path)
+    process = subprocess.Popen([sys.executable, "-c", _SLOW_START, str(config)],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert process.stdout.readline() == "opening\n"
+        process.send_signal(sig)
+        time.sleep(0.2)
+        assert process.poll() is None  # the first signal waits for the start to finish
+        process.send_signal(sig)
+        assert process.wait(10) == 130
+        assert "forced" in process.stderr.read()
+        assert lock_is_free(tmp_path)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stdout.close()
+        process.stderr.close()
