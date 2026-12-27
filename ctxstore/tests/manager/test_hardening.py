@@ -10,6 +10,7 @@ from ctxstore.config import load_config
 from ctxstore.errors import StorageInitError, StorageNotFoundError
 from ctxstore.manager import StorageManager, jsonstore
 from ctxstore.manager.files import sha256_file
+from helpers import manager_only
 
 
 # -- config and startup --
@@ -62,6 +63,7 @@ def test_sqlite_without_extension_loading(tmp_path, monkeypatch):        # F4
 
 # -- messages and JSON --
 
+@manager_only
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
 def test_saved_json_has_normal_permissions(store, monkeypatch):          # F6
     monkeypatch.setattr(jsonstore, "_UMASK", 0o022)
@@ -84,12 +86,14 @@ def _flaky_replace(monkeypatch, failures):
     return calls
 
 
+@manager_only
 def test_save_json_retries_replace(store, monkeypatch):                  # F7
     calls = _flaky_replace(monkeypatch, failures=2)
     store.save_json("m", {"v": 1})
     assert len(calls) == 3 and store.load_json("m") == {"v": 1}
 
 
+@manager_only
 def test_save_json_gives_up_after_five_retries(store, monkeypatch):      # F7
     calls = _flaky_replace(monkeypatch, failures=100)
     with pytest.raises(PermissionError):
@@ -97,11 +101,13 @@ def test_save_json_gives_up_after_five_retries(store, monkeypatch):      # F7
     assert len(calls) == 6 and not list((store.root / "json").iterdir())
 
 
+@manager_only
 def test_query_only_connection_refuses_writes(store):                    # F8
     with pytest.raises(sqlite3.OperationalError, match="readonly"):
         store._query_only_conn().execute("INSERT INTO conversations(session_id) VALUES ('x')")
 
 
+@manager_only
 def test_messages_session_index(store):                                  # F9
     row = store._conn().execute(
         "SELECT tbl_name FROM sqlite_master WHERE type='index' AND name='idx_messages_session'"
@@ -116,6 +122,7 @@ def test_execute_query_names_containing_transient_words_are_invalid(store, sql):
         store.execute_query(sql)
 
 
+@manager_only
 def test_execute_query_busy_propagates(store, tmp_path, monkeypatch):   # F10
     # A rollback-journal database, where an exclusive writer blocks readers: a real SQLITE_BUSY.
     writer = sqlite3.connect(tmp_path / "busy.db", isolation_level=None)
@@ -132,6 +139,7 @@ def test_execute_query_busy_propagates(store, tmp_path, monkeypatch):   # F10
         writer.close()
 
 
+@manager_only
 def test_execute_query_interrupt_propagates(store):                      # F10
     conn = store._query_only_conn()
     # A non-zero return from the progress handler interrupts the running statement.
@@ -141,6 +149,7 @@ def test_execute_query_interrupt_propagates(store):                      # F10
     assert caught.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
 
 
+@manager_only
 @pytest.mark.parametrize("code", [sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY | (2 << 8)])
 def test_execute_query_transient_codes_propagate(store, monkeypatch, code):       # F10
     error = sqlite3.OperationalError("transient")
@@ -159,7 +168,6 @@ def test_execute_query_transient_codes_propagate(store, monkeypatch, code):     
 
 @pytest.mark.parametrize("call", [
     lambda s: s.search_vector(None),
-    lambda s: s.search_vector((1, 0, 0, 0)),
     lambda s: s.replace_chunks("u", ["x"]),
     lambda s: s.replace_chunks("u", None),
     lambda s: s.replace_chunks("u", [{"text": "t"}]),
@@ -168,6 +176,12 @@ def test_execute_query_transient_codes_propagate(store, monkeypatch, code):     
 def test_bad_search_input_is_value_error(store, call):                   # F11
     with pytest.raises(ValueError):
         call(store)
+
+
+@manager_only
+def test_tuple_embedding_is_value_error(store):                          # F11
+    with pytest.raises(ValueError):
+        store.search_vector((1, 0, 0, 0))
 
 
 def test_register_external_file_rejects_category(store, tmp_path):       # F12
@@ -194,6 +208,7 @@ def test_save_file_accepts_lookalike_names(store, name):                 # F12
     assert store.read_file(store.save_file("doc", name, b"x")) == b"x"
 
 
+@manager_only
 def test_save_file_removes_file_when_insert_fails(store, monkeypatch):   # F14
     def fail():
         raise sqlite3.OperationalError("disk I/O error")

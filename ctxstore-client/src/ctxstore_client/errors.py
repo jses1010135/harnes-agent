@@ -22,7 +22,9 @@ class StorageNotFoundError(_CodedError):
     CODE = "NOT_FOUND"
 
 
-class StorageInvalidArgument(_CodedError):
+class StorageInvalidArgument(_CodedError, ValueError):
+    """Also a ValueError, which is what StorageManager raises for a bad argument."""
+
     CODE = "INVALID_ARGUMENT"
 
 

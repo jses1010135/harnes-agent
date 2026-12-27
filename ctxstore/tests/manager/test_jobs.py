@@ -1,10 +1,11 @@
 import threading
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
 from ctxstore.errors import StorageNotFoundError
-from helpers import backdate, drain, run_two_threads
+from helpers import backdate, drain, run_two_threads, manager_only
 
 
 def test_dedupe(store):
@@ -45,8 +46,9 @@ def test_two_workers_claim_each_job_once(store_factory):
             lockstep.wait()
             return claim(*args, **kwargs)
 
-        client.claim_job = claim_together
-        claimed = drain(client, worker_id)
+        # Wrapped, not patched: both workers may share one client.
+        worker = SimpleNamespace(claim_job=claim_together, complete_job=client.complete_job)
+        claimed = drain(worker, worker_id)
         counts[worker_id] = len(claimed)
         return claimed
 
@@ -67,6 +69,7 @@ def test_requeue_stale(store):
     assert (job["id"], job["claimed_by"], job["attempts"]) == (jid, "w2", 2)
 
 
+@manager_only
 def test_fail_waits_before_retry(store):
     jid = store.enqueue_job("code", "k", {})
     store.claim_job("w")
@@ -123,6 +126,7 @@ def test_job_stats_by_module(store):
     assert store.job_stats("none") == {"queued": 0, "running": 0, "done": 0, "failed": 0}
 
 
+@manager_only
 def test_method_kinds(store):
     specs = {name: getattr(store, name).__storage_method__ for name in (
         "add_edges", "replace_edges_from", "get_neighbors", "enqueue_job", "claim_job",
@@ -140,6 +144,7 @@ def _claim_and_lose(store, worker_id, jid, max_attempts):
     return store.requeue_stale_jobs(600, max_attempts=max_attempts)
 
 
+@manager_only
 def test_stale_job_fails_once_its_claims_reach_the_limit(store):
     jid = store.enqueue_job("code", "k", {}, dedupe_key="k")
     assert _claim_and_lose(store, "w1", jid, 2) == 1
@@ -167,6 +172,7 @@ def test_late_worker_cannot_touch_a_reclaimed_job(store, finish):
     assert store.job_stats()["done"] == 1
 
 
+@manager_only
 def test_worker_id_ignores_a_job_that_is_not_running(store):
     jid = store.enqueue_job("code", "k", {})
     store.complete_job(jid, worker_id="w1")
@@ -179,6 +185,7 @@ def test_worker_id_ignores_a_job_that_is_not_running(store):
         store.complete_job(99, worker_id="w1")
 
 
+@manager_only
 def test_claim_index_exists(store):
     row = store._conn().execute(
         "select sql from sqlite_master where type='index' and name='idx_jobs_claim'").fetchone()

@@ -6,6 +6,7 @@ from ctxstore.config import load_config
 from ctxstore.db import DEFAULT_MIGRATIONS
 from ctxstore.errors import StorageInitError
 from ctxstore.manager import StorageManager
+from helpers import manager_only
 
 
 def test_empty_root_creates_layout(tmp_path):
@@ -52,6 +53,7 @@ def _session_ids(store):
     return [r[0] for r in store._conn().execute("select session_id from conversations order by 1")]
 
 
+@manager_only
 def test_nested_write_error_rolls_back_outer_transaction(store):
     with pytest.raises(RuntimeError):
         with store._write() as conn:
@@ -63,6 +65,7 @@ def test_nested_write_error_rolls_back_outer_transaction(store):
     assert _session_ids(store) == []
 
 
+@manager_only
 def test_outer_write_commits_nested_writes(store):
     with store._write() as conn:
         _insert_session(conn, "outer")

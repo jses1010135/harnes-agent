@@ -1,6 +1,7 @@
 import pytest
 
 from ctxstore.errors import StorageNotFoundError
+from helpers import manager_only
 
 
 def test_upsert_and_get_item(store):
@@ -47,6 +48,7 @@ def test_content_slicing_by_character(store):
         store.read_content("doc://d/a", offset=-1)
 
 
+@manager_only
 def test_delete_items_removes_contents_and_edges(store):
     store.upsert_item({"uri": "doc://d/a", "module": "docs", "kind": "doc"})
     store.save_content("doc://d/a", "body")

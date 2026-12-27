@@ -1,7 +1,7 @@
 import pytest
 
 from ctxstore.errors import StorageConflictError, StorageNotFoundError
-from helpers import run_two_threads
+from helpers import run_two_threads, manager_only
 
 EVENT = {"type": "x", "ts": "t", "data": {}}
 
@@ -59,6 +59,7 @@ def test_commit_checkpoint_and_grouped_writes(store):
     assert len(store.get_checkpoint("t", "", "cp2")["pending_writes"]) == 1
 
 
+@manager_only
 def test_commit_updates_run_and_session(store):
     sid, rid = new_run(store, limits={"steps": 5})
     other = store.create_session({})
@@ -161,6 +162,7 @@ def test_commit_rejects_bad_events_and_fields(store):
     assert store.read_run_events(rid) == []
 
 
+@manager_only
 def test_create_run_surfaces_its_session(store):
     first, second = store.create_session({}), store.create_session({})
     store._conn().execute("UPDATE conversations SET updated_at = '2000-01-01T00:00:00.000Z'")

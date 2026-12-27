@@ -4,6 +4,7 @@ import pytest
 
 from ctxstore.errors import StorageNotFoundError
 from ctxstore.manager.files import sha256_file
+from helpers import manager_only
 
 
 def test_external_file_not_copied_and_idempotent(store, tmp_path):
@@ -88,6 +89,7 @@ def test_save_file_rejects_unsafe_names(store, category, name):
         store.save_file(category, name, b"x")
 
 
+@manager_only
 def test_filesystem_methods_are_not_batchable(store):
     for name in ("save_file", "delete_file", "save_json"):
         assert getattr(store, name).__storage_method__.batchable is False

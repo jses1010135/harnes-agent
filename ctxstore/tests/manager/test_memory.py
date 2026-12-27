@@ -5,7 +5,7 @@ import pytest
 
 from ctxstore.errors import StorageNotFoundError
 from ctxstore.timeutil import days_ago_iso
-from helpers import backdate
+from helpers import backdate, manager_only
 
 
 class Float(float):
@@ -77,6 +77,7 @@ def test_get_facts_newest_first_by_scope_and_limit(store):
         store.get_facts("user:u1", limit=0)
 
 
+@manager_only
 @pytest.mark.parametrize("fact", [
     None,
     {"scope": "s"},
@@ -178,6 +179,7 @@ def test_list_messages_filters(store):
         ids(limit=0)
 
 
+@manager_only
 def test_method_kinds(store):
     kinds = {name: getattr(store, name).__storage_method__.kind for name in (
         "save_fact", "mark_consolidated", "invalidate_fact", "purge_messages",
@@ -206,6 +208,7 @@ def test_get_facts_orders_by_creation_time(store):
     assert [f["uri"] for f in store.get_facts("s")] == [a, b]
 
 
+@manager_only
 def test_invalidated_fact_is_not_searchable(store):
     vector = [1.0, 0.0, 0.0, 0.0]
     old = store.save_fact({"scope": "s", "statement": "發票用 UTC", "embedding": vector})
@@ -227,7 +230,13 @@ def test_unserialisable_message_values(store):
         store.list_messages("session:s1", metadata_filter={"n": 10**400})
 
 
-@pytest.mark.parametrize("confidence", [Fraction(1, 2), Float(0.5)])
+@manager_only
+def test_confidence_accepts_a_fraction(store):
+    store.save_fact({"scope": "s", "statement": "t", "confidence": Fraction(1, 2)})
+    assert store.get_facts("s")[0]["confidence"] == 0.5
+
+
+@pytest.mark.parametrize("confidence", [Float(0.5)])
 def test_confidence_accepts_any_real(store, confidence):
     store.save_fact({"scope": "s", "statement": "t", "confidence": confidence})
     assert store.get_facts("s")[0]["confidence"] == 0.5

@@ -2,6 +2,7 @@ import sqlite3
 from contextlib import closing
 
 import pytest
+from helpers import manager_only
 
 
 def test_backup_location(store):
@@ -39,10 +40,15 @@ def test_health(store):
     h = store.health()
     assert h == {"status": "ok", "api_version": "1.0", "schema_version": 1,
                  "embedding_dim": 4, "writer_queue_depth": 0}
+
+
+@manager_only
+def test_health_reports_the_injected_queue_depth(store):
     store.writer_queue_depth_source = lambda: 7
     assert store.health()["writer_queue_depth"] == 7
 
 
+@manager_only
 def test_backup_is_not_exposed_over_http_or_batch(store):
     spec = store.backup.__storage_method__
     assert (spec.kind, spec.batchable, spec.http) == ("write", False, False)

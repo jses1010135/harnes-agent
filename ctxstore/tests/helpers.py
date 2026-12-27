@@ -4,6 +4,8 @@ import sqlite3
 import threading
 from contextlib import closing
 
+import pytest
+
 from ctxstore.timeutil import days_ago_iso
 
 
@@ -43,3 +45,7 @@ def run_two_threads(fn) -> list:
     if errors:
         raise errors[0]
     return results["w1"] + results["w2"]
+
+
+# For tests that reach into StorageManager itself, which other clients do not expose.
+manager_only = pytest.mark.parametrize("store", ["manager"], indirect=True)

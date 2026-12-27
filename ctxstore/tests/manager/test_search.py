@@ -1,6 +1,7 @@
 import pytest
 
 from ctxstore.errors import StorageNotFoundError
+from helpers import manager_only
 
 
 def _item(store, uri, text, module="docs", emb=None, n_chunks=1):
@@ -73,6 +74,7 @@ def test_upsert_with_new_module_moves_chunks(store):
     assert store.search_vector([1, 0, 0, 0], module="code")
 
 
+@manager_only
 def test_replace_and_delete_keep_indexes_consistent(store):
     _item(store, "doc://d/a", "one", n_chunks=3); _item(store, "doc://d/a", "two", n_chunks=1)
     assert _counts(store) == (1, 1, 1)
@@ -93,6 +95,7 @@ def test_replace_chunks_wrong_dim_rolls_back(store):  # Review Focus 3
     assert store.search_fts("keep")
 
 
+@manager_only
 @pytest.mark.parametrize("bad", [[1, 2], [float("nan"), 0, 0, 0], [1e40, 0, 0, 0], ["a", 0, 0, 0]])
 def test_replace_chunks_bad_second_chunk_keeps_old(store, bad):
     _item(store, "doc://d/a", "keep")

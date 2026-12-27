@@ -2,6 +2,7 @@ import pytest
 
 from ctxstore.manager import checkpoints
 from ctxstore.manager.checkpoints import _write_checkpoint, _write_writes
+from helpers import manager_only
 
 
 def put(store, cid="c", thread="t", ns="", **kwargs):
@@ -132,6 +133,7 @@ def test_bad_write_writes_nothing(store, bad):
     assert store.get_checkpoint("t")["pending_writes"] == []
 
 
+@manager_only
 def test_helpers_join_the_outer_transaction(store):
     cp = {"thread_id": "t", "checkpoint_id": "c", "checkpoint": b"x"}
     with pytest.raises(RuntimeError):
@@ -147,6 +149,7 @@ def test_helpers_join_the_outer_transaction(store):
     assert (got["checkpoint_ns"], got["metadata"], len(got["pending_writes"])) == ("", {}, 1)
 
 
+@manager_only
 @pytest.mark.parametrize("cp", [None, {"thread_id": "t"}, {"thread_id": "t", "checkpoint_id": "c",
                                                            "checkpoint": b"x", "nope": 1}])
 def test_bad_checkpoint_object(store, cp):
@@ -155,6 +158,7 @@ def test_bad_checkpoint_object(store, cp):
             _write_checkpoint(conn, cp)
 
 
+@manager_only
 def test_method_kinds(store):
     kinds = {name: getattr(store, name).__storage_method__.kind for name in (
         "put_checkpoint", "put_checkpoint_writes", "get_checkpoint", "list_checkpoints",
@@ -164,6 +168,7 @@ def test_method_kinds(store):
                      "delete_checkpoint_thread": "idempotent"}
 
 
+@manager_only
 def test_get_checkpoint_reads_row_and_writes_in_one_snapshot(store, store_factory, monkeypatch):
     put(store)
     store.put_checkpoint_writes("t", "", "c", "task", [write()])
