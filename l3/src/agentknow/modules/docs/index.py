@@ -128,6 +128,16 @@ async def _locate(ctx: Ctx, info: dict) -> tuple[str, str] | None:
     return None
 
 
+async def _sections_under(ctx: Ctx, uri: str) -> list[str]:
+    found, cursor = [], None
+    while True:
+        page = await ctx.storage.list_children(uri, limit=500, cursor=cursor)
+        found += [item["uri"] for item in page["items"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return found
+
+
 async def _embed(ctx: Ctx, texts: list[str]) -> list[list[float]]:
     vectors = []
     for start in range(0, len(texts), _EMBED_BATCH):
@@ -192,8 +202,11 @@ async def handle_index_doc(ctx: Ctx, payload: dict) -> None:
         "uri": uri, "module": "docs", "kind": "document", "parent_uri": parent, "title": name,
         "l0": _l0(name, sections), "l1": "\n".join(s["title"] for s in sections),
         "file_id": file_id, "content_hash": content_hash}
+    # The previous version's sections that the new one has no number for. Deleting by the
+    # prefix #s{n} is safe: every number it also matches is larger than n, so stale too.
+    new = {f"{uri}#s{number}" for number in range(1, len(sections) + 1)}
+    stale = [old for old in await _sections_under(ctx, uri) if old not in new]
     groups = [(0, [
-        ("delete_items", (uri + "#",)),  # sections of the previous version
         ("upsert_item", (sources.collection_item(collection),)),
         ("upsert_item", (document,))])]
     for number, (section, texts) in enumerate(zip(sections, chunks), start=1):
@@ -207,5 +220,7 @@ async def handle_index_doc(ctx: Ctx, payload: dict) -> None:
             ("save_content", (section_uri, section["body"])),
             ("replace_chunks", (section_uri, [
                 {"text": text, "span": None, "embedding": next(vectors)} for text in texts]))]))
+    # Last, so that a failure before this leaves the previous sections readable.
+    groups += [(0, [("delete_items", (old,))]) for old in stale]
     groups.append((0, [("update_file_status", (file_id, "indexed", content_hash))]))
     await _write(ctx, groups)

@@ -4,6 +4,8 @@ import io
 import pytest
 from pypdf import PdfWriter
 
+from agentknow.app.errors import ToolError
+from agentknow.modules import sources
 from agentknow.modules.docs import index
 from agentknow.modules.docs.parse import parse_document
 
@@ -116,6 +118,85 @@ async def test_a_large_document_is_written_in_several_batches(
     assert (await ctx.storage.list_files("hr"))[0]["index_status"] == "indexed"
 
 
+async def test_a_failed_batch_keeps_the_previous_sections(
+        ctx, call, tmp_path, run_jobs, monkeypatch):
+    monkeypatch.setattr(index, "_MAX_OPS", 10)
+    d = tmp_path / "hr"
+    old = "".join(f"# h{n}\nold{n}\n" for n in range(1, 13))
+    await add_folder(ctx, call, run_jobs, d, {"a.md": old})
+    (d / "a.md").write_text("".join(f"# h{n}\nnew{n}\n" for n in range(1, 9)), encoding="utf-8")
+
+    real, batches = ctx.storage.batch, []
+
+    def failing():
+        batches.append(1)
+        if len(batches) == 2:
+            raise RuntimeError("boom")
+        return real()
+
+    monkeypatch.setattr(ctx.storage, "batch", failing)
+    await call("index_refresh", uri_prefix="doc://hr")
+    with pytest.raises(RuntimeError):
+        await run_jobs(ctx)
+    for n in range(1, 13):
+        assert await ctx.storage.get_item(f"doc://hr/a.md#s{n}") is not None
+    assert await uris(call, "old12", mode="exact") == ["doc://hr/a.md#s12"]
+
+
+@pytest.mark.parametrize("before, after", [(25, 2), (25, 12), (3, 0)])
+async def test_stale_sections_are_removed_after_the_new_ones(
+        ctx, call, tmp_path, run_jobs, monkeypatch, before, after):
+    monkeypatch.setattr(index, "_MAX_OPS", 10)
+    d = tmp_path / "hr"
+    await add_folder(ctx, call, run_jobs, d, {
+        "a.md": "".join(f"# h{n}\nx\n" for n in range(before))})
+    (d / "a.md").write_text("".join(f"# n{n}\ny\n" for n in range(after)), encoding="utf-8")
+    await refresh(ctx, call, run_jobs)
+    left = (await ctx.storage.list_children("doc://hr/a.md", limit=100))["items"]
+    assert {i["uri"] for i in left} == {f"doc://hr/a.md#s{n}" for n in range(1, after + 1)}
+
+
+async def test_a_pending_file_is_queued_again(ctx, call, tmp_path, run_jobs):
+    d = tmp_path / "hr"
+    d.mkdir()
+    (d / "bad.md").write_bytes(b"\xff\xfe not utf-8")
+    await call("docs_add", collection="hr", path=str(d))
+    with pytest.raises(UnicodeDecodeError):
+        await run_jobs(ctx)
+    [info] = await ctx.storage.list_files("hr")
+    assert info["index_status"] == "pending"
+    for job_id in range(1, 3):  # index_docs is done; give up on the index_doc job
+        await ctx.storage.fail_job(job_id, "parse failed", max_attempts=1)
+    await call("index_refresh", uri_prefix="doc://hr")
+    job = await ctx.storage.claim_job("t")
+    await index.handle_index_docs(ctx, job["payload"])
+    await ctx.storage.complete_job(job["id"])
+    job = await ctx.storage.claim_job("t")
+    assert (job["kind"], job["payload"]) == ("index_doc", {"file_id": info["file_id"]})
+
+
+# The blanked stand-in of an item whose prefix a sibling shares.
+async def test_a_tombstone_is_not_found_by_search(ctx, call):
+    for uri in ("doc://c/a", "doc://c/a.md"):
+        await ctx.storage.upsert_item({"uri": uri, "module": "docs", "kind": "document",
+                                       "parent_uri": "doc://c"})
+    await ctx.storage.save_content("doc://c/a", "secret body")
+    await ctx.storage.replace_chunks(
+        "doc://c/a", [{"text": "needle", "span": None, "embedding": None}])
+    assert await uris(call, "needle", mode="exact") == ["doc://c/a"]
+    await sources.delete_node(ctx, "doc://c/a", "doc://c")
+    assert await ctx.storage.search_fts("needle") == []
+    assert await ctx.storage.read_content("doc://c/a") == ""
+    assert await uris(call, "needle") == []
+
+
+async def test_search_skips_a_removed_item_that_has_chunks(ctx, call):
+    await ctx.storage.upsert_item({"uri": "doc://c/a", "module": "docs", "kind": "removed"})
+    await ctx.storage.replace_chunks(
+        "doc://c/a", [{"text": "needle", "span": None, "embedding": None}])
+    assert await uris(call, "needle", mode="exact") == []
+
+
 async def test_a_document_is_written_in_one_batch(ctx, call, tmp_path, run_jobs, monkeypatch):
     batches, real = [], ctx.storage.batch
     monkeypatch.setattr(ctx.storage, "batch", lambda: batches.append(1) or real())
@@ -153,8 +234,9 @@ async def test_a_missing_folder_keeps_the_index(ctx, call, tmp_path, run_jobs):
     await add_folder(ctx, call, run_jobs, d, {"a.md": "# alpha"})
     d.rename(tmp_path / "moved")
     await call("index_refresh", uri_prefix="doc://hr")
-    with pytest.raises(Exception, match="no such"):
+    with pytest.raises(ToolError) as e:
         await run_jobs(ctx)
+    assert e.value.code == "NOT_FOUND"
     assert await uris(call, "alpha") == ["doc://hr/a.md#s1"]
 
 
@@ -170,8 +252,9 @@ async def test_deleting_a_file_leaves_its_prefix_sibling(ctx, call, tmp_path, ru
     assert await ctx.storage.get_item("doc://hr/a.md.txt") is not None
     listed = [c["uri"] for c in (await call("browse", uri="doc://hr"))["children"]]
     assert listed == ["doc://hr/a.md.txt"]
-    with pytest.raises(Exception, match="no item"):
+    with pytest.raises(ToolError) as e:
         await call("read", uri="doc://hr/a.md")
+    assert e.value.code == "NOT_FOUND"
 
 
 # --- uploads ---

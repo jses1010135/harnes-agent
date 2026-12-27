@@ -81,7 +81,8 @@ async def hybrid_search(
         part = ranked[start:start + limit]
         items = await asyncio.gather(*(ctx.storage.get_item(uri) for uri, _, _ in part))
         for (uri, score, text), item in zip(part, items):
-            if item is None or not _matches(item, filters or {}):  # None: deleted just now
+            # None: deleted just now. "removed": see sources.delete_node.
+            if item is None or item["kind"] == "removed" or not _matches(item, filters or {}):
                 continue
             hits.append(SearchHit(
                 uri=uri, module=item["module"], title=clip(item["title"]), l0=clip(item["l0"]),

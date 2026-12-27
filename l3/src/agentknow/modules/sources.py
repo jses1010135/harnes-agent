@@ -18,6 +18,7 @@ from agentknow.app.pipeline import Ctx
 from agentknow.app.registry import ToolRegistry, ToolSpec
 from agentknow.modules.docs.parse import SUPPORTED
 from agentknow.modules.state import Blob
+from ctxstore_client import StorageNotFoundError
 
 _PRIORITY = 10  # D15
 _MAX_UPLOAD = 20 * 1024 * 1024  # L4 takes 32 MB of JSON, and base64 is a third bigger
@@ -107,6 +108,13 @@ async def delete_node(ctx: Ctx, uri: str, parent: str | None) -> int:
     if after and after[0]["uri"].startswith(uri):
         await ctx.storage.upsert_item(
             {"uri": uri, "module": item["module"], "kind": "removed", "parent_uri": "removed://"})
+        await ctx.storage.replace_chunks(uri, [])
+        try:
+            await ctx.storage.read_content(uri, length=0)
+        except StorageNotFoundError:
+            pass
+        else:
+            await ctx.storage.save_content(uri, "")  # L4 has no way to delete just this one
         return count + 1
     return count + await ctx.storage.delete_items(uri)
 
