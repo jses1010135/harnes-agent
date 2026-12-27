@@ -309,6 +309,35 @@ async def queue_configured(ctx: Ctx) -> list[int]:
     return jobs
 
 
+def _not_whole() -> ToolError:
+    return ToolError("INVALID_ARGUMENT", "only a whole source can be removed",
+                     "請給來源本身的 URI，例如 doc://collection")
+
+
+# scheme -> the category of the files its sources register
+_ORPHAN_FILES = {"code": "code", "doc": "doc", "db": None}
+
+
+async def _remove_orphan(ctx: Ctx, wanted: str, given: str) -> dict:
+    """The index left by a source that is no longer in server.yaml: a top-level item that
+    no source has, and what is under it, and its registered files."""
+    scheme, _, rest = wanted.partition("://")
+    name = rest.split("/")[0].split("#")[0]
+    root = f"{scheme}://{name}"
+    item = await ctx.storage.get_item(root) if scheme in _ORPHAN_FILES and name else None
+    if item is None or item["parent_uri"] is not None or item["kind"] == "removed":
+        raise _no_source(given)
+    if root != wanted:
+        raise _not_whole()
+    removed = await delete_node(ctx, root, None)
+    category = _ORPHAN_FILES[scheme]
+    if category is not None:
+        for info in await ctx.storage.list_files(name):
+            if info["category"] == category:
+                await ctx.storage.delete_file(info["file_id"])
+    return {"removed": removed}
+
+
 async def source_remove(ctx: Ctx, params: UriPrefixParams) -> dict:
     wanted = params.uri_prefix.rstrip("/")
     async with _lock(ctx):
@@ -316,9 +345,8 @@ async def source_remove(ctx: Ctx, params: UriPrefixParams) -> dict:
         matched = [(key, source) for uri, key, source in every if uri == wanted]
         if not matched:
             if any(_covers(uri, wanted) for uri, _, _ in every):
-                raise ToolError("INVALID_ARGUMENT", "only a whole source can be removed",
-                                "請給來源本身的 URI，例如 doc://collection")
-            raise _no_source(params.uri_prefix)
+                raise _not_whole()
+            return await _remove_orphan(ctx, wanted, params.uri_prefix)
         if any(source["origin"] == "config" for _, source in matched):
             raise ToolError("INVALID_ARGUMENT", f"{wanted} is a configured source",
                             "請從 server.yaml 移除")
@@ -350,7 +378,9 @@ _TOOLS = (
     (index_refresh, UriPrefixParams, "core",
      "Queue reindexing of the sources a URI prefix names, e.g. doc://handbook or code://."),
     (source_remove, UriPrefixParams, "core",
-     "Remove a source that a tool added, and its index; returns the number of items removed."),
+     "Remove a source that a tool added, and its index; or, given its root URI (e.g. "
+     "code://old), the index left by a source no longer in server.yaml. Returns the number "
+     "of items removed."),
 )
 
 

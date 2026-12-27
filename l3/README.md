@@ -28,7 +28,9 @@ Edit `server.yaml` first. The repos, docs folders and databases listed there are
 without anything more: each time the worker starts, once L4 answers, it queues one indexing
 job for each of them whose module is on (a job already queued or running is not queued
 twice). To pick up later changes on disk, call `index_refresh`, e.g.
-`cli call index_refresh uri_prefix=code://` (or `doc://`, `db://`). `code_add_repo` and `docs_add` accept paths under `allowed_roots`
+`cli call index_refresh uri_prefix=code://` (or `doc://`, `db://`). A source taken out of
+`server.yaml` keeps its index until you remove it: `cli call source_remove
+uri_prefix=code://old` (or `doc://…`, `db://…`, the source's root URI). `code_add_repo` and `docs_add` accept paths under `allowed_roots`
 only, and it is empty by default. `embedding.dim` must equal L4's `embedding_dim`. The
 default embedder is Ollama with `bge-m3`; `provider: hash` needs no model, for trying out.
 

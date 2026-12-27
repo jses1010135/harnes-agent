@@ -5,6 +5,7 @@ import pytest
 from agentknow.app.errors import ToolError
 from agentknow.config import DatabaseConfig
 from agentknow.modules import sources
+from agentknow.modules.db.adapters import make_adapters
 from agentknow.tools import build_registry
 
 
@@ -155,3 +156,59 @@ def test_admin_tools_and_modules(cfg):
               "index_refresh": "core", "source_remove": "core"}
     for name, module in wanted.items():
         assert specs[name].module == module and specs[name].profiles == {"admin_only"}
+
+
+# --- the index of a source dropped from server.yaml (final review, item 3) ---
+
+@pytest.fixture
+async def dropped(ctx, cfg, tmp_path, monkeypatch, run_jobs, call):
+    """A repo "r", a docs folder "manual" and a database "erp" of server.yaml, indexed,
+    then taken out of the config; a tool-added repo "kept" stays."""
+    import sqlite3
+    from agentknow.config import DocsConfig, RepoConfig
+    for folder, name, data in (("repo", "a.py", b"def f():\n    pass\n"),
+                               ("manual", "a.md", b"# Alpha\n\nbody\n"),
+                               ("kept", "k.py", b"def k():\n    pass\n")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / name).write_bytes(data)
+    conn = sqlite3.connect(tmp_path / "erp.db")
+    conn.execute("create table orders(id integer)")
+    conn.close()
+    monkeypatch.setenv("L3_S_ERP", str(tmp_path / "erp.db"))
+    cfg.repos = [RepoConfig(name="r", path=tmp_path / "repo")]
+    cfg.docs = [DocsConfig(collection="manual", path=tmp_path / "manual")]
+    cfg.databases = [DatabaseConfig(name="erp", type="sqlite", dsn_env="L3_S_ERP")]
+    ctx.db.update(make_adapters(cfg))
+    await call("code_add_repo", name="kept", path=str(tmp_path / "kept"))
+    await sources.queue_configured(ctx)
+    await run_jobs(ctx)
+    for uri in ("code://r/a.py#f", "doc://manual/a.md#s1", "db://erp/main/orders",
+                "code://kept/k.py#k"):
+        assert await ctx.storage.get_item(uri) is not None, uri
+    cfg.repos, cfg.docs, cfg.databases = [], [], []
+    return ctx
+
+
+@pytest.mark.parametrize("root, inside, category", [
+    ("code://r", "code://r/a.py#f", "code"),
+    ("doc://manual", "doc://manual/a.md#s1", "doc"),
+    ("db://erp", "db://erp/main/orders", None),
+])
+async def test_source_remove_takes_the_index_of_a_dropped_source(
+        dropped, call, root, inside, category):
+    name = root.partition("://")[2]
+    assert (await call("source_remove", uri_prefix=root))["removed"] >= 2
+    assert await dropped.storage.get_item(root) is None
+    assert await dropped.storage.get_item(inside) is None
+    assert [f for f in await dropped.storage.list_files(name) if f["category"] == category] == []
+    assert await code_of(call("source_remove", uri_prefix=root)) == "NOT_FOUND"
+    assert await dropped.storage.get_item("code://kept/k.py#k") is not None
+
+
+async def test_only_the_root_of_a_dropped_source_can_be_removed(dropped, call):
+    for prefix in ("code://r/a.py", "doc://manual/a.md", "db://erp/main"):
+        assert await code_of(call("source_remove", uri_prefix=prefix)) == "INVALID_ARGUMENT"
+    for prefix in ("code://", "code://x", "doc://r", "mem://r", "code://kept/k.py#k"):
+        assert await code_of(call("source_remove", uri_prefix=prefix)) in (
+            "NOT_FOUND", "INVALID_ARGUMENT")
+    assert await dropped.storage.get_item("code://r/a.py#f") is not None
