@@ -720,3 +720,15 @@ async def test_full_stack_run(l4_gateway, l3_server, l2_app, fake_llm):     # �
 - `cd l2 && pytest -v` 全部通過（integration 測試預設跳過）；在 L3、L4 都已安裝的環境下，`pytest -m integration -v` 也通過。
 - 手動冒煙測試：依序啟動 L4、L3 worker、L3 server，再執行 `python -m agentloop --config l2.yaml`（需要 Claude 的憑證：`ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart`）。以 `curl -N` 訂閱 `/runs/{id}/events`，送出一個需要 `code_edit` 的任務，應該看到 `approval.requested`；核准後，repo 檔案被修改，最後收到 `run.result`。
 - 不在本計畫：本機 LLM provider、`graph:deep_research`、L1。
+
+## L3 實作後的修正（2026-12-27，L3 執行紀錄）
+
+L3 已實作完成（見 `2026-12-26-l3-execution-notes.md`）。L2 依下列實際行為實作與測試：
+
+- `code_edit` 核准流程：`dry_run=true` 的結果帶 `diff`（受 token 預算限制，可能 `truncated`）、`files`、`base_hashes {path: sha256}`；核准後以 `dry_run=false, expected_hash=base_hashes[uri 的檔案]` 套用，檔案在中間被改過時回 `CONFLICT`。`expected_hash` 只保護主檔案；多檔 rename 的其他檔案不檢查（`approval.requested` 事件應顯示 `files` 全部清單）。rename 以名稱比對，可能改到同名的無關識別字，核准前要讓使用者看 diff。
+- `search` 結果多一個 `degraded` 欄位：embedder（Ollama）停掉時為 `"embedder unavailable: full-text results only"`，否則為 null。L2 不需處理，可原樣交給模型。
+- `code_symbol` 的 `references` 這一版永遠是空的；`inherits` 有值。
+- L3 錯誤一律是 `isError` 的 JSON `{code, message, hint}`；`READONLY_VIOLATION`（`db_query` 拒絕寫入）屬於模型可自行修正的錯誤，與 `INVALID_ARGUMENT` 同等處理。
+- `server.yaml` 列出的來源由 L3 worker 啟動時自動排入索引；L2 不必呼叫 `index_refresh`。
+- L3 server 只聽 loopback；L4 版本不符時 worker 以 2 結束，server 繼續執行但工具回 `SOURCE_UNAVAILABLE`。L2 的 `/health` 以 MCP 可連線與否判斷，不需辨認版本。
+- 整合測試（`-m integration`）以真的 `python -m ctxstore`、`python -m agentknow.worker`、`python -m agentknow.server` 啟動，至少列出 `/mcp` 的 9 個工具並呼叫一次 `search`（取代先前待補的「透過 MCP client 實測 L3 工具」）。
