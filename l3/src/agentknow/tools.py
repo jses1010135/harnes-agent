@@ -3,6 +3,7 @@
 from agentknow.app.registry import ToolRegistry
 from agentknow.config import ServerConfig
 from agentknow.modules import generic, memory, sources, state
+from agentknow.modules.code import tools as code_tools
 
 
 def build_registry(config: ServerConfig) -> ToolRegistry:
@@ -12,4 +13,5 @@ def build_registry(config: ServerConfig) -> ToolRegistry:
     state.register(registry)
     memory.register(registry)
     sources.register(registry)
+    code_tools.register(registry)
     return registry
