@@ -84,3 +84,15 @@ async def test_shutdown_cancels_the_title(client, gated_llm):
     await client.services.shutdown()
     await client.services.sessions.wait_idle()
     assert (await client.get(f"/sessions/{sid}")).json()["session"]["meta"]["title"] == "新對話"
+
+
+async def test_a_failed_first_run_leaves_the_title_to_the_next(client, fake_llm):
+    sid, rid = await start_run(client, "q")  # the script is empty: it fails
+    await wait_status(client, rid, "failed")
+    await client.services.runs.wait_idle()
+    fake_llm.load([{"text": "ok"}, {"text": "第二"}])
+    r = await client.post(f"/sessions/{sid}/runs", json={"prompt": "again"})
+    await wait_status(client, r.json()["run_id"], "completed")
+    await client.services.runs.wait_idle()
+    await client.services.sessions.wait_idle()
+    assert (await client.get(f"/sessions/{sid}")).json()["session"]["meta"]["title"] == "第二"

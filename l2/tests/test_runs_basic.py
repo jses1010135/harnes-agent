@@ -3,7 +3,8 @@
 import asyncio
 
 from agentloop.loop.react import TRUNCATED_CALL, sendable
-from agentloop.mcp.state_store import StateError
+from agentloop.mcp.state_store import StateError, StateUnavailable
+from agentloop.runs.manager import _Run
 from conftest import (
     all_events, run_to_end, start_run, status, wait_run_events, wait_status, wait_until)
 
@@ -218,3 +219,195 @@ async def test_state_outage_pauses_in_memory_then_is_stored(client, gated_llm, s
     await wait_until(lambda: store.run_get(rid), lambda r: r["pause_reason"] == "state_unavailable")
     types = [e["type"] for e in await all_events(client, rid)]
     assert types[-1] == "run.status" and "llm.token" in types  # the kept step is there
+
+
+# -- outages and refusals of the commits that settle a run
+
+SEARCH = {"tool_calls": [{"name": "l3__search", "input": {"query": "x"}}]}
+
+
+def _fast(client):
+    committer = client.services.runs.committer
+    committer._retry_delays, committer._probe_seconds = (0.01,), 0.05
+    return committer
+
+
+def _break_commits(store, when, error=None):
+    """Commits for which when(kwargs) holds fail, as an outage unless error is given. An
+    outage takes every commit with it and lasts until _restore()."""
+    real, state = store.commit, {"down": False, "over": False, "error": error}
+
+    async def commit(commit_id, run_id, **kwargs):
+        if when(kwargs):
+            if state["error"] is not None:
+                raise state["error"]
+            state["down"] = not state["over"]
+        if state["down"]:
+            raise StateUnavailable("down")
+        return await real(commit_id, run_id, **kwargs)
+
+    async def available():
+        return not state["down"]
+
+    store.commit, store.available = commit, available
+    return state
+
+
+def _restore(state):
+    state.update(down=False, over=True)
+
+
+def _with_status(*statuses):
+    return lambda kwargs: (kwargs.get("run_fields") or {}).get("status") in statuses
+
+
+async def _recovered(client):
+    async def unavailable():
+        return client.services.runs.committer.unavailable
+
+    await wait_until(unavailable, lambda down: not down)
+
+
+async def _statuses(client, rid):
+    return [e["data"]["status"] for e in await all_events(client, rid) if e["type"] == "run.status"]
+
+
+async def test_outage_at_the_completed_commit(client, fake_llm, store):
+    fake_llm.load([{"text": "done"}, {"text": "標題"}, {"text": "again"}])
+    _fast(client)
+    outage = _break_commits(store, _with_status("completed"))
+    sid, rid = await start_run(client, "q")
+    await wait_status(client, rid, "completed")  # as L2 knows it
+    assert (await store.run_get(rid))["status"] == "running"
+    _restore(outage)
+    await _recovered(client)
+    await client.services.sessions.wait_idle()
+    run = await store.run_get(rid)
+    assert (run["status"], run["pause_reason"], run["result"]) == ("completed", None, "done")
+    assert await _statuses(client, rid) == ["queued", "running", "completed"]
+    assert rid not in client.services.runs._runs and rid not in client.services.events.cached_runs()
+    assert (await store.session_get(sid))["meta"]["title"] == "標題"
+    again = await client.post(f"/sessions/{sid}/runs", json={"prompt": "x"})
+    assert again.status_code == 201
+
+
+async def test_outage_at_the_awaiting_approval_commit(client, fake_llm, store):
+    edit = {"uri": "code://repo/app.py#f", "op": "replace", "dry_run": False}
+    fake_llm.load([{"tool_calls": [{"name": "l3__code_edit", "input": edit}]}])
+    _fast(client)
+    outage = _break_commits(store, _with_status("awaiting_approval"))
+    _, rid = await start_run(client, "q")
+    await wait_status(client, rid, "awaiting_approval")
+    _restore(outage)
+    await _recovered(client)
+    run = await store.run_get(rid)
+    assert (run["status"], run["pause_reason"], run["pending_approvals"]) == ("awaiting_approval", None, 1)
+    assert await _statuses(client, rid) == ["queued", "running", "awaiting_approval"]
+    assert rid in client.services.runs._runs
+
+
+async def test_outage_at_the_failed_commit(client, fake_llm, store):
+    _fast(client)  # the LLM's script is empty: the run fails
+    outage = _break_commits(store, _with_status("failed"))
+    _, rid = await start_run(client, "q")
+    await wait_status(client, rid, "failed")
+    _restore(outage)
+    await _recovered(client)
+    statuses = [e["data"] for e in await all_events(client, rid) if e["type"] == "run.status"]
+    assert [s["status"] for s in statuses] == ["queued", "running", "failed"] and statuses[-1]["detail"]
+    assert rid not in client.services.runs._runs
+
+
+async def test_a_kept_commit_refused_as_too_large_fails_the_run(client, fake_llm, store):
+    fake_llm.load([{"text": "done"}])
+    _fast(client)
+    outage = _break_commits(store, lambda kwargs: kwargs.get("checkpoint") is not None)
+    _, rid = await start_run(client, "q")
+    await wait_status(client, rid, "paused", reason="state_unavailable")
+    outage["error"] = StateError("TOO_LARGE", "big")  # up again, but it will not take it
+    _restore(outage)
+    await _recovered(client)
+    run = await store.run_get(rid)
+    assert (run["status"], run["detail"]) == ("failed", "state too large")
+    assert await _statuses(client, rid) == ["queued", "running", "failed"]
+    assert "llm.token" in [e["type"] for e in await all_events(client, rid)]
+    assert rid not in client.services.runs._runs
+
+
+async def test_a_refused_failure_is_stored_without_the_steps_events(client, fake_llm, store):
+    fake_llm.load([{"text": "done"}])
+
+    def step_events(kwargs):
+        return any(e["type"] == "llm.token" for e in kwargs.get("events", ()))
+
+    _break_commits(store, step_events, StateError("TOO_LARGE", "big"))
+    sid, rid = await start_run(client, "q")
+    await client.services.runs.wait_idle()
+    run = await store.run_get(rid)
+    assert (run["status"], run["detail"]) == ("failed", "state too large")
+    assert await _statuses(client, rid) == ["queued", "running", "failed"]
+    again = await client.post(f"/sessions/{sid}/runs", json={"prompt": "x"})
+    assert again.status_code == 201
+
+
+async def test_a_failure_refused_every_time_is_given_up(client, fake_llm, store):
+    _fast(client)
+    outage = _break_commits(store, _with_status("failed"))
+    _, rid = await start_run(client, "q")
+    await wait_status(client, rid, "failed")
+    outage["error"] = StateError("INTERNAL", "no")
+    _restore(outage)
+    await _recovered(client)
+    assert rid not in client.services.runs._runs
+
+
+# -- resuming, and what each step's commit holds
+
+async def _drive_again(client, rid):
+    """Go on from what the store has, as a resume after a restart does."""
+    runs = client.services.runs
+    run = _Run(await client.services.store.run_get(rid))
+    runs._runs[rid] = run
+    runs._start(run, None)
+    await runs.wait_idle()
+
+
+async def test_resuming_does_not_count_a_finished_step_again(client, fake_llm, store):
+    fake_llm.load([SEARCH, {"text": "done"}, {"text": "t"}])
+    _fast(client)
+
+    def third_step(kwargs):
+        return (kwargs.get("run_fields") or {}).get("usage", {}).get("steps") == 3
+
+    outage = _break_commits(store, third_step)
+    _, rid = await start_run(client, "q")
+    await wait_status(client, rid, "paused", reason="state_unavailable")
+    _restore(outage)
+    await _recovered(client)
+    await _drive_again(client, rid)
+    run = await store.run_get(rid)
+    assert run["status"] == "completed" and run["usage"]["steps"] == 3 and run["result"] == "done"
+    events = await all_events(client, rid)
+    assert [e["data"]["used"]["steps"] for e in events if e["type"] == "usage.updated"] == [1, 2, 3]
+
+
+async def test_a_finished_thread_driven_again_keeps_its_result(client, fake_llm, store):
+    fake_llm.load([{"text": "done"}, {"text": "t"}])
+    _, rid = await run_to_end(client, "q")
+    await _drive_again(client, rid)
+    run = await store.run_get(rid)
+    assert run["result"] == "done" and run["usage"]["steps"] == 1
+
+
+async def test_each_steps_commit_holds_its_nodes_writes(client, fake_llm, store):
+    fake_llm.load([SEARCH, {"text": "done"}, {"text": "t"}])
+    steps = []
+
+    def record(kwargs):
+        if any(e["type"] == "usage.updated" for e in kwargs.get("events", ())):
+            steps.append([w["channel"] for w in kwargs["writes"]])
+        return False
+
+    _break_commits(store, record)
+    await run_to_end(client, "q")
+    assert len(steps) == 3 and all("messages" in channels for channels in steps)

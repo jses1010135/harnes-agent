@@ -4,6 +4,11 @@ Each run's graph runs in a task of its own, at most max_concurrent_runs at once.
 node that completes is a step: its events, the run's usage and what the checkpointer holds
 go into one commit, and only then are the events published. An event is published only
 with the seq its commit gave it, so a client never sees one the store does not have.
+
+In an outage the committer keeps the commits. One that gives the run a status it rests in
+(completed, awaiting_approval, paused, failed) says all there is to say; after any other
+the run is paused as state_unavailable, by a commit kept behind it. Recovery only sends
+the queue: no status is added to it afterwards, except failed when a commit is refused.
 """
 
 import asyncio
@@ -33,6 +38,18 @@ SYSTEM_PROMPT = (
     "工具回傳錯誤時依錯誤內容修正後再試。完成後直接回答使用者。")
 _RECURSION_LIMIT = 100_000  # the run's own limits stop it long before this
 TOO_LARGE_DETAIL = "state too large"
+_UNDER_WAY = ("queued", "running", "pausing")  # statuses a run does not rest in
+# Events that announce what a commit would have made true: void if it is refused.
+_ANNOUNCEMENTS = ("run.status", "run.result", "approval.requested")
+
+
+def _still_true(events: list[Event]) -> list[Event]:
+    """The events of a refused commit that belong in the commit marking the failure."""
+    return [ev for ev in events if ev["type"] not in _ANNOUNCEMENTS]
+
+
+def _refusal(error: StateError) -> str:
+    return TOO_LARGE_DETAIL if error.code == "TOO_LARGE" else f"state error: {error}"
 
 
 class _MeteredLLM:
@@ -52,7 +69,7 @@ class _Run:
     """A run L2 is working on, as it stands in memory."""
 
     def __init__(self, record: dict):
-        self.record = record  # its fields, as last committed
+        self.record = record  # its fields, as last committed or kept
         self.run_id: str = record["run_id"]
         self.session_id: str = record["session_id"]
         self.root_id: str = self.run_id
@@ -60,7 +77,9 @@ class _Run:
         self.limits = Limits(**record["limits"])
         self.pending: list[Event] = []  # events of the step under way
         self.progress: dict | None = record.get("progress")
-        self.unsaved: dict = {}  # fields the store could not be given yet
+        self.kept = 0  # commits the committer still has to send
+        self.unsaved: dict = {}  # the fields in them
+        self.bare_failure = False  # its failure is being stored without the step's events
         self.task: asyncio.Task | None = None
 
     def count(self, usage: LLMUsage) -> None:
@@ -74,7 +93,8 @@ class RunManager:
         self._hub: EventHub = services.events
         self._config = services.config
         self.checkpointer = CommitCheckpointer(self._store)
-        self.committer = StepCommitter(self._store, self._on_unavailable, self._on_recovered)
+        self.committer = StepCommitter(
+            self._store, self._on_unavailable, self._on_recovered, on_refused=self._on_refused)
         self._semaphore = asyncio.Semaphore(self._config.max_concurrent_runs)
         self._runs: dict[str, _Run] = {}  # the runs not ended
         self._tasks: set[asyncio.Task] = set()  # what drives them, until it is done
@@ -169,10 +189,13 @@ class RunManager:
         events, run.pending = run.pending, []
         try:
             seqs = await self.committer.commit(run.root_id, run_fields=fields, events=events, cp=cp)
-        except StateUnavailable:
-            raise  # the committer keeps the commit and publishes it once sent
-        except StateError:
-            run.pending = events + run.pending  # for the commit that marks the failure
+        except StateUnavailable:  # kept: _on_recovered or _on_refused hears of it
+            run.kept += 1
+            run.unsaved.update(fields or {})
+            run.record.update(fields or {})
+            raise
+        except Exception:
+            run.pending = _still_true(events) + run.pending
             raise
         if fields:
             run.record.update(fields)
@@ -196,10 +219,34 @@ class RunManager:
     async def _on_recovered(self, root_run_id: str, events: list[Event], seqs: list[int]) -> None:
         for ev, seq in zip(events, seqs):
             self._hub.publish(root_run_id, {**ev, "seq": seq})
-        for run in list(self._runs.values()):
-            if run.root_id == root_run_id and run.unsaved:
-                unsaved, run.unsaved = run.unsaved, {}
-                await self._set_status(run, unsaved["status"], unsaved.get("pause_reason"))
+        run = self._runs.get(root_run_id)
+        if run is None:
+            return
+        run.kept -= 1
+        if run.kept == 0:
+            run.unsaved = {}
+            await self._services.sessions.publish(run.session_id)
+            if run.record["status"] not in ACTIVE_STATUSES:
+                await self._ended(run)
+
+    async def _on_refused(self, root_run_id: str, events: list[Event], error: StateError) -> None:
+        """The store will not take a kept commit; the run's later ones went with it."""
+        run = self._runs.get(root_run_id)
+        if run is None:
+            return
+        if run.task is not None and not run.task.done():  # it only waited to go on
+            run.task.cancel()
+            await asyncio.gather(run.task, return_exceptions=True)
+        run.kept, run.unsaved = 0, {}
+        if run.record["status"] != "failed":
+            run.pending = _still_true(events) + run.pending
+            await self._failed(run, _refusal(error))
+        elif run.bare_failure:
+            log.error("run %s: its failure cannot be stored: %s", run.run_id, error)
+            await self._ended(run)
+        else:
+            run.bare_failure, run.pending = True, []
+            await self._failed(run, run.record["detail"])
 
     # -- running
 
@@ -240,33 +287,35 @@ class RunManager:
             graph = self._graph(run, self._deps(run))
             config = {"configurable": {"thread_id": thread_id},
                       "recursion_limit": _RECURSION_LIMIT}
-            interrupts, final = [], None
+            interrupts = []
+            # "custom" has to stay among the modes, used or not: with "updates" alone
+            # LangGraph hands a chunk over before the node's writes have reached the
+            # checkpointer, and the step's commit would lack them.
             async for mode, chunk in graph.astream(
                     graph_input, config, stream_mode=["updates", "custom"], durability="sync"):
                 if mode == "custom":
                     await self._emit(run, chunk["type"], chunk["data"])
                 elif "__interrupt__" in chunk:
                     interrupts.extend(chunk["__interrupt__"])
-                else:
-                    for update in chunk.values():
-                        if isinstance(update, dict) and update.get("final") is not None:
-                            final = update["final"]
+                elif not (chunk.get("__metadata__") or {}).get("cached"):
+                    # A cached chunk repeats a step done before the run was resumed.
                     await self._step(run, thread_id)
-            cp = self.checkpointer.take(thread_id)
             run.usage.stop()
             if interrupts:
-                await self._interrupted(run, [i.value for i in interrupts], cp)
+                await self._interrupted(run, [i.value for i in interrupts],
+                                        self.checkpointer.take(thread_id))
             else:
-                await self._completed(run, final, cp)
+                # From the state: a thread that had finished already gives no chunks.
+                final = (await graph.aget_state(config)).values.get("final")
+                await self._completed(run, final, self.checkpointer.take(thread_id))
         except asyncio.CancelledError:
             raise  # the process is ending: nothing more is committed
         except StateUnavailable:
             self.checkpointer.take(thread_id)
-            self._unsaved(run, {"status": "paused", "pause_reason": "state_unavailable"})
+            await self._outage(run)
         except StateError as error:
             self.checkpointer.take(thread_id)
-            too_large = error.code == "TOO_LARGE"
-            await self._failed(run, TOO_LARGE_DETAIL if too_large else f"state error: {error}")
+            await self._failed(run, _refusal(error))
         except Exception as error:
             log.exception("run %s failed", run.run_id)
             self.checkpointer.take(thread_id)
@@ -282,10 +331,18 @@ class RunManager:
         await self._commit(run, {"usage": run.usage.to_dict(), "progress": run.progress},
                            self.checkpointer.take(thread_id))
 
-    def _unsaved(self, run: _Run, fields: dict) -> None:
-        """A status the store is given once it is back; until then GET /runs shows it."""
-        run.unsaved = fields
-        run.record.update(fields)
+    async def _outage(self, run: _Run) -> None:
+        """Pause a run the store went away from, unless what it last committed, kept or
+        not, already is where it rests."""
+        if run.record["status"] not in _UNDER_WAY:
+            return
+        try:
+            await self._set_status(run, "paused", "state_unavailable",
+                                   fields={"usage": run.usage.to_dict()})
+        except StateUnavailable:
+            pass  # kept, behind the commit that failed
+        except StateError as error:
+            await self._failed(run, _refusal(error))
 
     async def _interrupted(self, run: _Run, values: list[Any], cp: dict) -> None:
         limit = next((v["limit"] for v in values if isinstance(v, dict) and "limit" in v), None)
@@ -305,32 +362,43 @@ class RunManager:
         self._add(run, "run.result", {"text": text})
         await self._set_status(run, "completed", cp=cp,
                                fields={"result": text, "usage": run.usage.to_dict()})
-        self._ended(run)
-        if await self._first_of_session(run):
-            self._services.sessions.start_auto_title(run.session_id, run.record["prompt"])
+        await self._ended(run)
 
     async def _failed(self, run: _Run, detail: str) -> None:
-        try:
-            await self._set_status(run, "failed", detail=detail,
-                                   fields={"detail": detail, "usage": run.usage.to_dict()})
-        except StateUnavailable:
-            self._unsaved(run, {"status": "failed", "pause_reason": None})
+        """If the commit is refused, once more without the step's events: a run the store
+        has as running would block its session."""
+        while True:
+            try:
+                await self._set_status(run, "failed", detail=detail,
+                                       fields={"detail": detail, "usage": run.usage.to_dict()})
+                break
+            except StateUnavailable:
+                return  # kept: the run ends once it is sent
+            except Exception as error:
+                log.error("run %s: its failure is refused: %s", run.run_id, error)
+                if run.bare_failure:
+                    break
+                run.bare_failure, run.pending = True, []
+        await self._ended(run)
+
+    async def _ended(self, run: _Run) -> None:
+        """The run is over and stored as such. Does its work once."""
+        if self._runs.pop(run.run_id, None) is None:
             return
-        except StateError as error:
-            log.error("run %s: its failure is not stored: %s", run.run_id, error)
-        self._ended(run)
-
-    def _ended(self, run: _Run) -> None:
-        self._runs.pop(run.run_id, None)
         self._hub.finish(run.root_id)
+        if run.record["status"] == "completed" and await self._first_completed(run):
+            self._services.sessions.start_auto_title(run.session_id, run.record["prompt"])
 
-    async def _first_of_session(self, run: _Run) -> bool:
+    async def _first_completed(self, run: _Run) -> bool:
+        """Whether this is the session's first root run to complete (P5)."""
+        if run.record.get("parent_run_id") is not None:
+            return False
         try:
-            runs = await self._store.run_list(run.session_id)
+            completed = await self._store.run_list(run.session_id, "completed")
         except StateError:
             return False
-        roots = [r for r in runs if r.get("parent_run_id") is None]
-        return bool(roots) and roots[0]["run_id"] == run.run_id
+        return not any(r.get("parent_run_id") is None and r["run_id"] != run.run_id
+                       for r in completed)
 
     # -- reading
 
