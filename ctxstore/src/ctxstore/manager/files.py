@@ -6,10 +6,11 @@ import unicodedata
 from pathlib import Path
 from uuid import uuid4
 
-from ctxstore.errors import StorageNotFoundError
+from ctxstore.errors import StorageConflictError, StorageNotFoundError
 from ctxstore.registry import method
 
 _CATEGORIES = ("doc", "code")
+_CAS_ATTEMPTS = 3  # update_file_status rounds before giving up on a busy row
 _FORBIDDEN_CHARS = frozenset('/\\<>:"|?*')
 # Device names on Windows, with or without an extension.
 _RESERVED_NAMES = frozenset(
@@ -100,22 +101,33 @@ class FilesMixin:
         path = Path(abs_path)
         if not path.is_absolute():
             raise ValueError(f"path must be absolute: {abs_path!r}")
-        with self._write() as conn:
+
+        def registered(conn) -> str | None:
             row = conn.execute(
                 "SELECT file_id FROM file_registry WHERE collection = ? AND file_path = ?",
                 (collection, str(path)),
             ).fetchone()
-            if row:
-                return row["file_id"]
-            if not path.is_file():
+            return row["file_id"] if row else None
+
+        if (file_id := registered(self._conn())) is not None:
+            return file_id
+        # Hash before the write transaction, so a large file does not hold up other writers.
+        try:
+            stat = path.stat()
+            content_hash = sha256_file(path) if path.is_file() else None
+        except (FileNotFoundError, NotADirectoryError):
+            content_hash = None
+        with self._write() as conn:
+            if (file_id := registered(conn)) is not None:
+                return file_id
+            if content_hash is None:
                 raise StorageNotFoundError(f"no such file: {abs_path}")
             file_id = f"f_{uuid4().hex[:12]}"
-            stat = path.stat()
             conn.execute(
                 "INSERT INTO file_registry(file_id, category, file_name, file_path, source_type,"
                 " collection, content_hash, size_bytes, mtime)"
                 " VALUES (?, ?, ?, ?, 'external', ?, ?, ?, ?)",
-                (file_id, category, path.name, str(path), collection, sha256_file(path),
+                (file_id, category, path.name, str(path), collection, content_hash,
                  stat.st_size, stat.st_mtime),
             )
         return file_id
@@ -160,27 +172,48 @@ class FilesMixin:
     def update_file_status(
         self, file_id: str, index_status: str, content_hash: str | None = None
     ) -> None:
-        with self._write() as conn:
+        if content_hash is None:
+            with self._write() as conn:
+                if self._file_row(file_id) is None:
+                    raise StorageNotFoundError(f"file not found: {file_id}")
+                self._set_file_columns(conn, file_id, {"index_status": index_status})
+            return
+        # The file is hashed outside the write transaction; the row is then updated only if
+        # it still holds what was read (compare-and-set), else it is read and hashed again.
+        for _ in range(_CAS_ATTEMPTS):
             row = self._file_row(file_id)
             if row is None:
                 raise StorageNotFoundError(f"file not found: {file_id}")
-            changes = {"index_status": index_status}
-            if content_hash is not None:
-                size = mtime = None
-                try:
-                    path = self._disk_path(row)
-                    stat = os.stat(path)
-                    size = stat.st_size
-                    # If the file no longer matches the hash, keep no mtime so that
-                    # detect_changes hashes it again instead of trusting size and mtime.
-                    if sha256_file(path) == content_hash:
-                        mtime = stat.st_mtime
-                except FileNotFoundError:
-                    pass
-                changes |= {"content_hash": content_hash, "size_bytes": size, "mtime": mtime}
-            assignments = ", ".join(f"{column} = ?" for column in changes)
-            conn.execute(
-                f"UPDATE file_registry SET {assignments},"
-                " updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE file_id = ?",
-                (*changes.values(), file_id),
-            )
+            size = mtime = None
+            try:
+                path = self._disk_path(row)
+                stat = os.stat(path)
+                size = stat.st_size
+                # If the file no longer matches the hash, keep no mtime so that
+                # detect_changes hashes it again instead of trusting size and mtime.
+                if sha256_file(path) == content_hash:
+                    mtime = stat.st_mtime
+            except FileNotFoundError:
+                pass
+            changes = {"index_status": index_status, "content_hash": content_hash,
+                       "size_bytes": size, "mtime": mtime}
+            with self._write() as conn:
+                if self._set_file_columns(
+                    conn, file_id, changes,
+                    " AND content_hash IS ? AND mtime IS ?", (row["content_hash"], row["mtime"]),
+                ):
+                    return
+                if self._file_row(file_id) is None:
+                    raise StorageNotFoundError(f"file not found: {file_id}")
+        raise StorageConflictError(f"file {file_id} kept changing while it was hashed")
+
+    @staticmethod
+    def _set_file_columns(conn, file_id: str, changes: dict, where: str = "",
+                          params: tuple = ()) -> bool:
+        assignments = ", ".join(f"{column} = ?" for column in changes)
+        cursor = conn.execute(
+            f"UPDATE file_registry SET {assignments},"
+            " updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE file_id = ?" + where,
+            (*changes.values(), file_id, *params),
+        )
+        return cursor.rowcount > 0

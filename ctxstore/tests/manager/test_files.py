@@ -93,3 +93,98 @@ def test_save_file_rejects_unsafe_names(store, category, name):
 def test_filesystem_methods_are_not_batchable(store):
     for name in ("save_file", "delete_file", "save_json"):
         assert getattr(store, name).__storage_method__.batchable is False
+
+
+def _hash_outside_transactions(store, monkeypatch, on_hash=None):
+    """Make sha256_file fail if it runs inside a write transaction; returns the call log."""
+    from ctxstore.manager import files
+
+    calls = []
+
+    def checked(path):
+        assert not store._conn().in_transaction, "hashing inside the write transaction"
+        calls.append(path)
+        if on_hash is not None:
+            on_hash(len(calls))
+        return sha256_file(path)
+
+    monkeypatch.setattr(files, "sha256_file", checked)
+    return calls
+
+
+@manager_only
+def test_register_external_file_hashes_outside_the_write(store, tmp_path, monkeypatch):  # FR4
+    f = tmp_path / "a.py"; f.write_text("x=1")
+    calls = _hash_outside_transactions(store, monkeypatch)
+    fid = store.register_external_file("code", "r", str(f))
+    assert calls and store.get_file_info(fid)["content_hash"] == sha256_file(f)
+    calls.clear()
+    assert store.register_external_file("code", "r", str(f)) == fid
+    assert calls == []  # already registered: not hashed again
+
+
+@manager_only
+def test_update_file_status_hashes_outside_the_write(store, tmp_path, monkeypatch):  # FR4
+    f = tmp_path / "a.py"; f.write_text("x=1")
+    fid = store.register_external_file("code", "r", str(f))
+    calls = _hash_outside_transactions(store, monkeypatch)
+    store.update_file_status(fid, "indexed", sha256_file(f))
+    assert len(calls) == 1
+    info = store.get_file_info(fid)
+    assert (info["index_status"], info["mtime"]) == ("indexed", os.stat(f).st_mtime)
+
+
+@manager_only
+def test_update_file_status_rereads_a_row_changed_while_hashing(store, tmp_path, monkeypatch):  # FR4
+    import sqlite3
+    from contextlib import closing
+
+    f = tmp_path / "a.py"; f.write_text("x=1")
+    fid = store.register_external_file("code", "r", str(f))
+
+    def concurrent_change(n):
+        if n == 1:  # another writer changes the row between our read and our write
+            with closing(sqlite3.connect(store.root / "db" / "agent_system.db")) as other:
+                other.execute("UPDATE file_registry SET content_hash = 'other', mtime = 1"
+                              " WHERE file_id = ?", (fid,))
+                other.commit()
+
+    calls = _hash_outside_transactions(store, monkeypatch, concurrent_change)
+    store.update_file_status(fid, "indexed", sha256_file(f))
+    assert len(calls) == 2  # the compare-and-set missed once, so it read and hashed again
+    info = store.get_file_info(fid)
+    assert (info["index_status"], info["content_hash"], info["mtime"]) == (
+        "indexed", sha256_file(f), os.stat(f).st_mtime)
+
+
+@manager_only
+def test_update_file_status_of_a_row_deleted_while_hashing(store, tmp_path, monkeypatch):  # FR4
+    f = tmp_path / "a.py"; f.write_text("x=1")
+    fid = store.register_external_file("code", "r", str(f))
+    from ctxstore.manager import files
+
+    def delete_then_hash(path):
+        store._conn().execute("DELETE FROM file_registry WHERE file_id = ?", (fid,))
+        return sha256_file(path)
+
+    monkeypatch.setattr(files, "sha256_file", delete_then_hash)
+    with pytest.raises(StorageNotFoundError):
+        store.update_file_status(fid, "indexed", "abc")
+
+
+@manager_only
+def test_update_file_status_gives_up_on_a_row_that_keeps_changing(store, tmp_path, monkeypatch):  # FR4
+    from ctxstore.errors import StorageConflictError
+    from ctxstore.manager import files
+
+    f = tmp_path / "a.py"; f.write_text("x=1")
+    fid = store.register_external_file("code", "r", str(f))
+
+    def always_changed(path):
+        store._conn().execute("UPDATE file_registry SET mtime = random() WHERE file_id = ?", (fid,))
+        return sha256_file(path)
+
+    monkeypatch.setattr(files, "sha256_file", always_changed)
+    with pytest.raises(StorageConflictError):
+        store.update_file_status(fid, "indexed", "abc")
+    assert store.get_file_info(fid)["index_status"] != "indexed"
