@@ -13,6 +13,8 @@ from agentloop.config import LLMConfig
 BETAS = ("server-side-fallback-2026-07-01", "compact-2026-01-12")
 _RESENDS = 2
 _MAX_ERROR = 500
+# How the SDK's ValueError for a tool call's input it cannot parse begins.
+_BAD_TOOL_JSON = "Unable to parse tool parameter JSON"
 
 OnDelta = Callable[[str, str], Awaitable[None]]  # ("text" | "thinking", fragment)
 
@@ -65,6 +67,10 @@ def validate_tool_input(schema: dict, value: dict) -> str | None:
 class _Discard(Exception):
     """A response that cannot be used; the same request may give a good one."""
 
+    def __init__(self, message: str, spent: Any = None):
+        super().__init__(message)
+        self.usage = _usage(spent)  # billed all the same
+
 
 class AnthropicLLM:
     def __init__(self, cfg: LLMConfig, client: anthropic.AsyncAnthropic | None = None):
@@ -104,11 +110,16 @@ class AnthropicLLM:
         output_schema: dict | None = None,
     ) -> LLMResponse:
         request = self._request(system, messages, tools, effort, output_schema)
-        # A resend streams its deltas again; only the returned response counts.
+        # A resend streams its deltas again; only the returned response counts, but the
+        # usage is that of every response.
+        discarded_usage: list[Usage] = []
         for resends_left in range(_RESENDS, -1, -1):
             try:
-                return await self._once(request, on_delta, output_schema is not None)
+                response = await self._once(request, on_delta, output_schema is not None)
+                response["usage"] = _total([*discarded_usage, response["usage"]])
+                return response
             except _Discard as discarded:
+                discarded_usage.append(discarded.usage)
                 if not resends_left:
                     raise LLMError(f"{discarded}, {_RESENDS + 1} times") from None
 
@@ -132,8 +143,11 @@ class AnthropicLLM:
                     if event is None:
                         final = await stream.get_final_message()
                         continue
-                except ValueError:  # the SDK could not parse a tool call's JSON
-                    raise _Discard("the model's tool input was not JSON") from None
+                except ValueError as error:
+                    if not str(error).startswith(_BAD_TOOL_JSON):
+                        raise self._error(error) from None
+                    raise _Discard("the model's tool input was not JSON",
+                                   _snapshot_usage(stream)) from None
                 except Exception as error:
                     raise self._error(error) from None
                 _collect_input(inputs, event)
@@ -147,13 +161,17 @@ class AnthropicLLM:
                 for text in filter(None, inputs.values()):
                     json.loads(text)
             except ValueError:
-                raise _Discard("the model's tool input was not JSON") from None
+                raise _Discard("the model's tool input was not JSON", final.usage) from None
         return _response(final, wants_json)
 
     def _error(self, error: Exception) -> LLMError:
         """Built from known parts only: an SDK or HTTP exception can carry request headers."""
         kind = type(error).__name__
-        if isinstance(error, anthropic.APIStatusError):
+        if isinstance(error, anthropic.APIStatusError) and error.status_code < 400:
+            # An error event in a stream that began well: the status says nothing.
+            text = (f"Anthropic API error ({error.type or 'in the stream'}): "
+                    f"{error.api_message or kind}")
+        elif isinstance(error, anthropic.APIStatusError):
             text = f"Anthropic API error {error.status_code}: {error.api_message or kind}"
         elif "authentication method" in str(error):
             text = "no Anthropic credentials: set ANTHROPIC_API_KEY"
@@ -174,6 +192,29 @@ def _collect_input(inputs: dict[int, str], event: Any) -> None:
         inputs.pop(event.index, None)  # the SDK drops the block from the content too
 
 
+def _usage(usage: Any) -> Usage:
+    """What a response cost. The iterations, when reported, also hold what the top-level
+    counts leave out: compaction, and the attempts before a fallback."""
+    if usage is None:
+        return Usage(input_tokens=0, output_tokens=0)
+    return _total([
+        Usage(input_tokens=part.input_tokens, output_tokens=part.output_tokens)
+        for part in getattr(usage, "iterations", None) or [usage]])
+
+
+def _total(usages: list[Usage]) -> Usage:
+    return Usage(input_tokens=sum(u["input_tokens"] for u in usages),
+                 output_tokens=sum(u["output_tokens"] for u in usages))
+
+
+def _snapshot_usage(stream: Any) -> Any:
+    """The usage a stream that broke off had reported, if any."""
+    try:
+        return stream.current_message_snapshot.usage
+    except (AssertionError, AttributeError):  # nothing had arrived
+        return None
+
+
 def _response(final: Any, wants_json: bool) -> LLMResponse:
     if final.stop_reason is None:  # no message_delta: the content is only part of it
         raise LLMError("the response stream ended early")
@@ -181,15 +222,19 @@ def _response(final: Any, wants_json: bool) -> LLMResponse:
         details = final.stop_details
         raise LLMRefusal(None if details is None else details.model_dump(exclude_none=True))
     if final.stop_reason == "schema_enforcement_failed":
-        raise _Discard("the output did not match the schema")
+        raise _Discard("the output did not match the schema", final.usage)
+    if wants_json and final.stop_reason == "max_tokens":
+        raise LLMError("output truncated at max_tokens")  # a resend would be cut too
     # by_alias: the API's own names ("from" of a fallback block, not the SDK's from_).
     content = [block.model_dump(exclude_none=True, by_alias=True) for block in final.content]
     response = LLMResponse(
         content=content,
         stop_reason=final.stop_reason,
-        usage=Usage(input_tokens=final.usage.input_tokens,
-                    output_tokens=final.usage.output_tokens),
-        compacted=any(block["type"] == "compaction" for block in content),
+        usage=_usage(final.usage),
+        # A compaction block without content is a compaction that failed.
+        compacted=any(
+            block["type"] == "compaction" and block.get("content") is not None
+            for block in content),
         model=final.model,
     )
     if wants_json:
@@ -197,5 +242,5 @@ def _response(final: Any, wants_json: bool) -> LLMResponse:
             response["json"] = json.loads(
                 "".join(block["text"] for block in content if block["type"] == "text"))
         except ValueError:
-            raise _Discard("the output was not JSON") from None
+            raise _Discard("the output was not JSON", final.usage) from None
     return response

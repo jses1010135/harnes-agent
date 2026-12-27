@@ -546,8 +546,13 @@ async def test_checkpoint_metadata_none_is_invalid(store):
     assert await store.checkpoint_get("t") is None
 
 
-@pytest.mark.parametrize("code", [INVALID_PARAMS, METHOD_NOT_FOUND])
-async def test_an_error_reply_keeps_the_connection(fake_server, code):
+@pytest.mark.parametrize("code,expected", [
+    (INVALID_PARAMS, "INVALID_ARGUMENT"),
+    (METHOD_NOT_FOUND, "METHOD_NOT_FOUND"),
+    (-32002, "INTERNAL"),
+])
+async def test_an_error_reply_is_not_unavailability(fake_server, code, expected):
+    """Retrying cannot change a JSON-RPC error reply, and the connection that carried it works."""
     store = L3StateStore(fake_server.url)
     try:
         await store.session_create({})
@@ -557,9 +562,10 @@ async def test_an_error_reply_keeps_the_connection(fake_server, code):
             raise MCPError(code=code, message="no")
 
         real, client.call_tool = client.call_tool, refuse
-        with pytest.raises(StateError):
+        with pytest.raises(StateError) as caught:
             await store.session_list()
         client.call_tool = real
+        assert type(caught.value) is StateError and caught.value.code == expected
         assert store._client is client and client.is_connected()
     finally:
         await store.aclose()

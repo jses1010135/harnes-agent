@@ -17,7 +17,15 @@ from typing import Any, Protocol
 
 from fastmcp import Client
 from mcp import MCPError
-from mcp_types import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, REQUEST_TIMEOUT
+from mcp_types import (
+    CONNECTION_CLOSED,
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    PARSE_ERROR,
+    REQUEST_TIMEOUT,
+)
 
 
 class StateError(Exception):
@@ -441,9 +449,16 @@ _CONNECT_TIMEOUT = 5.0
 _PROBE_TIMEOUT = 5.0
 _MAX_REQUEST = 4 * 1024 * 1024  # L3 keeps the MCP SDK's limit on a request body
 _ENVELOPE = 1024  # room for the JSON-RPC around the arguments
-# The server's answer to this one request, over a connection that works. Every other failure
-# (a closed connection, an ended session, an HTTP error) says the connection may be broken.
-_REPLY_ERRORS = (INVALID_PARAMS, METHOD_NOT_FOUND)
+# The codes the MCP SDK makes up for a broken transport: a closed connection, an HTTP error,
+# an ended session, an unreadable answer. An error reply with any other code is the server's
+# answer to this one request, over a connection that works.
+_TRANSPORT_ERRORS = (
+    CONNECTION_CLOSED, REQUEST_TIMEOUT, INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR)
+_REPLY_CODES = {INVALID_PARAMS: "INVALID_ARGUMENT", METHOD_NOT_FOUND: "METHOD_NOT_FOUND"}
+
+
+def is_error_reply(error: Exception) -> bool:
+    return isinstance(error, MCPError) and error.code not in _TRANSPORT_ERRORS
 
 
 def _too_large(error: Exception, size: int) -> bool:
@@ -496,7 +511,7 @@ class L3StateStore:
     StateUnavailable and retires the connection: the next call opens another, while the calls
     still in flight finish on the old one. A retry is left to the caller. A timed-out call, a
     request L3 refuses for its size, a JSON-RPC error reply and a tool's own error leave the
-    connection in use.
+    connection in use. An error reply raises a plain StateError: trying again cannot help.
     """
 
     def __init__(self, url: str):
@@ -570,8 +585,10 @@ class L3StateStore:
                                  "checkpoint 太大") from error
             if isinstance(error, MCPError) and error.code == REQUEST_TIMEOUT:
                 raise StateUnavailable(f"{failed}: {error}", code="TIMEOUT") from error
-            if not (isinstance(error, MCPError) and error.code in _REPLY_ERRORS):
-                self._retire(connection)
+            if is_error_reply(error):
+                code = _REPLY_CODES.get(error.code, "INTERNAL")
+                raise StateError(code, f"{failed}: {error}") from error
+            self._retire(connection)
             raise StateUnavailable(f"{failed}: {error}") from error
         finally:
             await self._release(connection)

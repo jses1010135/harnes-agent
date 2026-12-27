@@ -35,8 +35,9 @@ def _message(content=({"type": "text", "text": "ok"},), stop_reason="end_turn", 
 class _Stream:
     """Stands in for the SDK's stream manager: its events, then its final message."""
 
-    def __init__(self, events, final, error):
+    def __init__(self, events, final, error, snapshot=None):
         self.events, self.final, self.error = events, final, error
+        self.current_message_snapshot = snapshot
 
     async def __aenter__(self):
         return self
@@ -65,7 +66,7 @@ def sdk(monkeypatch):
         fake.calls.append(kwargs)
         reply = fake.replies.pop(0) if fake.replies else {}
         return _Stream(reply.get("events", []), reply.get("final") or _message(),
-                       reply.get("error"))
+                       reply.get("error"), reply.get("snapshot"))
 
     monkeypatch.setattr(AsyncMessages, "stream", stream)
     return fake
@@ -453,3 +454,114 @@ async def test_fake_llm_fails_as_the_real_client_does():
         await llm.complete(system="", messages=[], tools=[])
     with pytest.raises(AssertionError):
         await llm.complete(system="", messages=[], tools=[])
+
+
+# -- usage, discards and truncation
+
+async def test_usage_includes_the_discarded_responses(sdk, llm):
+    partial = _message([], stop_reason=None, usage={"input_tokens": 5, "output_tokens": 1})
+    sdk.replies = [
+        {"final": _message(stop_reason="schema_enforcement_failed")},
+        {"error": ValueError("Unable to parse tool parameter JSON from model."),
+         "snapshot": partial},
+    ]
+    assert (await _complete(llm))["usage"] == {"input_tokens": 19, "output_tokens": 7}
+
+
+async def test_usage_is_summed_over_the_iterations(sdk, llm):
+    """Compaction and fallback hops are billed but not all in the top-level counts."""
+    cache = {"cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+    iterations = [
+        {"type": "compaction", "input_tokens": 100, "output_tokens": 10, **cache},
+        {"type": "message", "input_tokens": 20, "output_tokens": 2, **cache},
+        {"type": "fallback_message", "model": "claude-opus-5-5",
+         "input_tokens": 7, "output_tokens": 3, **cache},
+    ]
+    sdk.replies = [{"final": _message(
+        usage={"input_tokens": 7, "output_tokens": 3, "iterations": iterations})}]
+    assert (await _complete(llm))["usage"] == {"input_tokens": 127, "output_tokens": 15}
+
+
+async def test_another_value_error_from_the_stream_is_not_resent(sdk, llm):
+    sdk.replies = [{"error": ValueError("something else")}]
+    with pytest.raises(LLMError, match="ValueError"):
+        await _complete(llm)
+    assert len(sdk.calls) == 1
+
+
+async def test_a_failed_compaction_did_not_compact(sdk, llm):
+    content = [{"type": "compaction", "content": None}, {"type": "text", "text": "ok"}]
+    sdk.replies = [{"final": _message(content)}]
+    r = await _complete(llm)
+    assert r["compacted"] is False and r["content"][0]["type"] == "compaction"
+
+
+async def test_truncated_structured_output_is_not_resent(sdk, llm):
+    sdk.replies = [{"final": _message([{"type": "text", "text": '{"loop": '}], "max_tokens")}]
+    with pytest.raises(LLMError, match="output truncated at max_tokens"):
+        await _complete(llm, output_schema=SCHEMA)
+    assert len(sdk.calls) == 1
+
+
+# -- the real SDK over a mock transport
+
+_START = {"type": "message_start", "message": {
+    "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6",
+    "content": [], "stop_reason": None, "usage": {"input_tokens": 7, "output_tokens": 1}}}
+
+
+def _wired(events, seen):
+    body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+
+    def handle(request):
+        seen.append(json.loads(request.content))
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    client = AsyncAnthropic(
+        api_key="k", base_url="http://anthropic.test", max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
+    return AnthropicLLM(L2Config().llm, client=client)
+
+
+async def test_text_and_compaction_stream_and_go_back_unchanged():
+    events = [
+        _START,
+        {"type": "content_block_start", "index": 0, "content_block": {
+            "type": "compaction", "content": None}},
+        {"type": "content_block_delta", "index": 0, "delta": {
+            "type": "compaction_delta", "content": "summary", "encrypted_content": "enc"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1,
+         "delta": {"type": "text_delta", "text": "he"}},
+        {"type": "content_block_delta", "index": 1,
+         "delta": {"type": "text_delta", "text": "llo"}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+         "usage": {"output_tokens": 9}},
+        {"type": "message_stop"},
+    ]
+    blocks = [{"type": "compaction", "content": "summary", "encrypted_content": "enc"},
+              {"type": "text", "text": "hello"}]
+    seen: list[dict] = []
+    llm = _wired(events, seen)
+    deltas, on_delta = _collector()
+    history = [{"role": "user", "content": "hi"}]
+    r = await _complete(llm, messages=history, on_delta=on_delta)
+    assert deltas == [("text", "he"), ("text", "llo")]
+    assert r["content"] == blocks and r["compacted"] is True
+
+    history = [*history, {"role": "assistant", "content": r["content"]},
+               {"role": "user", "content": "more"}]
+    await _complete(llm, messages=history)
+    await llm.aclose()
+    assert seen[1]["messages"][1] == {"role": "assistant", "content": blocks}
+
+
+async def test_an_error_event_in_the_stream_is_named_not_called_200():
+    error = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+    llm = _wired([_START, error], [])
+    with pytest.raises(LLMError) as caught:
+        await _complete(llm)
+    await llm.aclose()
+    assert str(caught.value) == "Anthropic API error (overloaded_error): Overloaded"
