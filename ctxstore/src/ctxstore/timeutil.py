@@ -13,3 +13,7 @@ def now_iso() -> str:
 
 def days_ago_iso(n: float) -> str:
     return _format(datetime.now(timezone.utc) - timedelta(days=n))
+
+
+def seconds_from_now_iso(n: float) -> str:
+    return _format(datetime.now(timezone.utc) + timedelta(seconds=n))
