@@ -4,7 +4,7 @@ import json
 import sqlite3
 import uuid
 
-from ctxstore.errors import StorageNotFoundError
+from ctxstore.errors import StorageConflictError, StorageNotFoundError
 from ctxstore.manager.checkpoints import _write_checkpoint, _write_writes
 from ctxstore.manager.messages import to_json
 from ctxstore.registry import method
@@ -70,10 +70,12 @@ def _group_writes(writes: list[dict]) -> dict[tuple, list[dict]]:
     return groups
 
 
-def _check_session(conn: sqlite3.Connection, session_id: str) -> None:
-    if not conn.execute(
-        "SELECT 1 FROM conversations WHERE session_id = ?", (session_id,)
-    ).fetchone():
+def _touch_session(conn: sqlite3.Connection, session_id: str, now: str) -> None:
+    """Move the session to the front of list_sessions; it must exist."""
+    updated = conn.execute(
+        "UPDATE conversations SET updated_at = ? WHERE session_id = ?", (now, session_id)
+    ).rowcount
+    if not updated:
         raise StorageNotFoundError(f"no session: {session_id}")
 
 
@@ -164,7 +166,7 @@ class StateMixin:
         run_id = str(uuid.uuid4())
         values = {"run_id": run_id, **columns, "data": to_json(data)}
         with self._write() as conn:
-            _check_session(conn, columns["session_id"])
+            _touch_session(conn, columns["session_id"], now_iso())
             conn.execute(
                 f"INSERT INTO runs({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
                 tuple(values.values()),
@@ -201,19 +203,22 @@ class StateMixin:
         run_id: str,
         *,
         run_fields: dict | None = None,
-        events: list[dict] = [],
+        events: list[dict] | None = None,
         checkpoint: dict | None = None,
-        writes: list[dict] = [],
+        writes: list[dict] | None = None,
     ) -> list[int]:
         """Apply all of it in one transaction and return the events' seqs.
 
-        A commit_id seen before changes nothing and returns the seqs it got then.
+        A commit_id seen before changes nothing and returns the seqs it got then; one seen
+        with another run is a conflict. A run cannot move to another session.
         """
         with self._write() as conn:
             done = conn.execute(
-                "SELECT seqs FROM state_commits WHERE commit_id = ?", (commit_id,)
+                "SELECT run_id, seqs FROM state_commits WHERE commit_id = ?", (commit_id,)
             ).fetchone()
             if done is not None:
+                if done["run_id"] != run_id:
+                    raise StorageConflictError(f"commit_id already used by another run: {commit_id}")
                 return json.loads(done["seqs"])
             run = conn.execute(
                 "SELECT session_id, data FROM runs WHERE run_id = ?", (run_id,)
@@ -222,8 +227,8 @@ class StateMixin:
                 raise StorageNotFoundError(f"no run: {run_id}")
 
             columns, extra = _split_run({} if run_fields is None else run_fields)
-            session_id = columns.get("session_id", run["session_id"])
-            _check_session(conn, session_id)
+            if "session_id" in columns:
+                raise ValueError("a run's session_id cannot be changed")
             now = now_iso()
             values = {
                 **columns,
@@ -234,15 +239,13 @@ class StateMixin:
                 f"UPDATE runs SET {', '.join(f'{key} = ?' for key in values)} WHERE run_id = ?",
                 (*values.values(), run_id),
             )
-            conn.execute(
-                "UPDATE conversations SET updated_at = ? WHERE session_id = ?", (now, session_id)
-            )
+            _touch_session(conn, run["session_id"], now)
 
             last = conn.execute(
                 "SELECT coalesce(max(seq), 0) FROM run_events WHERE run_id = ?", (run_id,)
             ).fetchone()[0]
             seqs = []
-            for seq, row in enumerate(_event_rows(events), last + 1):
+            for seq, row in enumerate(_event_rows([] if events is None else events), last + 1):
                 conn.execute(
                     "INSERT INTO run_events(run_id, seq, type, ts, data) VALUES (?, ?, ?, ?, ?)",
                     (run_id, seq, *row),
@@ -251,7 +254,7 @@ class StateMixin:
 
             if checkpoint is not None:
                 _write_checkpoint(conn, checkpoint)
-            for (*key, task_path), group in _group_writes(writes).items():
+            for (*key, task_path), group in _group_writes([] if writes is None else writes).items():
                 _write_writes(conn, *key, group, task_path)
 
             conn.execute(

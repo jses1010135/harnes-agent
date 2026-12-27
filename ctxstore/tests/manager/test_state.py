@@ -1,6 +1,6 @@
 import pytest
 
-from ctxstore.errors import StorageNotFoundError
+from ctxstore.errors import StorageConflictError, StorageNotFoundError
 from helpers import run_two_threads
 
 EVENT = {"type": "x", "ts": "t", "data": {}}
@@ -62,12 +62,12 @@ def test_commit_checkpoint_and_grouped_writes(store):
 def test_commit_updates_run_and_session(store):
     sid, rid = new_run(store, limits={"steps": 5})
     other = store.create_session({})
-    before = store.get_run(rid)
     store._conn().execute("UPDATE conversations SET updated_at = '2000-01-01T00:00:00.000Z'")
+    store._conn().execute("UPDATE runs SET updated_at = '2000-01-01T00:00:00.000Z'")
     store.commit_run_state("c", rid, run_fields={"status": "paused", "note": "n"})
     run = store.get_run(rid)
     assert (run["status"], run["note"], run["limits"]) == ("paused", "n", {"steps": 5})
-    assert run["updated_at"] >= before["updated_at"]
+    assert run["updated_at"] > "2000-01-01T00:00:00.000Z"
     assert store.get_session(sid)["updated_at"] > "2000-01-01T00:00:00.000Z"
     assert [s["session_id"] for s in store.list_sessions()] == [sid, other]
 
@@ -156,6 +156,24 @@ def test_commit_rejects_bad_events_and_fields(store):
     ]:
         with pytest.raises(ValueError):
             store.commit_run_state("c", rid, **kwargs)
-    with pytest.raises(StorageNotFoundError):
-        store.commit_run_state("c", rid, run_fields={"session_id": "nope"})
+    with pytest.raises(ValueError):
+        store.commit_run_state("c", rid, run_fields={"session_id": store.create_session({})})
     assert store.read_run_events(rid) == []
+
+
+def test_create_run_surfaces_its_session(store):
+    first, second = store.create_session({}), store.create_session({})
+    store._conn().execute("UPDATE conversations SET updated_at = '2000-01-01T00:00:00.000Z'")
+    assert [s["session_id"] for s in store.list_sessions()] == [second, first]
+    store.create_run({"session_id": first, "status": "queued"})
+    assert [s["session_id"] for s in store.list_sessions()] == [first, second]
+
+
+def test_commit_id_of_another_run_conflicts(store):
+    _, rid = new_run(store)
+    _, other = new_run(store)
+    store.commit_run_state("c", rid, events=[EVENT])
+    with pytest.raises(StorageConflictError) as caught:
+        store.commit_run_state("c", other, events=[EVENT])
+    assert caught.value.code == "CONFLICT"
+    assert store.read_run_events(other) == []
