@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import logging
+import re
 import threading
 from collections import Counter
 
@@ -390,11 +391,13 @@ def test_version_is_checked_before_the_first_call(health):
         return ok(health if request.url.path == "/v1/health" else {})
 
     c = StorageClient(embedding_dim=4)
+    c._http.close()
     c._http = httpx.Client(transport=httpx.MockTransport(respond), base_url=c.base_url)
     for _ in range(2):
         with pytest.raises(StorageVersionError):
             c.job_stats()
     assert calls == ["/v1/health", "/v1/health"]
+    c.close()
 
 
 def test_a_failed_version_check_is_tried_again_next_time():
@@ -411,7 +414,173 @@ def test_a_failed_version_check_is_tried_again_next_time():
         return ok({})
 
     c = StorageClient()
+    c._http.close()
     c._http = httpx.Client(transport=httpx.MockTransport(respond), base_url=c.base_url)
     for _ in range(3):
         c.job_stats()
     assert paths.count("/v1/health") == 2
+    c.close()
+
+
+# --- V1: timeouts ---
+
+@pytest.mark.parametrize("make", [StorageClient, AsyncStorageClient])
+def test_default_timeouts(make):                                  # R22
+    c = make()
+    assert c._request("POST", "p", b"{}", "job_stats", "id")["timeout"] == 15.0
+    assert c._request("POST", "p", b"{}", "backup", "id")["timeout"] == 330.0
+
+
+def test_backup_timeout_is_a_parameter():
+    c, calls = mocked(lambda r: ok(None), timeout=2.0, backup_timeout=7.0)
+    c.backup(dest_path="x")
+    c.job_stats()
+    assert [r.extensions["timeout"]["read"] for r in calls] == [7.0, 2.0]
+
+
+# --- V2: a write whose answer was lost ---
+
+SENT = [httpx.ReadError, httpx.RemoteProtocolError, httpx.ReadTimeout,
+        httpx.WriteError, httpx.WriteTimeout]
+MAYBE = "the write may have completed"
+
+
+def raiser(error):
+    def raising(request):
+        raise error("boom", request=request)
+
+    return raising
+
+
+@pytest.mark.parametrize("error", SENT)
+@pytest.mark.parametrize("call", [
+    lambda c: c.save_message(session_id="s", role="user", content="a"),
+    lambda c: c.backup(dest_path="x"),
+])
+def test_a_lost_answer_to_a_write_says_it_may_have_completed(naps, error, call):
+    c, calls = mocked(raiser(error))
+    with pytest.raises(StorageUnavailableError, match=MAYBE):
+        call(c)
+    assert len(calls) == 1
+
+
+def test_a_lost_answer_to_a_batch_says_it_may_have_completed(naps):
+    c, _ = mocked(raiser(httpx.ReadTimeout))
+    with pytest.raises(StorageUnavailableError, match=MAYBE):
+        with c.batch() as b:
+            b.upsert_item(item={})
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_a_write_that_never_connected_says_to_start_the_gateway(naps, error):
+    c, _ = mocked(raiser(error))
+    with pytest.raises(StorageUnavailableError) as caught:
+        c.save_message(session_id="s", role="user", content="a")
+    assert "請確認 L4 Storage Gateway 已啟動" in str(caught.value) and MAYBE not in str(caught.value)
+
+
+@pytest.mark.parametrize("error", SENT)
+def test_a_retryable_call_does_not_say_the_write_may_have_completed(naps, error):
+    c, _ = mocked(raiser(error))
+    with pytest.raises(StorageError) as caught:
+        c.delete_items(uri_prefix="u")
+    assert MAYBE not in str(caught.value)
+
+
+async def test_async_lost_answer_to_a_write():
+    c, _ = await amocked(raiser(httpx.ReadError))
+    with pytest.raises(StorageUnavailableError, match=MAYBE):
+        await c.save_message(session_id="s", role="user", content="a")
+    await c.close()
+
+
+# --- V3: request ids ---
+
+async def amocked(handler, **options):
+    """mocked() for the async client."""
+    calls = []
+
+    def respond(request):
+        if request.url.path == "/v1/health":
+            return ok({"api_version": "1.0", "embedding_dim": 4})
+        calls.append(request)
+        return handler(request)
+
+    c = AsyncStorageClient(**options)
+    await c._http.aclose()
+    c._http = httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url=c.base_url)
+    return c, calls
+
+
+def busy(request):
+    return failed(503, "STORAGE_BUSY")
+
+
+def ids(calls):
+    return [r.headers["x-request-id"] for r in calls]
+
+
+def assert_one_id_per_call(calls):
+    first, second = ids(calls)[:3], ids(calls)[3:]
+    assert len(set(first)) == 1 and len(set(second)) == 1 and first[0] != second[0]
+    assert re.fullmatch("[0-9a-f]{32}", first[0])
+
+
+def test_a_generated_request_id_is_kept_across_retries(naps):
+    c, calls = mocked(busy)
+    for _ in range(2):
+        with pytest.raises(StorageBusyError):
+            c.job_stats()
+    assert_one_id_per_call(calls)
+
+
+async def test_async_generated_request_id_is_kept_across_retries(monkeypatch):
+    async def no_sleep(seconds):
+        pass
+
+    monkeypatch.setattr("asyncio.sleep", no_sleep)
+    c, calls = await amocked(busy)
+    for _ in range(2):
+        with pytest.raises(StorageBusyError):
+            await c.job_stats()
+    assert_one_id_per_call(calls)
+    await c.close()
+
+
+async def test_async_request_id_var_is_sent():
+    c, calls = await amocked(lambda r: ok({}))
+    token = request_id_var.set("x" * 200)
+    try:
+        await c.job_stats()
+    finally:
+        request_id_var.reset(token)
+    assert ids(calls) == ["x" * 200]
+    await c.close()
+
+
+BAD_IDS = ["請求", "x" * 201, "a\r\nb", " padded "]
+
+
+@pytest.mark.parametrize("value", BAD_IDS)
+def test_a_bad_request_id_is_rejected(value):
+    c, calls = mocked(lambda r: ok({}))
+    token = request_id_var.set(value)
+    try:
+        with pytest.raises(StorageInvalidArgument, match="request_id_var"):
+            c.job_stats()
+    finally:
+        request_id_var.reset(token)
+    assert calls == []
+
+
+@pytest.mark.parametrize("value", BAD_IDS)
+async def test_async_bad_request_id_is_rejected(value):
+    c, calls = await amocked(lambda r: ok({}))
+    token = request_id_var.set(value)
+    try:
+        with pytest.raises(StorageInvalidArgument, match="request_id_var"):
+            await c.job_stats()
+    finally:
+        request_id_var.reset(token)
+    assert calls == []
+    await c.close()

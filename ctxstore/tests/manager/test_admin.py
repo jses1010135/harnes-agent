@@ -6,7 +6,7 @@ import pytest
 from helpers import manager_only
 
 from ctxstore.config import StorageConfig, load_config
-from ctxstore.errors import StorageBusyError
+from ctxstore.errors import StorageBusyError, StorageInternalError
 from ctxstore.local import LocalStorageClient
 
 
@@ -106,20 +106,36 @@ def _fail_mid_backup(monkeypatch):
                         lambda path, **options: connect(path, factory=Failing, **options))
 
 
-def test_failed_backup_leaves_no_new_file(store, monkeypatch):           # Y1
+@pytest.fixture
+def backup_fails(store, request, caplog):
+    """backup_fails(dest): the backup fails with "disk I/O error", as this kind of store says it."""
+    remote = request.node.callspec.params["store"] in ("http", "async")
+
+    def check(dest):
+        if not remote:
+            with pytest.raises(Exception, match="disk I/O error"):
+                store.backup(str(dest))
+            return
+        caplog.clear()
+        with pytest.raises(StorageInternalError):  # the details stay in the gateway's log
+            store.backup(str(dest))
+        assert "disk I/O error" in caplog.text
+
+    return check
+
+
+def test_failed_backup_leaves_no_new_file(store, backup_fails, monkeypatch):     # Y1
     _fail_mid_backup(monkeypatch)
     dest = store.root / "backups" / "new.db"
-    with pytest.raises(Exception, match="disk I/O error|internal error"):  # hidden over HTTP
-        store.backup(str(dest))
+    backup_fails(dest)
     assert not dest.exists()
 
 
-def test_failed_backup_keeps_an_existing_destination(store, monkeypatch):  # Y1
+def test_failed_backup_keeps_an_existing_destination(store, backup_fails, monkeypatch):  # Y1
     dest = store.root / "backups" / "old.db"
     store.backup(str(dest))
     _fail_mid_backup(monkeypatch)
-    with pytest.raises(Exception, match="disk I/O error|internal error"):  # hidden over HTTP
-        store.backup(str(dest))
+    backup_fails(dest)
     assert dest.exists()
 
 

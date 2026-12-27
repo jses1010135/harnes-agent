@@ -5,6 +5,7 @@ import contextvars
 import functools
 import json
 import time
+import uuid
 from collections.abc import Callable
 
 import httpx
@@ -26,11 +27,15 @@ from ctxstore_client.methods import IDEMPOTENT_WHEN, METHODS
 DEFAULT_BASE_URL = "http://127.0.0.1:8650/v1"
 API_MAJOR = "1"
 _BACKOFF_SECONDS = 0.2  # doubled for each further retry (D9)
+# The Gateway's call timeout (10 s) and a margin, so that its TIMEOUT arrives first (R22).
+_TIMEOUT_SECONDS = 15.0
 # The Gateway lets a backup run past its call timeout, for 300 s by default (R17).
 _BACKUP_TIMEOUT_SECONDS = 330.0
+_MAX_REQUEST_ID = 200
 _UNREACHABLE = "請確認 L4 Storage Gateway 已啟動"
 
-# Sent as X-Request-Id when set, so that the caller's log and the Gateway's share an id.
+# Sent as X-Request-Id, so that the caller's log and the Gateway's share an id. When unset,
+# each request gets a new id, which its retries keep.
 request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "ctxstore_request_id", default=None)
 
@@ -125,6 +130,23 @@ def _result(response: httpx.Response):
     raise error_from_code(code, message, op_index)
 
 
+def _new_request_id() -> str:
+    value = request_id_var.get()
+    if value is None:
+        return uuid.uuid4().hex
+    # What a header can carry as it is; the HTTP library refuses the rest less clearly.
+    if not (len(value) <= _MAX_REQUEST_ID and value.isascii() and value.isprintable()
+            and value == value.strip()):
+        raise StorageInvalidArgument(
+            f"request_id_var must be printable ASCII of at most {_MAX_REQUEST_ID} characters")
+    return value
+
+
+# The request, or part of it, had gone out when these happened.
+_AFTER_SENDING = (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout,
+                  httpx.RemoteProtocolError)
+
+
 def _transport_error(error: httpx.TransportError) -> tuple[StorageError, bool]:
     """(what to raise, whether sending again may help)."""
     if isinstance(error, httpx.TimeoutException) and not isinstance(error, httpx.ConnectTimeout):
@@ -147,9 +169,11 @@ class _ClientBase:
         timeout: float,
         retries: int,
         embedding_dim: int | None,
+        backup_timeout: float,
     ):
         self.base_url = base_url.rstrip("/")
         self._timeout = timeout
+        self._backup_timeout = backup_timeout
         self._retries = retries
         self._embedding_dim = embedding_dim
         self._version_checked = False
@@ -164,20 +188,26 @@ class _ClientBase:
             raise AttributeError(name)
         return functools.partial(self._call, name)
 
-    def _request(self, verb: str, path: str, content: bytes | None, method: str) -> dict:
+    def _request(self, verb: str, path: str, content: bytes | None, method: str,
+                 request_id: str) -> dict:
         if self._http.is_closed:
             raise StorageUnavailableError("the client is closed")
-        headers = {}
+        headers = {"X-Request-Id": request_id}
         if content is not None:
             headers["Content-Type"] = "application/json"
-        request_id = request_id_var.get()
-        if request_id is not None:
-            headers["X-Request-Id"] = request_id
-        timeout = self._timeout
-        if method == "backup" and timeout is not None:
-            timeout = max(timeout, _BACKUP_TIMEOUT_SECONDS)
+        timeout = self._backup_timeout if method == "backup" else self._timeout
         return {"method": verb, "url": path, "content": content,
                 "headers": headers, "timeout": timeout}
+
+    def _failure(self, error: httpx.TransportError, verb: str,
+                 retry: bool) -> tuple[StorageError, bool]:
+        """_transport_error, saying so if a write that is not sent again may have happened."""
+        failure, again = _transport_error(error)
+        if verb == "POST" and not retry and isinstance(error, _AFTER_SENDING):
+            failure = StorageUnavailableError(f"{failure.message}; the write may have completed")
+            failure.__cause__ = error
+            again = False
+        return failure, again
 
     def _call_request(self, name: str, args: dict) -> tuple[str, bytes]:
         path = "admin/backup" if name == "backup" else f"call/{name}"
@@ -237,11 +267,13 @@ class StorageClient(_ClientBase):
         self,
         base_url: str = DEFAULT_BASE_URL,
         *,
-        timeout: float = 10.0,
+        timeout: float = _TIMEOUT_SECONDS,
         retries: int = 2,
         embedding_dim: int | None = None,
+        backup_timeout: float = _BACKUP_TIMEOUT_SECONDS,
     ):
-        super().__init__(httpx.Client, base_url, timeout, retries, embedding_dim)
+        super().__init__(
+            httpx.Client, base_url, timeout, retries, embedding_dim, backup_timeout)
 
     def health(self) -> dict:
         """The Gateway's health; raises StorageVersionError if it does not fit this client."""
@@ -258,13 +290,15 @@ class StorageClient(_ClientBase):
     def _send(self, verb: str, path: str, content: bytes | None, method: str,
               *, retry: bool):
         retries = self._retries if retry else 0
+        request_id = _new_request_id()
         for attempt in range(retries + 1):
             try:
-                return _result(self._http.request(**self._request(verb, path, content, method)))
+                request = self._request(verb, path, content, method, request_id)
+                return _result(self._http.request(**request))
             except (StorageBusyError, StorageTimeoutError) as error:
                 failure, again = error, True
             except httpx.TransportError as error:
-                failure, again = _transport_error(error)
+                failure, again = self._failure(error, verb, retry)
             if not again or attempt == retries:
                 raise failure
             time.sleep(_BACKOFF_SECONDS * 2 ** attempt)
@@ -302,11 +336,13 @@ class AsyncStorageClient(_ClientBase):
         self,
         base_url: str = DEFAULT_BASE_URL,
         *,
-        timeout: float = 10.0,
+        timeout: float = _TIMEOUT_SECONDS,
         retries: int = 2,
         embedding_dim: int | None = None,
+        backup_timeout: float = _BACKUP_TIMEOUT_SECONDS,
     ):
-        super().__init__(httpx.AsyncClient, base_url, timeout, retries, embedding_dim)
+        super().__init__(
+            httpx.AsyncClient, base_url, timeout, retries, embedding_dim, backup_timeout)
 
     async def health(self) -> dict:
         """The Gateway's health; raises StorageVersionError if it does not fit this client."""
@@ -324,14 +360,15 @@ class AsyncStorageClient(_ClientBase):
     async def _send(self, verb: str, path: str, content: bytes | None, method: str,
                     *, retry: bool):
         retries = self._retries if retry else 0
+        request_id = _new_request_id()
         for attempt in range(retries + 1):
             try:
-                request = self._request(verb, path, content, method)
+                request = self._request(verb, path, content, method, request_id)
                 return _result(await self._http.request(**request))
             except (StorageBusyError, StorageTimeoutError) as error:
                 failure, again = error, True
             except httpx.TransportError as error:
-                failure, again = _transport_error(error)
+                failure, again = self._failure(error, verb, retry)
             if not again or attempt == retries:
                 raise failure
             await asyncio.sleep(_BACKOFF_SECONDS * 2 ** attempt)
