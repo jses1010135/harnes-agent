@@ -18,9 +18,21 @@ From `ctxstore/`:
 python -m ctxstore --config storage.yaml
 ```
 
-This entry point is not implemented yet (it arrives in Task 13 of the L4 plan).
+`--config` defaults to `storage.yaml`. Relative paths in the file are relative to its
+directory. `listen.host` must be a loopback address (`127.0.0.1`, `::1` or `localhost`).
+Check that it is up with `curl http://127.0.0.1:8650/v1/health`.
 
-`listen.host` must be a loopback address (`127.0.0.1`, `::1` or `localhost`).
+Stop it with Ctrl+C or SIGTERM; queued writes finish first. Logs go to stderr, with one
+JSON line per request.
+
+Only one process may use a storage directory (the gateway or a `LocalStorageClient`).
+
+| Exit code | Meaning |
+|---|---|
+| 0 | stopped by a signal |
+| 2 | `listen.host` is not a loopback address (also: bad command line) |
+| 3 | the storage directory is in use |
+| 4 | could not start: bad config, database or dictionary, or the port is taken |
 
 ## macOS
 

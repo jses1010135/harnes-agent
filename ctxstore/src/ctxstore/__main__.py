@@ -1,0 +1,149 @@
+"""The L4 Storage Gateway process: python -m ctxstore [--config storage.yaml].
+
+Exit codes: 0 stopped by SIGINT/SIGTERM, 2 listen.host is not loopback, 3 the storage
+directory is in use, 4 it could not start (bad config, database, port in use, ...).
+"""
+
+import argparse
+import asyncio
+import logging
+import signal
+import sys
+from pathlib import Path
+
+import uvicorn
+from filelock import FileLock, Timeout
+from pydantic import ValidationError
+
+from ctxstore.config import StorageConfig, load_config
+from ctxstore.executor import Executor
+from ctxstore.http import create_app
+from ctxstore.manager import StorageManager
+from ctxstore.registry import MethodRegistry
+
+EXIT_NOT_LOOPBACK = 2
+EXIT_IN_USE = 3
+EXIT_INIT_FAILED = 4
+
+_SIGNALS = [signal.SIGINT, signal.SIGTERM]
+if hasattr(signal, "SIGBREAK"):  # Windows
+    _SIGNALS.append(signal.SIGBREAK)
+
+
+class _LogFormat(logging.Formatter):
+    """The request log ("ctxstore.http") stays one bare JSON object per line."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        if record.name == "ctxstore.http" and record.levelno == logging.INFO:
+            return record.getMessage()
+        return super().format(record)
+
+
+def _configure_logging() -> None:
+    handler = logging.StreamHandler()
+    handler.setFormatter(_LogFormat("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
+
+
+def _fail(code: int, message: str) -> int:
+    print(f"ctxstore: {message}", file=sys.stderr)
+    return code
+
+
+async def _serve(server: uvicorn.Server, executor: Executor) -> None:
+    """Serve until told to stop, then finish the queued writes."""
+    try:
+        await server.serve()
+    except SystemExit:
+        pass  # uvicorn cannot listen; it has logged why and left server.started False
+    finally:
+        await asyncio.to_thread(executor.stop)
+
+
+def _run(config: StorageConfig, manager: StorageManager) -> int:
+    executor = Executor(
+        manager,
+        MethodRegistry.from_manager(),
+        queue_max=config.queue_max,
+        pool_size=config.pool_size,
+        timeout=config.call_timeout_seconds,
+        requeue_stale_seconds=config.requeue_stale_seconds,
+        requeue_interval_seconds=config.requeue_interval_seconds,
+    )
+    executor.start()
+    try:
+        # uvicorn makes the socket from host and port, so asyncio sets TCP_NODELAY on it.
+        server = uvicorn.Server(uvicorn.Config(
+            create_app(executor, config),
+            host=config.host,
+            port=config.port,
+            log_config=None,
+            access_log=False,  # create_app logs every request
+            lifespan="off",
+            ws="none",
+            # A client that stalls mid-request must not keep the process up for ever.
+            timeout_graceful_shutdown=int(config.call_timeout_seconds) + 5,
+        ))
+
+        def stop(signum, frame):
+            server.should_exit = True
+
+        # uvicorn handles the signals while serving, then raises them again for the handlers
+        # it found. With the default ones the process would die before cleaning up.
+        previous = {sig: signal.signal(sig, stop) for sig in _SIGNALS}
+        try:
+            asyncio.run(_serve(server, executor))
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    finally:
+        executor.stop()  # does nothing if _serve has stopped it
+    if not server.started:
+        return _fail(EXIT_INIT_FAILED, f"cannot listen on {config.host}:{config.port}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m ctxstore", description="L4 Storage Gateway")
+    parser.add_argument("--config", type=Path, default=Path("storage.yaml"))
+    args = parser.parse_args(argv)
+    _configure_logging()
+
+    try:
+        config = load_config(args.config)
+    except ValidationError as error:
+        not_loopback = any(detail["loc"] == ("host",) for detail in error.errors())
+        code = EXIT_NOT_LOOPBACK if not_loopback else EXIT_INIT_FAILED
+        return _fail(code, f"invalid config {args.config}: {error}")
+    except Exception as error:
+        return _fail(EXIT_INIT_FAILED, f"cannot read config {args.config}: {error}")
+
+    try:
+        config.root.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(config.root / ".gateway.lock")  # D10
+        lock.acquire(timeout=0)
+    except Timeout:
+        return _fail(EXIT_IN_USE, f"storage is in use by another process or client: {config.root}")
+    except Exception as error:
+        return _fail(EXIT_INIT_FAILED, f"cannot lock {config.root}: {error}")
+
+    try:
+        try:
+            manager = StorageManager(
+                config.root,
+                embedding_dim=config.embedding_dim,
+                dictionary=config.dictionary,
+                backup_timeout_seconds=config.backup_timeout_seconds,
+            )
+        except Exception as error:
+            return _fail(EXIT_INIT_FAILED, f"cannot open the storage: {error}")
+        try:
+            return _run(config, manager)
+        finally:
+            manager.close()
+    finally:
+        lock.release()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
