@@ -1,6 +1,7 @@
 """Conversation messages and read-only SQL."""
 
 import json
+import re
 import sqlite3
 
 from ctxstore.errors import StorageReadOnlyViolation
@@ -10,6 +11,8 @@ _TRANSIENT = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRU
 
 MESSAGE_COLUMNS = "id, session_id, role, content, scope, kind, consolidated, metadata, created_at"
 
+_METADATA_KEY = re.compile(r"[A-Za-z0-9_]+")
+
 
 def to_json(value) -> str:
     """JSON text of a caller's value; ValueError if it has no JSON form."""
@@ -17,6 +20,21 @@ def to_json(value) -> str:
         return json.dumps(value, ensure_ascii=False, allow_nan=False)
     except (TypeError, OverflowError) as error:
         raise ValueError(f"not JSON serialisable: {error}") from None
+
+
+def metadata_conditions(metadata_filter: dict) -> tuple[str, list]:
+    """SQL (" AND ..." per entry) and parameters matching the metadata column's keys."""
+    if not isinstance(metadata_filter, dict):
+        raise ValueError("metadata filter must be an object")
+    sql, params = "", []
+    for key, value in metadata_filter.items():
+        if not isinstance(key, str) or not _METADATA_KEY.fullmatch(key):
+            raise ValueError(f"invalid metadata key: {key!r}")
+        if not isinstance(value, (str, int, float)):
+            raise ValueError(f"metadata filter value of {key} must be a string or number")
+        sql += " AND json_extract(metadata, '$.' || ?) = ?"
+        params += (key, value)
+    return sql, params
 
 
 def message_row(row: sqlite3.Row) -> dict:

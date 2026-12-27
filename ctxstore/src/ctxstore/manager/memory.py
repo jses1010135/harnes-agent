@@ -2,18 +2,21 @@
 
 import json
 import numbers
-import re
 import uuid
 
 from ctxstore.errors import StorageNotFoundError
-from ctxstore.manager.messages import MESSAGE_COLUMNS, message_row, to_json
+from ctxstore.manager.messages import (
+    MESSAGE_COLUMNS,
+    message_row,
+    metadata_conditions,
+    to_json,
+)
 from ctxstore.manager.search import delete_chunks
 from ctxstore.registry import method
 from ctxstore.timeutil import days_ago_iso, now_iso
 
 _REQUIRED = ("scope", "statement")
 _OPTIONAL = ("entities", "valid_from", "source_message_ids", "confidence", "embedding")
-_METADATA_KEY = re.compile(r"[A-Za-z0-9_]+")
 
 
 def _check_fact(fact: dict) -> None:
@@ -169,15 +172,9 @@ class MemoryMixin:
             sql += " AND id > ?"
             params.append(after_id)
         if metadata_filter is not None:
-            if not isinstance(metadata_filter, dict):
-                raise ValueError("metadata_filter must be an object")
-            for key, value in metadata_filter.items():
-                if not isinstance(key, str) or not _METADATA_KEY.fullmatch(key):
-                    raise ValueError(f"invalid metadata key: {key!r}")
-                if not isinstance(value, (str, int, float)):
-                    raise ValueError(f"metadata_filter value of {key} must be a string or number")
-                sql += " AND json_extract(metadata, '$.' || ?) = ?"
-                params += (key, value)
+            conditions, values = metadata_conditions(metadata_filter)
+            sql += conditions
+            params += values
         try:
             rows = self._conn().execute(sql + " ORDER BY id LIMIT ?", (*params, limit)).fetchall()
         except OverflowError as error:

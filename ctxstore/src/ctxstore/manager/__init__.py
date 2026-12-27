@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ctxstore.db import DEFAULT_MIGRATIONS, migrate, open_connection, vec_dim
 from ctxstore.errors import StorageInitError
+from ctxstore.manager.checkpoints import CheckpointsMixin
 from ctxstore.manager.files import FilesMixin
 from ctxstore.manager.graph import GraphMixin
 from ctxstore.manager.index import IndexMixin
@@ -23,7 +24,7 @@ _DIRS = ("db", "files/doc", "files/code", "json", "backups")
 
 class StorageManager(
     MessagesMixin, MemoryMixin, FilesMixin, IndexMixin, SearchMixin, GraphMixin, JobsMixin,
-    JsonStoreMixin,
+    JsonStoreMixin, CheckpointsMixin,
 ):
     def __init__(
         self,
