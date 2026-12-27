@@ -77,6 +77,16 @@ class L2Config(_Section):
     mcp_servers: dict[str, McpServerConfig] = Field(default_factory=_default_mcp_servers)
     state_store: StateStoreConfig = Field(default_factory=StateStoreConfig)
 
+    @field_validator("mcp_servers", mode="before")
+    @classmethod
+    def _l3_over_its_defaults(cls, value):
+        """An l3 entry names only what it changes: losing hidden_tools or
+        approval_required_tools by giving a url would be silent and unsafe."""
+        if isinstance(value, dict) and isinstance(value.get("l3"), dict):
+            defaults = _default_mcp_servers()["l3"].model_dump()
+            return {**value, "l3": {**defaults, **value["l3"]}}
+        return value
+
 
 def load_config(path: str | Path) -> L2Config:
     """Read l2.yaml. Raises ValueError for a file that is not a valid configuration."""

@@ -27,11 +27,37 @@ def test_empty_file_is_the_defaults(tmp_path):
     assert load_config(_write(tmp_path, "")) == L2Config()
 
 
-def test_config_rejects_non_loopback(tmp_path):
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "example.com"])
+def test_config_rejects_non_loopback(tmp_path, host):
     with pytest.raises(ValueError):
-        load_config(_write(tmp_path, "listen: {host: 0.0.0.0}"))
+        load_config(_write(tmp_path, f'listen: {{host: "{host}"}}'))
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
+def test_config_accepts_loopback(tmp_path, host):
+    assert load_config(_write(tmp_path, f'listen: {{host: "{host}"}}')).listen.host == host
 
 
 def test_config_rejects_unknown_key(tmp_path):
     with pytest.raises(ValueError):
         load_config(_write(tmp_path, "limits: {step: 3}"))
+
+
+def test_partial_l3_entry_keeps_the_l3_defaults(tmp_path):
+    c = load_config(_write(tmp_path, "mcp_servers: {l3: {url: http://127.0.0.1:9999/mcp}}"))
+    l3 = c.mcp_servers["l3"]
+    assert l3.url == "http://127.0.0.1:9999/mcp" and l3.trusted is True
+    assert l3.hidden_tools == ["memory_write", "memory_list", "state_*"]
+    assert l3.approval_required_tools == ["code_edit"]
+
+
+def test_l3_entry_fields_override_the_defaults(tmp_path):
+    c = load_config(_write(tmp_path, "mcp_servers: {l3: {trusted: false, hidden_tools: []}}"))
+    l3 = c.mcp_servers["l3"]
+    assert (l3.url, l3.trusted, l3.hidden_tools) == ("http://127.0.0.1:8600/mcp", False, [])
+
+
+def test_other_servers_start_from_the_plain_defaults(tmp_path):
+    c = load_config(_write(tmp_path, "mcp_servers: {x: {url: http://127.0.0.1:1/mcp}}"))
+    x = c.mcp_servers["x"]
+    assert (x.trusted, x.hidden_tools, x.approval_required_tools) == (False, [], [])

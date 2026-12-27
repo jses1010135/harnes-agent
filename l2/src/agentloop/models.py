@@ -2,7 +2,7 @@
 
 from typing import Any, Literal, TypedDict
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 RunStatus = Literal[
     "queued", "running", "awaiting_approval", "pausing", "paused", "completed", "failed", "aborted"
@@ -58,33 +58,39 @@ def TRANSIENT(ev: Event) -> bool:
     return ev["type"] in ("llm.token", "llm.thinking") and not ev["data"].get("final")
 
 
-class LimitsIn(BaseModel):
+class _Request(BaseModel):
+    """A request body: a mistyped key is an error, not a silently ignored one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class LimitsIn(_Request):
     steps: int | None = Field(None, gt=0)
     tokens: int | None = Field(None, gt=0)
     time_seconds: int | None = Field(None, gt=0)
 
 
-class CreateRun(BaseModel):
+class CreateRun(_Request):
     prompt: str = Field(min_length=1)
     loop: str | None = None
     limits: LimitsIn | None = None
     graph_args: dict[str, Any] | None = None
 
 
-class ResumeIn(BaseModel):
-    edit_prompt: str | None = None
+class ResumeIn(_Request):
+    edit_prompt: str | None = Field(None, min_length=1)
     loop: str | None = None
     limits: LimitsIn | None = None
 
 
-class EditIn(BaseModel):
-    prompt: str
+class EditIn(_Request):
+    prompt: str = Field(min_length=1)
 
 
-class ApprovalIn(BaseModel):
+class ApprovalIn(_Request):
     decision: Literal["approve", "reject"]
     reason: str | None = None
 
 
-class PatchSession(BaseModel):
+class PatchSession(_Request):
     title: str = Field(min_length=1, max_length=100)

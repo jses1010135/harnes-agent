@@ -54,3 +54,26 @@ def test_transient(type_, data, transient):
 def test_request_models_reject(model, body):
     with pytest.raises(ValidationError):
         model(**body)
+
+
+@pytest.mark.parametrize(
+    "model,body",
+    [
+        (models.EditIn, {"prompt": ""}),
+        (models.ResumeIn, {"edit_prompt": ""}),
+        (models.CreateRun, {"prompt": "p", "lop": "react"}),
+        (models.CreateRun, {"prompt": "p", "limits": {"step": 3}}),
+        (models.ResumeIn, {"edit_promt": "x"}),
+        (models.EditIn, {"prompt": "p", "extra": 1}),
+        (models.ApprovalIn, {"decision": "approve", "reson": "x"}),
+        (models.PatchSession, {"title": "t", "title_source": "auto"}),
+        (models.LimitsIn, {"step": 3}),
+    ],
+)
+def test_request_models_reject_empty_edits_and_unknown_keys(model, body):
+    with pytest.raises(ValidationError):
+        model(**body)
+
+
+def test_resume_needs_no_edit_prompt():
+    assert models.ResumeIn().edit_prompt is None
