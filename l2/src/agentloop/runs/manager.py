@@ -28,7 +28,7 @@ from agentloop.runs.children import RunChildren
 from agentloop.runs.committer import PROBE_SECONDS
 from agentloop.runs.limits import Limits, Usage
 from agentloop.runs.run import Run
-from agentloop.runs.threads import thread_config
+from agentloop.runs.threads import StoredArgsError, thread_config
 
 log = logging.getLogger(__name__)
 
@@ -213,6 +213,12 @@ class RunManager(RunChildren):
             # Without a loop in the request, a routing not done yet is still to be done.
             routed = body.loop == AUTO or (body.loop is None and run.to_route)
             spec = self._loop(run.loop if routed else body.loop or run.loop)
+            if run.record.get("loop") is not None:
+                try:
+                    self._stored_args(run, self._loop(run.loop))
+                except StoredArgsError as error:  # nor could its thread be read
+                    await self._failed(run, str(error))
+                    return run.summary
             edits = run.edits if body.edit_prompt is None else [*run.edits, body.edit_prompt]
             events: list[Event] = []
             fields: dict = {"edits": edits, "route": routed}

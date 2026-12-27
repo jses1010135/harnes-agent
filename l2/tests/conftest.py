@@ -118,7 +118,7 @@ def full_semaphore(cfg):
 
 @pytest.fixture
 def app_llm(request):
-    for name in ("gated_llm", "slow_llm", "planned_llm"):
+    for name in ("gated_llm", "slow_llm", "planned_llm", "rounds_llm"):
         if name in request.fixturenames:
             return request.getfixturevalue(name)
     return request.getfixturevalue("fake_llm")

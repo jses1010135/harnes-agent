@@ -50,6 +50,10 @@ class Services:
 
 
 def _mount_rest(app: FastAPI, services: Services) -> None:
+    @app.get("/loops")
+    async def list_loops() -> list[dict]:
+        return services.loops.describe()
+
     @app.post("/sessions", status_code=201)
     async def create_session() -> dict:
         return await services.sessions.create()

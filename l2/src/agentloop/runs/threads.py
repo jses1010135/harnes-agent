@@ -10,7 +10,7 @@ import json
 
 from langgraph.graph import END, START
 from langgraph.types import StateUpdate
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from agentloop.llm.client import LLMClient, LLMResponse
 from agentloop.loop.deps import LoopDeps
@@ -29,6 +29,15 @@ _RECURSION_LIMIT = 100_000  # the run's own limits stop it long before this
 
 def thread_config(thread_id: str) -> dict:
     return {"configurable": {"thread_id": thread_id}, "recursion_limit": _RECURSION_LIMIT}
+
+
+class StoredArgsError(Exception):
+    """A run's graph_args, valid when it was created, are not any more."""
+
+    def __init__(self, loop: str, error: ValidationError):
+        problems = "; ".join(
+            f"{'.'.join(map(str, e['loc'])) or 'graph_args'}: {e['msg']}" for e in error.errors())
+        super().__init__(f"the run's graph_args are no longer valid for {loop}: {problems}")
 
 
 class MeteredLLM:
@@ -61,7 +70,18 @@ class RunThreads(RunCommits):
         try:
             return spec.args_model.model_validate(given or {}).model_dump(mode="json")
         except ValidationError as error:
-            raise ApiError(422, json.loads(error.json(include_url=False))) from None
+            raise ApiError(422, json.loads(error.json(
+                include_url=False, include_input=False))) from None  # NaN is no JSON
+
+    @staticmethod
+    def _stored_args(run: Run, spec: LoopSpec) -> BaseModel | None:
+        """The graph_args in the record, for the run's own loop."""
+        if spec.args_model is None:
+            return None
+        try:
+            return spec.args_model.model_validate(run.record.get("graph_args") or {})
+        except ValidationError as error:
+            raise StoredArgsError(spec.name, error) from None
 
     def _deps(self, run: Run) -> LoopDeps:
         async def limits_check() -> str | None:
@@ -78,12 +98,12 @@ class RunThreads(RunCommits):
     def _graph(self, run: Run, spec: LoopSpec | None = None, args: dict | None = None):
         """The run's graph; that of another loop, if spec is given."""
         if spec is None:
-            spec, args = self._loop(run.loop), run.record.get("graph_args")
-        deps = self._deps(run)
-        if spec.args_model is None:
-            graph = spec.builder(deps)
+            spec = self._loop(run.loop)
+            checked = self._stored_args(run, spec)
         else:
-            graph = spec.builder(deps, spec.args_model.model_validate(args))
+            checked = None if spec.args_model is None else spec.args_model.model_validate(args)
+        deps = self._deps(run)
+        graph = spec.builder(deps) if checked is None else spec.builder(deps, checked)
         return graph.compile(checkpointer=self.checkpointer)
 
     # -- input

@@ -998,11 +998,15 @@ class _Editing:
     async def complete(self, *, messages, tools, output_schema=None, **_):
         assert_valid_history(messages)
         await asyncio.sleep(self._rnd.random() * .002)
-        if output_schema is not None:  # the planner's, or replan's
+        if output_schema is not None:  # the planner's, replan's, or a graph's check
+            asked = output_schema["properties"]
             return LLMResponse(
                 content=[], stop_reason="end_turn", compacted=False, model="x",
                 usage=Usage(input_tokens=1, output_tokens=1),
-                json={"steps": ["a", "b"]} if "steps" in output_schema["properties"]
+                json={"steps": ["a", "b"]} if "steps" in asked
+                else {"passed": self.tired, "critique": "c"} if "passed" in asked
+                else {"scores": {"r": 5}, "total": 9 if self.tired else 5, "critique": "c"}
+                if "scores" in asked
                 else {"done": True} if self.tired else {"done": False, "plan": ["c"]})
         content = []
         if tools and not self.tired and self._rnd.random() < .9:
@@ -1027,6 +1031,10 @@ class _Slow(InMemoryStateStore):
         return await super().commit(*args, **kwargs)
 
 
+_GRAPH_ARGS = {"graph:reflexion": {"success_criteria": "r", "max_rounds": 10},
+               "graph:evaluator_optimizer": {"rubric": ["r"], "max_rounds": 10}}
+
+
 async def _probe(seed, loop="react"):
     """One run under random requests, restarts and outages. Returns how many edits were made."""
     rnd = random.Random(seed)
@@ -1041,7 +1049,8 @@ async def _probe(seed, loop="react"):
 
     services = process()
     sid = (await services.sessions.create())["session_id"]
-    rid = (await services.runs.create(sid, CreateRun(prompt="q", loop=loop)))["run_id"]
+    rid = (await services.runs.create(sid, CreateRun(
+        prompt="q", loop=loop, graph_args=_GRAPH_ARGS.get(loop))))["run_id"]
 
     async def approvals():
         """Those stored, asked for in any round: old ones are to be refused."""
@@ -1100,7 +1109,7 @@ async def _probe(seed, loop="react"):
     return sum(tools.edited.values())
 
 
-@pytest.mark.parametrize("loop", ["react", "plan_execute"])
+@pytest.mark.parametrize("loop", ["react", "plan_execute", *_GRAPH_ARGS])
 async def test_at_random_no_edit_is_made_without_its_approval(loop):
     made = [await _probe(seed, loop) for seed in range(12)]
     assert sum(made) > 10  # else this shows nothing
