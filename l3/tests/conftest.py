@@ -10,9 +10,10 @@ import uvicorn
 
 from agentknow.adapters.mcp import build_app
 from agentknow.app.pipeline import Ctx, run_tool
-from agentknow.config import ServerConfig
+from agentknow.config import DocsConfig, ServerConfig
 from agentknow.core.embed import make_embedder
 from agentknow.tools import build_registry
+from agentknow.worker import HANDLERS
 from ctxstore.config import StorageConfig
 from ctxstore.executor import Executor
 from ctxstore.http import create_app
@@ -164,3 +165,23 @@ def l3_server(cfg):
     yield start
     for server in servers:
         server.stop()
+
+
+@pytest.fixture
+def run_jobs():
+    """run_jobs(ctx) runs the queued jobs through HANDLERS until the queue is empty."""
+
+    async def run(ctx) -> None:
+        while (job := await ctx.storage.claim_job("test")) is not None:
+            await HANDLERS[job["kind"]](ctx, job["payload"])
+            await ctx.storage.complete_job(job["id"])
+
+    return run
+
+
+@pytest.fixture
+def cfg_with_config_docs(cfg, tmp_path):
+    """cfg with a docs collection "configured" of its own, as from server.yaml."""
+    (tmp_path / "configured").mkdir()
+    cfg.docs = [DocsConfig(collection="configured", path=tmp_path / "configured")]
+    return cfg

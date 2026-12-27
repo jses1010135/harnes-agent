@@ -42,7 +42,7 @@ def _require(ctx: Ctx, module: str) -> None:
 
 async def _item(ctx: Ctx, uri: str) -> dict:
     item = await ctx.storage.get_item(uri)
-    if item is None:
+    if item is None or item["kind"] == "removed":  # see sources.delete_node
         raise ToolError("NOT_FOUND", f"no item: {uri}")
     return item
 
