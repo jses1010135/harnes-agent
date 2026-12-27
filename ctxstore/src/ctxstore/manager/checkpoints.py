@@ -97,6 +97,17 @@ def _checkpoint(row: sqlite3.Row) -> dict:
     return {**dict(row), "metadata": json.loads(row["metadata"])}
 
 
+def _pending_writes(
+    conn: sqlite3.Connection, thread_id: str, checkpoint_ns: str, checkpoint_id: str
+) -> list[dict]:
+    rows = conn.execute(
+        "SELECT task_id, task_path, idx, channel, type, value FROM checkpoint_writes"
+        f" WHERE {_WHERE_KEY} ORDER BY task_id, idx",
+        (thread_id, checkpoint_ns, checkpoint_id),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 class CheckpointsMixin:
     @method("idempotent")
     def put_checkpoint(
@@ -143,16 +154,13 @@ class CheckpointsMixin:
         if checkpoint_id is not None:
             sql += " AND checkpoint_id = ?"
             params.append(checkpoint_id)
-        conn = self._conn()
-        row = conn.execute(sql + " ORDER BY checkpoint_id DESC LIMIT 1", params).fetchone()
-        if row is None:
-            return None
-        writes = conn.execute(
-            "SELECT task_id, task_path, idx, channel, type, value FROM checkpoint_writes"
-            f" WHERE {_WHERE_KEY} ORDER BY task_id, idx",
-            (thread_id, checkpoint_ns, row["checkpoint_id"]),
-        ).fetchall()
-        return {**_checkpoint(row), "pending_writes": [dict(write) for write in writes]}
+        # One snapshot, so a concurrent delete cannot separate the row from its writes.
+        with self._read() as conn:
+            row = conn.execute(sql + " ORDER BY checkpoint_id DESC LIMIT 1", params).fetchone()
+            if row is None:
+                return None
+            writes = _pending_writes(conn, thread_id, checkpoint_ns, row["checkpoint_id"])
+        return {**_checkpoint(row), "pending_writes": writes}
 
     @method("read")
     def list_checkpoints(

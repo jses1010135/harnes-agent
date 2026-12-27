@@ -111,6 +111,20 @@ class StorageManager(
                 conn.execute("ROLLBACK")
             raise
 
+    @contextmanager
+    def _read(self) -> Iterator[sqlite3.Connection]:
+        """Run a block that sees one snapshot, joining the outer transaction if there is one."""
+        conn = self._conn()
+        if conn.in_transaction:
+            yield conn
+            return
+        conn.execute("BEGIN")
+        try:
+            yield conn
+        finally:
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+
     def close(self) -> None:
         with self._connections_lock:
             for conn in self._connections:

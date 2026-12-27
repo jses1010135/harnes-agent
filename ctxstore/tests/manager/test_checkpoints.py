@@ -1,5 +1,6 @@
 import pytest
 
+from ctxstore.manager import checkpoints
 from ctxstore.manager.checkpoints import _write_checkpoint, _write_writes
 
 
@@ -161,3 +162,20 @@ def test_method_kinds(store):
     assert kinds == {"put_checkpoint": "idempotent", "put_checkpoint_writes": "idempotent",
                      "get_checkpoint": "read", "list_checkpoints": "read",
                      "delete_checkpoint_thread": "idempotent"}
+
+
+def test_get_checkpoint_reads_row_and_writes_in_one_snapshot(store, store_factory, monkeypatch):
+    put(store)
+    store.put_checkpoint_writes("t", "", "c", "task", [write()])
+    other = store_factory()
+    read_writes = checkpoints._pending_writes
+
+    def delete_then_read(*args):
+        assert other.delete_checkpoint_thread("t") == 1  # committed between the two reads
+        return read_writes(*args)
+
+    monkeypatch.setattr(checkpoints, "_pending_writes", delete_then_read)
+    assert len(store.get_checkpoint("t")["pending_writes"]) == 1
+    assert not store._conn().in_transaction
+    monkeypatch.undo()
+    assert store.get_checkpoint("t") is None
