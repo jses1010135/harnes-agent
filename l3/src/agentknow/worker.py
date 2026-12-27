@@ -3,6 +3,9 @@ through them, and `python -m agentknow.worker`.
 
 A job is reported with the worker's id, so that once L4 has taken it back (600 s without
 an update) and given it to another worker, a late report is ignored.
+
+L4 may come back from being away as another version, so after a claim or report that failed
+its health is checked before the next one; a version that does not fit ends the worker.
 """
 
 import argparse
@@ -28,7 +31,6 @@ from agentknow.modules.docs.index import handle_index_doc, handle_index_docs
 from ctxstore_client import (
     AsyncStorageClient,
     StorageBusyError,
-    StorageError,
     StorageTimeoutError,
     StorageUnavailableError,
     StorageVersionError,
@@ -75,33 +77,57 @@ def _error_text(error: Exception) -> str:
     return text.encode("utf-8", "backslashreplace").decode("utf-8")[:_MAX_ERROR_CHARS]
 
 
-async def _report(send: Callable[[], Awaitable[None]], job: dict, stop: asyncio.Event,
-                  retry_sleep: float) -> None:
+async def _l4_ready(storage: AsyncStorageClient) -> bool:
+    """Whether L4 answers its health check. StorageVersionError, raised here or by any
+    call, is not caught by the worker."""
+    try:
+        await storage.health()
+    except StorageVersionError:
+        raise
+    except Exception as error:
+        log.warning("L4 is not ready: %s", type(error).__name__)
+        return False
+    return True
+
+
+async def _report(storage: AsyncStorageClient, send: Callable[[], Awaitable[None]], job: dict,
+                  stop: asyncio.Event, retry_sleep: float) -> bool:
     """Tell L4 how a job went, again while L4 is away; a job left unreported stays
-    running until L4 takes it back."""
+    running until L4 takes it back. Returns False if L4 did not get the report."""
+    failed = False
     while True:
         last = stop.is_set()
-        try:
-            await send()
-            return
-        except _TRANSIENT as error:
-            log.warning("cannot report job %s: %s", job["id"], type(error).__name__)
-            if last:
-                return
-            await _sleep(stop, retry_sleep)
-        except Exception as error:
-            log.error("job %s is not reported: %s", job["id"], type(error).__name__)
-            return
+        if not failed or await _l4_ready(storage):
+            try:
+                await send()
+                return True
+            except StorageVersionError:
+                raise
+            except _TRANSIENT as error:
+                log.warning("cannot report job %s: %s", job["id"], type(error).__name__)
+                failed = True
+            except Exception as error:
+                log.error("job %s is not reported: %s", job["id"], type(error).__name__)
+                return False
+        if last:
+            return False
+        await _sleep(stop, retry_sleep)
 
 
 async def _run_job(ctx: Ctx, job: dict, worker_id: str, stop: asyncio.Event,
-                   retry_sleep: float, job_timeout: float) -> None:
+                   retry_sleep: float, job_timeout: float) -> bool:
+    """Run one job and report it; False if the report did not reach L4."""
     started = time.perf_counter()
     failure = None
     try:
         async with asyncio.timeout(job_timeout) as timeout:
             await HANDLERS[job["kind"]](ctx, job["payload"])
-    except Exception as error:
+    except StorageVersionError:
+        raise
+    except (Exception, asyncio.CancelledError) as error:
+        # A CancelledError of the handler's own is its failure; one for this task is not.
+        if isinstance(error, asyncio.CancelledError) and asyncio.current_task().cancelling():
+            raise
         if isinstance(error, TimeoutError) and timeout.expired():
             error = TimeoutError(f"the job did not finish within {job_timeout:g} s")
         failure = _error_text(error)
@@ -117,25 +143,35 @@ async def _run_job(ctx: Ctx, job: dict, worker_id: str, stop: asyncio.Event,
         else:
             await ctx.storage.fail_job(job["id"], failure, worker_id=worker_id)
 
-    await _report(send, job, stop, retry_sleep)
+    return await _report(ctx.storage, send, job, stop, retry_sleep)
 
 
 async def run_worker(make_ctx: CtxFactory, *, worker_id: str, stop: asyncio.Event,
                      idle_sleep: float = 0.5, retry_sleep: float = 5.0,
                      job_timeout: float = JOB_TIMEOUT) -> None:
-    """Run jobs, one at a time, until stop is set; the job in hand is finished first."""
+    """Run jobs, one at a time, until stop is set; the job in hand is finished first.
+    StorageVersionError ends it."""
+    check = False  # whether something failed since L4 was last known to fit
     while not stop.is_set():
         ctx = make_ctx()
+        if check:
+            if not await _l4_ready(ctx.storage):
+                await _sleep(stop, retry_sleep)
+                continue
+            check = False
         try:
             job = await ctx.storage.claim_job(worker_id, kinds=list(HANDLERS))
+        except StorageVersionError:
+            raise
         except Exception as error:  # L4 away, most often
             log.warning("claim_job failed: %s", type(error).__name__)
+            check = True
             await _sleep(stop, retry_sleep)
             continue
         if job is None:
             await _sleep(stop, idle_sleep)
         else:
-            await _run_job(ctx, job, worker_id, stop, retry_sleep, job_timeout)
+            check = not await _run_job(ctx, job, worker_id, stop, retry_sleep, job_timeout)
 
 
 # --- python -m agentknow.worker ---
@@ -168,18 +204,16 @@ async def _serve(config: ServerConfig) -> int:
     try:
         async with AsyncStorageClient(
                 config.storage_url, embedding_dim=config.embedding.dim) as storage:
-            try:
-                await storage.health()
-            except StorageVersionError as error:
-                log.error("%s: %s", type(error).__name__, error)
-                return _EXIT_WRONG_VERSION
-            except StorageError as error:  # the loop waits for L4 (D19)
-                log.warning("L4 is not ready: %s", type(error).__name__)
             ctx = Ctx(request_id="", storage=storage, config=config,
                       embedder=make_embedder(config), db=make_adapters(config))
             worker_id = f"{socket.gethostname()}-{os.getpid()}"
-            log.info("worker %s started", worker_id)
-            await run_worker(lambda: ctx, worker_id=worker_id, stop=stop)
+            try:
+                await _l4_ready(storage)  # if it is away, the loop waits for it (D19)
+                log.info("worker %s started", worker_id)
+                await run_worker(lambda: ctx, worker_id=worker_id, stop=stop)
+            except StorageVersionError as error:
+                log.error("%s: %s", type(error).__name__, error)
+                return _EXIT_WRONG_VERSION
             log.info("worker %s stopped", worker_id)
             return 0
     finally:

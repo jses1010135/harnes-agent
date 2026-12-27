@@ -8,17 +8,21 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
 import yaml
 
 from agentknow import worker
+from agentknow.config import DatabaseConfig
+from agentknow.modules.db.adapters import make_adapters
 from agentknow.worker import HANDLERS, run_worker
 from ctxstore_client import (
     StorageInternalError,
     StorageTimeoutError,
     StorageUnavailableError,
+    StorageVersionError,
 )
 
 TIMEOUT = 20
@@ -268,6 +272,90 @@ async def test_refused_report_is_dropped(ctx, start, monkeypatch):
     await wait_for(lambda: stats(ctx), lambda s: s["queued"] == 0 and s["running"] == 2)
 
 
+@pytest.mark.parametrize("name", ["claim_job", "complete_job"])
+async def test_version_mismatch_after_a_failure_ends_the_worker(ctx, start, monkeypatch, name):
+    async def fails(*args, **kwargs):
+        raise StorageUnavailableError("x")
+
+    async def health():
+        raise StorageVersionError("x")
+
+    async def work(job_ctx, payload):
+        pass
+
+    handler(monkeypatch, work)
+    monkeypatch.setattr(ctx.storage, name, fails)
+    monkeypatch.setattr(ctx.storage, "health", health)
+    await enqueue(ctx)
+    stop = asyncio.Event()
+    with pytest.raises(StorageVersionError):
+        async with asyncio.timeout(TIMEOUT):
+            await run_worker(lambda: ctx, worker_id="w", stop=stop, retry_sleep=0.05)
+
+
+@pytest.mark.parametrize("name", ["claim_job", "complete_job"])
+async def test_version_mismatch_from_a_call_ends_the_worker(ctx, monkeypatch, name):
+    async def refuses(*args, **kwargs):
+        raise StorageVersionError("x")
+
+    async def work(job_ctx, payload):
+        pass
+
+    handler(monkeypatch, work)
+    monkeypatch.setattr(ctx.storage, name, refuses)
+    await enqueue(ctx)
+    with pytest.raises(StorageVersionError):
+        async with asyncio.timeout(TIMEOUT):
+            await run_worker(lambda: ctx, worker_id="w", stop=asyncio.Event())
+
+
+async def test_handler_that_raises_cancelled_error_is_a_failure(ctx, start, monkeypatch):
+    async def work(job_ctx, payload):
+        cancelled = asyncio.get_running_loop().create_future()
+        cancelled.cancel()
+        await cancelled
+
+    handler(monkeypatch, work)
+    failed = spy(monkeypatch, ctx.storage, "fail_job")
+    await enqueue(ctx)
+    stop, task = start()
+    await wait_for(lambda: failed, bool)
+    assert failed[0][0][1].startswith("CancelledError") and not task.done()
+
+
+async def test_cancelling_the_worker_does_not_fail_the_job(ctx, monkeypatch):
+    started = asyncio.Event()
+
+    async def work(job_ctx, payload):
+        started.set()
+        await asyncio.sleep(60)
+
+    handler(monkeypatch, work)
+    failed = spy(monkeypatch, ctx.storage, "fail_job")
+    await enqueue(ctx)
+    task = asyncio.create_task(run_worker(lambda: ctx, worker_id="w", stop=asyncio.Event()))
+    async with asyncio.timeout(TIMEOUT):
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not failed
+
+
+async def test_database_password_is_not_reported(ctx, cfg, start, monkeypatch, caplog):
+    monkeypatch.setenv("L3_W_PG", "postgresql://reader:S3CRET-pw@127.0.0.1:1/erp")
+    cfg.databases = [DatabaseConfig(name="erp", type="postgres", dsn_env="L3_W_PG")]
+    ctx.db.update(make_adapters(cfg))
+    failed = spy(monkeypatch, ctx.storage, "fail_job")
+    await ctx.storage.enqueue_job("db", "introspect_db", {"source": "erp"})
+    with caplog.at_level(logging.DEBUG):
+        start()
+        await wait_for(lambda: failed, bool)
+    text = failed[0][0][1]
+    assert "database erp cannot be reached" in text
+    assert "S3CRET" not in text and "S3CRET" not in caplog.text
+
+
 async def test_worker_survives_l4_restart(l4, ctx, start):
     stop, task = start(retry_sleep=0.1)
     await asyncio.sleep(0.1)
@@ -335,10 +423,15 @@ def process():
 def read_until(child, text):
     """The lines of stderr up to the one holding text."""
     lines = []
-    while line := child.stderr.readline():
-        lines.append(line)
-        if text in line:
-            return "".join(lines)
+    silent = threading.Timer(TIMEOUT, child.kill)  # ends a readline that would never return
+    silent.start()
+    try:
+        while line := child.stderr.readline():
+            lines.append(line)
+            if text in line:
+                return "".join(lines)
+    finally:
+        silent.cancel()
     raise AssertionError(f"the worker ended without {text!r}:\n{''.join(lines)}")
 
 
@@ -394,3 +487,31 @@ async def test_second_signal_exits_at_once(l4, ctx, tmp_path, process):
     assert child.poll() is None  # the job goes on
     child.send_signal(signal.SIGTERM)
     assert await asyncio.to_thread(child.wait, TIMEOUT) == 130
+
+
+def other_version(l4, tmp_path):
+    """Make the next l4.start() serve a storage with another embedding_dim."""
+    l4.root, l4.embedding_dim = tmp_path / "other-storage", 8
+
+
+async def test_main_exits_when_l4_comes_up_with_another_version(l4, tmp_path, process):
+    await asyncio.to_thread(l4.stop)
+    child = process("-m", "agentknow.worker", "--config", write_config(tmp_path, l4.url))
+    await asyncio.to_thread(read_until, child, "claim_job failed")
+    other_version(l4, tmp_path)
+    l4.start()
+    assert await asyncio.to_thread(child.wait, TIMEOUT) == 2
+    assert "StorageVersionError" in child.stderr.read()
+
+
+async def test_main_exits_when_l4_restarts_with_another_version(l4, tmp_path, process):
+    child = process("-m", "agentknow.worker", "--config", write_config(tmp_path, l4.url))
+    await asyncio.to_thread(read_until, child, "started")
+    await asyncio.sleep(0.7)  # so that it has been polling
+    assert child.poll() is None
+    await asyncio.to_thread(l4.stop)
+    await asyncio.to_thread(read_until, child, "claim_job failed")
+    other_version(l4, tmp_path)
+    l4.start()
+    assert await asyncio.to_thread(child.wait, TIMEOUT) == 2
+    assert "StorageVersionError" in child.stderr.read()

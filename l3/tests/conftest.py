@@ -50,6 +50,7 @@ class L4Server:
 
     def __init__(self, root):
         self.root = root
+        self.embedding_dim = 4
         self.port = 0
         self._running = None
         self.start()
@@ -62,10 +63,10 @@ class L4Server:
         assert self._running is None, "already started"
         sock = _listen(self.port)
         self.port = sock.getsockname()[1]
-        manager = StorageManager(self.root, embedding_dim=4)
+        manager = StorageManager(self.root, embedding_dim=self.embedding_dim)
         executor = Executor(manager, MethodRegistry.from_manager())
         executor.start()
-        config = StorageConfig(root=self.root, embedding_dim=4, port=self.port)
+        config = StorageConfig(root=self.root, embedding_dim=self.embedding_dim, port=self.port)
         server = uvicorn.Server(uvicorn.Config(
             create_app(executor, config), log_config=None, access_log=False,
             lifespan="off", ws="none", timeout_graceful_shutdown=WAIT))
@@ -79,7 +80,7 @@ class L4Server:
         server, thread, sock, executor, manager = self._running
         self._running = None
         server.should_exit = True
-        thread.join(WAIT)
+        thread.join(WAIT + 5)  # longer than uvicorn's graceful shutdown may take
         assert not thread.is_alive()
         sock.close()
         executor.stop()
