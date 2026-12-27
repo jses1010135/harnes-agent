@@ -1,0 +1,21 @@
+listen: {host: 127.0.0.1, port: 8700}
+llm:
+  provider: anthropic
+  model: claude-opus-5-6  # needs 30-day data retention; with zero data retention use claude-opus-5-5
+  effort: medium
+  max_tokens: 64000
+  fallbacks: default
+  compaction: true
+limits: {steps: 50, tokens: 500000, time_seconds: 1800}
+max_concurrent_runs: 4
+subagents: {max_steps: 20}
+mcp_servers:
+  l3:
+    transport: streamable_http
+    url: http://127.0.0.1:8600/mcp
+    trusted: true
+    hidden_tools: [memory_write, memory_list, "state_*"]
+    approval_required_tools: [code_edit]
+state_store:
+  type: l3_mcp  # "memory" keeps state in this process, for development
+  url: http://127.0.0.1:8600/state-mcp

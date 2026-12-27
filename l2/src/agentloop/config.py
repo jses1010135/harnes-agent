@@ -1,0 +1,87 @@
+"""L2's settings, read from l2.yaml. Every default here is the documented one."""
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ListenConfig(_Section):
+    host: str = "127.0.0.1"
+    port: int = Field(8700, ge=1, le=65535)
+
+    @field_validator("host")
+    @classmethod
+    def _loopback_only(cls, value: str) -> str:
+        if value not in _LOOPBACK_HOSTS:
+            raise ValueError(f"listen.host must be a loopback address, not {value!r}")
+        return value
+
+
+class LLMConfig(_Section):
+    provider: Literal["anthropic"] = "anthropic"
+    model: str = "claude-opus-5-6"
+    effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    max_tokens: int = Field(64000, ge=1)
+    fallbacks: Literal["default"] | None = "default"
+    compaction: bool = True
+
+
+class LimitsConfig(_Section):
+    steps: int = Field(50, ge=1)
+    tokens: int = Field(500000, ge=1)
+    time_seconds: int = Field(1800, ge=1)
+
+
+class SubagentsConfig(_Section):
+    max_steps: int = Field(20, ge=1)
+
+
+class McpServerConfig(_Section):
+    transport: Literal["streamable_http"] = "streamable_http"
+    url: str
+    trusted: bool = False
+    hidden_tools: list[str] = []  # a trailing "*" matches by prefix
+    approval_required_tools: list[str] = []
+
+
+class StateStoreConfig(_Section):
+    type: Literal["l3_mcp", "memory"] = "l3_mcp"  # memory is for development
+    url: str = "http://127.0.0.1:8600/state-mcp"
+
+
+def _default_mcp_servers() -> dict[str, McpServerConfig]:
+    return {
+        "l3": McpServerConfig(
+            url="http://127.0.0.1:8600/mcp",
+            trusted=True,
+            hidden_tools=["memory_write", "memory_list", "state_*"],
+            approval_required_tools=["code_edit"],
+        )
+    }
+
+
+class L2Config(_Section):
+    listen: ListenConfig = Field(default_factory=ListenConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    max_concurrent_runs: int = Field(4, ge=0)
+    subagents: SubagentsConfig = Field(default_factory=SubagentsConfig)
+    mcp_servers: dict[str, McpServerConfig] = Field(default_factory=_default_mcp_servers)
+    state_store: StateStoreConfig = Field(default_factory=StateStoreConfig)
+
+
+def load_config(path: str | Path) -> L2Config:
+    """Read l2.yaml. Raises ValueError for a file that is not a valid configuration."""
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        return L2Config.model_validate({} if data is None else data)
+    except (yaml.YAMLError, ValidationError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc

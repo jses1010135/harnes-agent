@@ -1,0 +1,90 @@
+"""The vocabulary of L2's REST and SSE interface (spec 3.1)."""
+
+from typing import Any, Literal, TypedDict
+
+from pydantic import BaseModel, Field
+
+RunStatus = Literal[
+    "queued", "running", "awaiting_approval", "pausing", "paused", "completed", "failed", "aborted"
+]
+PauseReason = Literal[
+    "user_stop",
+    "limit_steps",
+    "limit_tokens",
+    "limit_time",
+    "server_restart",
+    "edit_pending",
+    "llm_error",
+    "state_unavailable",
+]
+# A paused run is still active: it has to be resumed or aborted before another one starts.
+ACTIVE_STATUSES = frozenset({"queued", "running", "awaiting_approval", "pausing", "paused"})
+
+# The 17 rows of the spec's event table; the tool.* and subagent.* rows name several types.
+EVENT_TYPES = frozenset({
+    "run.status",
+    "loop.selected",
+    "progress",
+    "plan.updated",
+    "llm.token",
+    "llm.thinking",
+    "session.updated",
+    "tool.started",
+    "tool.finished",
+    "tool.error",
+    "approval.requested",
+    "approval.resolved",
+    "subagent.spawned",
+    "subagent.finished",
+    "usage.updated",
+    "limit.reached",
+    "context.compacted",
+    "evaluation",
+    "memory.error",
+    "run.result",
+})
+
+
+class Event(TypedDict):
+    seq: int | None  # None for a transient event, which is never stored
+    run_id: str
+    type: str
+    ts: str
+    data: dict[str, Any]
+
+
+def TRANSIENT(ev: Event) -> bool:
+    """A streamed fragment: pushed to live subscribers only, without a seq (D8)."""
+    return ev["type"] in ("llm.token", "llm.thinking") and not ev["data"].get("final")
+
+
+class LimitsIn(BaseModel):
+    steps: int | None = Field(None, gt=0)
+    tokens: int | None = Field(None, gt=0)
+    time_seconds: int | None = Field(None, gt=0)
+
+
+class CreateRun(BaseModel):
+    prompt: str = Field(min_length=1)
+    loop: str | None = None
+    limits: LimitsIn | None = None
+    graph_args: dict[str, Any] | None = None
+
+
+class ResumeIn(BaseModel):
+    edit_prompt: str | None = None
+    loop: str | None = None
+    limits: LimitsIn | None = None
+
+
+class EditIn(BaseModel):
+    prompt: str
+
+
+class ApprovalIn(BaseModel):
+    decision: Literal["approve", "reject"]
+    reason: str | None = None
+
+
+class PatchSession(BaseModel):
+    title: str = Field(min_length=1, max_length=100)

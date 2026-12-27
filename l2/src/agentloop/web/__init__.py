@@ -1,0 +1,1 @@
+"""REST and SSE adapters."""
