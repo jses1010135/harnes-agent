@@ -16,6 +16,7 @@ import keyword
 import logging
 import os
 import re
+import sys
 import tempfile
 import textwrap
 import uuid
@@ -209,6 +210,14 @@ def _definition(tree: tree_sitter.Tree, symbol: Symbol) -> tree_sitter.Node:
     return node
 
 
+def _before_cr(data: bytes, end: int) -> int:
+    """A node's end, before the \r of a CRLF: tree-sitter puts it in a trailing comment, and
+    the file's own line end must stay whole."""
+    while end > 0 and data[end - 1:end] == b"\r":
+        end -= 1
+    return end
+
+
 def _splice(data: bytes, start: int, end: int, new: bytes) -> bytes:
     return data[:start] + new + data[end:]
 
@@ -219,7 +228,8 @@ def _edited(data: bytes, op: str, new_code: str | None, symbol: Symbol,
     start, end = symbol["start_byte"], symbol["end_byte"]
     indent = _indent_of(data, start)
     if op == "replace":
-        return _splice(data, start, end, _code(new_code, indent, nl)[len(indent):])
+        return _splice(data, start, _before_cr(data, end),
+                       _code(new_code, indent, nl)[len(indent):])
     if op == "replace_body":
         body = _definition(tree, symbol).child_by_field_name("body")
         if data[_line_start(data, body.start_byte):body.start_byte].strip():  # f(): return 1
@@ -229,12 +239,12 @@ def _edited(data: bytes, op: str, new_code: str | None, symbol: Symbol,
             for child in reversed(body.named_children):
                 if child.type != "comment":
                     break
-                comments.insert(0, child.text)
+                comments.insert(0, child.text.rstrip(b"\r"))
             comment = b"  " + b" ".join(comments) if comments else b""
-            return _splice(data, body.prev_sibling.end_byte, body.end_byte,
+            return _splice(data, body.prev_sibling.end_byte, _before_cr(data, body.end_byte),
                            comment + nl + _code(new_code, inner, nl))
         inner = _indent_of(data, body.start_byte)
-        return _splice(data, body.start_byte, body.end_byte,
+        return _splice(data, body.start_byte, _before_cr(data, body.end_byte),
                        _code(new_code, inner, nl)[len(inner):])
     if op == "insert_before":
         at = _line_start(data, start)
@@ -271,16 +281,24 @@ def _check_syntax(file: _File) -> None:
     """tree-sitter takes an empty block (class A: with nothing under it), so Python's own
     compiler checks too."""
     parsed = parse_python(file.after)
-    problem = "a syntax error" if parsed["has_errors"] else None
-    if problem is None:
-        try:
-            compile(file.after.decode("utf-8-sig"), file.relative, "exec", dont_inherit=True)
-        except (SyntaxError, ValueError) as error:  # IndentationError is a SyntaxError
-            problem = f"{type(error).__name__}: {error}"
+    problem = "a syntax error" if parsed["has_errors"] else _compile_error(file.after, file)
     if problem is not None:
+        if (before := _compile_error(file.before, file)) is not None:
+            version = f"{sys.version_info.major}.{sys.version_info.minor}"
+            raise ToolError(
+                "SYNTAX_ERROR", f"{file.relative} as it is now does not compile ({before})",
+                f"檔案沒有修改；目前的檔案本身就無法以 Python {version} 編譯")
         raise ToolError("SYNTAX_ERROR", f"the edit would leave {problem} in {file.relative}",
                         "檔案沒有修改；請檢查 new_code")
     file.parsed = parsed
+
+
+def _compile_error(data: bytes, file: _File) -> str | None:
+    try:
+        compile(data.decode("utf-8-sig"), file.relative, "exec", dont_inherit=True)
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as error:
+        return f"{type(error).__name__}: {error}"  # IndentationError is a SyntaxError
+    return None
 
 
 def _diff(files: list[_File], undo: bool = False) -> str:

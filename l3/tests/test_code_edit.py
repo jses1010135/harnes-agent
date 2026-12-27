@@ -211,6 +211,40 @@ async def test_a_link_out_of_the_repo_is_refused(indexed, call, tmp_path):
     assert secret.read_bytes() == b"def f():\n    pass\n"
 
 
+@pytest.mark.parametrize("op, qualname, source, expected", [
+    ("replace_body", "f", b"def f(): return 1  # why\r\ny = 1\r\n",
+     b"def f():  # why\r\n    return 2\r\ny = 1\r\n"),
+    ("replace_body", "f", b"def f():\r\n    return 1\r\n    # end\r\ny = 1\r\n",
+     b"def f():\r\n    return 2\r\ny = 1\r\n"),
+    ("replace", "A.f", b"class A:\r\n    def f(self):\r\n        return 1\r\n        # end\r\n",
+     b"class A:\r\n    def f(self):\r\n        return 2\r\n"),
+])
+async def test_a_trailing_comment_on_crlf_keeps_the_line_ends(indexed, call, op, qualname,
+                                                              source, expected):
+    repo = await indexed({"a.py": source})
+    new_code = "return 2" if op == "replace_body" else "def f(self):\n    return 2"
+    await call("code_edit", uri=f"code://billing/a.py#{qualname}", op=op, new_code=new_code)
+    data = repo.read("a.py")
+    assert data == expected
+    assert data.count(b"\n") == data.count(b"\r\n") == data.count(b"\r")
+
+
+async def test_a_file_that_does_not_compile_already_is_named_as_the_cause(indexed, call):
+    source = b"await x\n\ndef f():\n    return 1\n"  # tree-sitter takes it, compile() does not
+    repo = await indexed({"a.py": source})
+    with pytest.raises(ToolError) as e:
+        await call("code_edit", uri="code://billing/a.py#f", op="replace_body", new_code="return 2")
+    assert e.value.code == "SYNTAX_ERROR" and "目前的檔案本身就無法以 Python 3." in e.value.hint
+    assert repo.read("a.py") == source
+
+
+async def test_a_too_deep_result_is_a_syntax_error(indexed, call):
+    repo = await indexed({"a.py": b"def f():\n    return 1\n"})
+    deep = "return " + "(" * 5000 + "1" + ")" * 5000
+    code = await error(call, "code_edit", uri="code://billing/a.py#f", op="replace_body", new_code=deep)
+    assert code == "SYNTAX_ERROR" and repo.read("a.py") == b"def f():\n    return 1\n"
+
+
 async def test_a_decorated_symbol_goes_with_its_decorator(indexed, call):
     repo = await indexed({"a.py": b"x = 1\n\n@dec\ndef f():\n    pass\n\ny = 2\n"})
     await call("code_edit", uri="code://billing/a.py#f", op="delete")
