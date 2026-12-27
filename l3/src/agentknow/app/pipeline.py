@@ -74,8 +74,11 @@ async def _call(registry: ToolRegistry, ctx: Ctx, name: str, args: dict) -> dict
     params = _validate(spec, args)
     deadline = ctx.config.tool_timeout_seconds
     try:
-        return await asyncio.wait_for(spec.handler(ctx, params), deadline)
+        async with asyncio.timeout(deadline) as timeout:
+            return await spec.handler(ctx, params)
     except TimeoutError:
+        if not timeout.expired():
+            raise  # the handler's own, not the tool's deadline
         raise ToolError("TIMEOUT", f"{name} did not finish within {deadline:g} s") from None
 
 

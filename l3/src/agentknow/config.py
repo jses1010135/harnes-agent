@@ -88,11 +88,12 @@ class ServerConfig(_Section):
 
 
 def load_config(path: Path) -> ServerConfig:
-    """Load a server.yaml. Relative paths in it are relative to the file's directory."""
+    """Load a server.yaml. Relative paths in it are relative to the file's directory, and
+    come out absolute."""
     path = Path(path)
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     config = ServerConfig.model_validate({} if data is None else data)
-    base = path.parent
+    base = path.resolve().parent
     for source in (*config.repos, *config.docs):
         source.path = base / source.path
     config.allowed_roots = [base / root for root in config.allowed_roots]

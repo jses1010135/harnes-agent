@@ -35,6 +35,22 @@ def test_load_config_resolves_paths_against_the_file(tmp_path):
     assert config.databases[0].schemas is None
 
 
+def test_load_config_relative_file_gives_absolute_paths(tmp_path, monkeypatch):
+    (tmp_path / "conf").mkdir()
+    (tmp_path / "conf" / "server.yaml").write_text(
+        "repos: [{name: r, path: r}]\n"
+        "docs: [{collection: c, path: docs}]\n"
+        "allowed_roots: [.]\n",
+        encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    config = load_config(Path("conf/server.yaml"))
+    monkeypatch.chdir("/")
+    base = tmp_path.resolve() / "conf"
+    assert config.repos[0].path == base / "r"
+    assert config.docs[0].path == base / "docs"
+    assert config.allowed_roots == [base]
+
+
 def test_load_config_empty_file(tmp_path):
     path = tmp_path / "server.yaml"
     path.write_text("", encoding="utf-8")

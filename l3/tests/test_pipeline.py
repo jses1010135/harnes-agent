@@ -38,7 +38,7 @@ def spec(name, handler, params=NoParams, profiles=("agent",), module="test"):
 
 
 def registry_of(*specs):
-    registry = ToolRegistry()
+    registry = ToolRegistry(extra_modules={"test"})
     for one in specs:
         registry.register(one)
     return registry
@@ -138,6 +138,8 @@ async def test_storage_errors_mapped(registry_with_raiser, make_ctx, exc, code):
         await run_tool(registry_with_raiser(exc), make_ctx, "raiser", {})
     assert e.value.code == code
     assert code in ERROR_CODES
+    if code == "INTERNAL":
+        assert e.value.message == "internal error"
 
 
 def test_unreachable_l4_has_a_hint():
@@ -169,6 +171,38 @@ async def test_timeout(registry_with_sleeper, make_ctx_timeout_01):
     with pytest.raises(ToolError) as e:
         await run_tool(registry_with_sleeper, make_ctx_timeout_01, "sleeper", {})
     assert e.value.code == "TIMEOUT"
+
+
+async def test_timeout_error_of_the_handlers_own_is_internal(
+        registry_with_raiser, make_ctx, caplog):
+    with pytest.raises(ToolError) as e:
+        await run_tool(registry_with_raiser(TimeoutError("a socket")), make_ctx, "raiser", {})
+    assert (e.value.code, e.value.message) == ("INTERNAL", "internal error")
+    assert "a socket" in caplog.text
+
+
+async def test_concurrent_calls_have_their_own_request_ids(make_ctx):
+    arrived = asyncio.Barrier(3)
+
+    async def meet(ctx, params):
+        await arrived.wait()  # all three are inside their calls at once
+        return {"ctx": ctx.request_id, "l4": request_id_var.get()}
+
+    registry = registry_of(spec("meet", meet))
+    results = await asyncio.gather(*(run_tool(registry, make_ctx, "meet", {}) for _ in range(3)))
+    assert all(r["ctx"] == r["l4"] for r in results)
+    assert len({r["ctx"] for r in results}) == 3
+
+
+@pytest.mark.parametrize("module", ["code", "docs", "db", "memory", "state"])
+def test_register_knowledge_modules(module):
+    ToolRegistry().register(spec("echo", echo, EchoParams, module=module))
+
+
+@pytest.mark.parametrize("module", ["test", "cdoe", ""])
+def test_register_unknown_module_refused(module):
+    with pytest.raises(ValueError, match="unknown module"):
+        ToolRegistry().register(spec("echo", echo, EchoParams, module=module))
 
 
 async def test_one_json_log_line_per_call(registry_with_echo, make_ctx, caplog):

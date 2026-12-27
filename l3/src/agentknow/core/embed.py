@@ -7,6 +7,7 @@ from typing import Protocol
 
 import httpx
 
+from agentknow.app.errors import ToolError
 from agentknow.config import ServerConfig
 
 # A CJK character is a word of its own; elsewhere a word is a run of letters and digits.
@@ -49,6 +50,15 @@ class OllamaEmbedder:
     async def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        # A dependency that is down or misconfigured is not an error of ours.
+        try:
+            return await self._request(texts)
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError) as error:
+            raise ToolError(
+                "SOURCE_UNAVAILABLE", f"embedding failed: {error}",
+                "請確認 Ollama 已啟動且 model 為 bge-m3") from error
+
+    async def _request(self, texts: list[str]) -> list[list[float]]:
         # trust_env=False: a proxy from the environment must not come between us and loopback.
         async with httpx.AsyncClient(timeout=_OLLAMA_TIMEOUT_SECONDS, trust_env=False) as http:
             response = await http.post(

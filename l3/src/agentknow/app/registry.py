@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from agentknow.app.pipeline import Ctx
 
 PROFILES = frozenset({"agent", "state", "admin_only"})
+MODULES = frozenset({"code", "docs", "db", "memory", "state"})
 # Endpoint -> the profile whose tools it shows; None shows every tool.
 _ENDPOINTS = {"mcp": "agent", "state-mcp": "state", "admin-mcp": None}
 
@@ -25,12 +26,16 @@ class ToolSpec:
 
 
 class ToolRegistry:
-    def __init__(self):
+    def __init__(self, extra_modules: frozenset[str] | set[str] = frozenset()):
+        """extra_modules are accepted besides MODULES, for tests."""
+        self._modules = MODULES | extra_modules
         self._specs: dict[str, ToolSpec] = {}
 
     def register(self, spec: ToolSpec) -> None:
         if spec.name in self._specs:
             raise ValueError(f"tool registered twice: {spec.name}")
+        if spec.module not in self._modules:
+            raise ValueError(f"{spec.name}: unknown module: {spec.module!r}")
         unknown = spec.profiles - PROFILES
         if unknown:
             raise ValueError(f"{spec.name}: unknown profiles: {', '.join(sorted(unknown))}")

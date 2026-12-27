@@ -31,5 +31,10 @@ def test_fit_list_keeps_what_fits():
     assert fit_list(items, two) == (items[:2], True)
     assert fit_list(items, two - 1) == (items[:1], True)
     assert fit_list(items, 1000) == (items, False)
-    assert fit_list(items, 1) == ([], True)
     assert fit_list([], 1) == ([], False)
+
+
+def test_fit_list_always_keeps_the_first_item():
+    items = [{"t": "中" * 20}, {"t": "文" * 20}]
+    assert fit_list(items, 1) == (items[:1], True)
+    assert fit_list(items[:1], 1) == (items[:1], False)

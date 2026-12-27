@@ -21,11 +21,14 @@ def truncate_text(text: str, max_tokens: int, offset: int = 0) -> tuple[str, int
 
 
 def fit_list(items: list[dict], max_tokens: int) -> tuple[list[dict], bool]:
-    """(the leading items whose JSON fits, whether any were left out)."""
+    """(the leading items whose JSON fits, whether any were left out).
+
+    The first item is kept even when it alone is too big, so that a cursor always advances.
+    """
     limit = max_tokens * _CHARS_PER_TOKEN
     size = len("[]")
     for count, item in enumerate(items):
         size += len(json.dumps(item, ensure_ascii=False)) + (len(", ") if count else 0)
-        if size > limit:
+        if size > limit and count:
             return items[:count], True
     return list(items), False
