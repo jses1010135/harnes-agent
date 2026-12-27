@@ -602,3 +602,31 @@ async def test_async_bad_request_id_is_rejected(value):
         request_id_var.reset(token)
     assert calls == []
     await c.close()
+
+
+def test_client_as_a_context_manager(gateway):                           # FR6
+    with StorageClient(gateway.url) as c:
+        assert c.job_stats()["queued"] == 0
+    with pytest.raises(StorageUnavailableError):
+        c.job_stats()  # closed on exit
+    with pytest.raises(RuntimeError):
+        with StorageClient(gateway.url) as c:
+            raise RuntimeError
+    with pytest.raises(StorageUnavailableError):
+        c.job_stats()
+
+
+async def test_async_client_as_a_context_manager(gateway):               # FR6
+    async with AsyncStorageClient(gateway.url) as c:
+        assert (await c.job_stats())["queued"] == 0
+    with pytest.raises(StorageUnavailableError):
+        await c.job_stats()
+
+
+def test_batch_builders_are_exported():                                  # FR6
+    import ctxstore_client
+    from ctxstore_client.client import AsyncBatchBuilder, BatchBuilder
+
+    assert ctxstore_client.BatchBuilder is BatchBuilder
+    assert ctxstore_client.AsyncBatchBuilder is AsyncBatchBuilder
+    assert {"BatchBuilder", "AsyncBatchBuilder"} <= set(ctxstore_client.__all__)

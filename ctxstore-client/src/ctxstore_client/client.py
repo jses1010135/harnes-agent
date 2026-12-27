@@ -288,6 +288,12 @@ class StorageClient(_ClientBase):
     def close(self) -> None:
         self._http.close()
 
+    def __enter__(self) -> "StorageClient":
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.close()
+
     def _send(self, verb: str, path: str, content: bytes | None, method: str,
               *, retry: bool):
         retries = self._retries if retry else 0
@@ -357,6 +363,12 @@ class AsyncStorageClient(_ClientBase):
 
     async def close(self) -> None:
         await self._http.aclose()
+
+    async def __aenter__(self) -> "AsyncStorageClient":
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        await self.close()
 
     async def _send(self, verb: str, path: str, content: bytes | None, method: str,
                     *, retry: bool):
