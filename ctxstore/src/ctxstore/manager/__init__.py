@@ -32,6 +32,17 @@ class StorageManager(
             raise StorageInitError(f"tokenizer dictionary not found: {dictionary}")
         # One tokenizer for both indexing and querying.
         self._tokenizer = make_tokenizer(dictionary)
+        if dictionary is not None:
+            # jieba loads lazily; load now so that a bad file stops startup, not a later call.
+            try:
+                # jieba leaves its dictionary file open when parsing fails, so open it here.
+                with open(dictionary, "rb") as file:
+                    self._tokenizer.get_dict_file = lambda: file
+                    self._tokenizer.initialize()
+            except Exception as error:
+                raise StorageInitError(
+                    f"cannot load tokenizer dictionary {dictionary}: {error}"
+                ) from error
         self.root = Path(root)
         self.embedding_dim = embedding_dim
         for name in _DIRS:

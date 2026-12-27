@@ -109,14 +109,49 @@ def test_messages_session_index(store):                                  # F9
     assert row["tbl_name"] == "messages"
 
 
-@pytest.mark.parametrize("message", ["database is locked", "database is busy", "interrupted"])
-def test_execute_query_transient_errors_propagate(store, monkeypatch, message):   # F10
+@pytest.mark.parametrize("sql", ["select * from blocked", "select is_locked from sqlite_master",
+                                 "select * from interrupted"])
+def test_execute_query_names_containing_transient_words_are_invalid(store, sql):  # F10
+    with pytest.raises(ValueError, match="no such"):
+        store.execute_query(sql)
+
+
+def test_execute_query_busy_propagates(store, tmp_path, monkeypatch):   # F10
+    # A rollback-journal database, where an exclusive writer blocks readers: a real SQLITE_BUSY.
+    writer = sqlite3.connect(tmp_path / "busy.db", isolation_level=None)
+    reader = sqlite3.connect(tmp_path / "busy.db", timeout=0)
+    try:
+        writer.execute("CREATE TABLE t(x)")
+        writer.execute("BEGIN EXCLUSIVE")
+        monkeypatch.setattr(store, "_query_only_conn", lambda: reader)
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            store.execute_query("select * from t")
+        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_execute_query_interrupt_propagates(store):                      # F10
+    conn = store._query_only_conn()
+    # A non-zero return from the progress handler interrupts the running statement.
+    conn.set_progress_handler(lambda: 1, 1)
+    with pytest.raises(sqlite3.OperationalError) as caught:
+        store.execute_query("select * from messages")
+    assert caught.value.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY | (2 << 8)])
+def test_execute_query_transient_codes_propagate(store, monkeypatch, code):       # F10
+    error = sqlite3.OperationalError("transient")
+    error.sqlite_errorcode = code
+
     class Failing:
         def execute(self, *args):
-            raise sqlite3.OperationalError(message)
+            raise error
 
     monkeypatch.setattr(store, "_query_only_conn", Failing)
-    with pytest.raises(sqlite3.OperationalError, match=message):
+    with pytest.raises(sqlite3.OperationalError):
         store.execute_query("select 1")
 
 
@@ -205,6 +240,14 @@ def test_config_dictionary(tmp_path):                                    # F13
 def test_missing_dictionary_refuses(tmp_path):                           # F13
     with pytest.raises(StorageInitError, match="dictionary"):
         StorageManager(tmp_path / "s", embedding_dim=4, dictionary=tmp_path / "nope.txt")
+
+
+@pytest.mark.parametrize("content", [b"\xe5\x93\xa1 notanumber n\n", b"\xff\xfe\x00"])
+def test_malformed_dictionary_refuses(tmp_path, content):                # F13
+    words = tmp_path / "bad.txt"
+    words.write_bytes(content)
+    with pytest.raises(StorageInitError, match="bad.txt"):
+        StorageManager(tmp_path / "s", embedding_dim=4, dictionary=words)
 
 
 def test_custom_dictionary_is_used_for_index_and_query(tmp_path):        # F13

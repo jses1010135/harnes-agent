@@ -6,7 +6,7 @@ import sqlite3
 from ctxstore.errors import StorageReadOnlyViolation
 from ctxstore.registry import method
 
-_TRANSIENT = ("locked", "busy", "interrupted")
+_TRANSIENT = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRUPT)
 
 
 class MessagesMixin:
@@ -53,9 +53,10 @@ class MessagesMixin:
             rows = self._query_only_conn().execute(statement, params).fetchall()
         except sqlite3.Error as error:
             # Transient failures say nothing about the statement; the caller may retry them.
-            if isinstance(error, sqlite3.OperationalError) and any(
-                word in str(error) for word in _TRANSIENT
-            ):
+            # Errors raised by the sqlite3 module itself have no code; extended codes keep the
+            # primary code in the low byte.
+            code = getattr(error, "sqlite_errorcode", None)
+            if code is not None and code & 0xFF in _TRANSIENT:
                 raise
             raise ValueError(str(error)) from error
         return [dict(row) for row in rows]
