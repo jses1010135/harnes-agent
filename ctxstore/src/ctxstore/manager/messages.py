@@ -1,0 +1,47 @@
+"""Conversation messages and read-only SQL."""
+
+import json
+
+from ctxstore.errors import StorageReadOnlyViolation
+from ctxstore.registry import method
+
+
+class MessagesMixin:
+    @method("write")
+    def save_message(
+        self,
+        session_id: str | None,
+        role: str,
+        content: str,
+        *,
+        scope: str | None = None,
+        kind: str = "message",
+        metadata: dict | None = None,
+    ) -> int:
+        if scope is None:
+            scope = f"session:{session_id}"
+        with self._write() as conn:
+            cursor = conn.execute(
+                "INSERT INTO messages(session_id, role, content, scope, kind, metadata)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, role, content, scope, kind, json.dumps(metadata or {}, ensure_ascii=False)),
+            )
+            return cursor.lastrowid
+
+    @method("read")
+    def get_messages(self, session_id: str, limit: int = 20) -> list[dict]:
+        """The latest `limit` messages of the session, oldest first."""
+        rows = self._conn().execute(
+            "SELECT id, session_id, role, content, scope, kind, consolidated, metadata, created_at"
+            " FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+        return [{**dict(row), "metadata": json.loads(row["metadata"])} for row in reversed(rows)]
+
+    @method("read")
+    def execute_query(self, sql: str, params: list = []) -> list[dict]:
+        """Run a single SELECT on a query-only connection."""
+        statement = sql.strip().rstrip("; \t\r\n")
+        if not statement.lower().startswith("select") or ";" in statement:
+            raise StorageReadOnlyViolation("execute_query only allows a single SELECT statement")
+        return [dict(row) for row in self._query_only_conn().execute(statement, params).fetchall()]

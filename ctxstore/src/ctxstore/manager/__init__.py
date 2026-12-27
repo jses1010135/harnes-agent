@@ -8,11 +8,13 @@ from pathlib import Path
 
 from ctxstore.db import DEFAULT_MIGRATIONS, migrate, open_connection, vec_dim
 from ctxstore.errors import StorageInitError
+from ctxstore.manager.jsonstore import JsonStoreMixin
+from ctxstore.manager.messages import MessagesMixin
 
 _DIRS = ("db", "files/doc", "files/code", "json", "backups")
 
 
-class StorageManager:
+class StorageManager(MessagesMixin, JsonStoreMixin):
     def __init__(self, root: Path, embedding_dim: int = 1024, migrations_dir: Path | None = None):
         self.root = Path(root)
         self.embedding_dim = embedding_dim
@@ -43,10 +45,22 @@ class StorageManager:
         """This thread's connection."""
         conn = getattr(self._local, "conn", None)
         if conn is None:
-            conn = open_connection(self._db_path)
-            with self._connections_lock:
-                self._connections.append(conn)
-            self._local.conn = conn
+            conn = self._local.conn = self._open()
+        return conn
+
+    def _query_only_conn(self) -> sqlite3.Connection:
+        """This thread's second connection, which refuses to change the database."""
+        conn = getattr(self._local, "query_only_conn", None)
+        if conn is None:
+            conn = self._open()
+            conn.execute("PRAGMA query_only=ON")
+            self._local.query_only_conn = conn
+        return conn
+
+    def _open(self) -> sqlite3.Connection:
+        conn = open_connection(self._db_path)
+        with self._connections_lock:
+            self._connections.append(conn)
         return conn
 
     @contextmanager

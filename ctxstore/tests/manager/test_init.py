@@ -40,3 +40,32 @@ def test_load_config_defaults(tmp_path):
     p = tmp_path / "storage.yaml"; p.write_text("root: ./storage\n")
     c = load_config(p)
     assert (c.host, c.port, c.queue_max, c.pool_size, c.batch_max_ops) == ("127.0.0.1", 8650, 1000, 4, 500)
+
+
+def _insert_session(conn, session_id):
+    conn.execute("insert into conversations(session_id) values (?)", (session_id,))
+
+
+def _session_ids(store):
+    return [r[0] for r in store._conn().execute("select session_id from conversations order by 1")]
+
+
+def test_nested_write_error_rolls_back_outer_transaction(store):
+    with pytest.raises(RuntimeError):
+        with store._write() as conn:
+            _insert_session(conn, "outer")
+            with store._write() as inner:
+                _insert_session(inner, "inner")
+                raise RuntimeError("boom")
+    assert not store._conn().in_transaction
+    assert _session_ids(store) == []
+
+
+def test_outer_write_commits_nested_writes(store):
+    with store._write() as conn:
+        _insert_session(conn, "outer")
+        with store._write() as inner:
+            _insert_session(inner, "inner")
+        assert conn.in_transaction
+    assert not store._conn().in_transaction
+    assert _session_ids(store) == ["inner", "outer"]
