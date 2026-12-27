@@ -42,7 +42,12 @@ def _fetch_count(uri_prefix: str | None, limit: int) -> int:
 
 
 class SearchMixin:
+    def _tokenize(self, text: str) -> str:
+        return tokenize(text, self._tokenizer)
+
     def _pack_vector(self, embedding: list[float]) -> bytes:
+        if not isinstance(embedding, list):
+            raise ValueError(f"embedding must be a list, not {type(embedding).__name__}")
         if len(embedding) != self.embedding_dim:
             raise ValueError(
                 f"embedding has {len(embedding)} values, expected {self.embedding_dim}"
@@ -58,14 +63,17 @@ class SearchMixin:
     def replace_chunks(self, item_uri: str, chunks: list[dict]) -> None:
         """Replace all chunks of an existing item; each chunk is {text, span, embedding}."""
         # Build every row before writing, so a bad chunk leaves the old ones in place.
+        if not isinstance(chunks, list):
+            raise ValueError(f"chunks must be a list, not {type(chunks).__name__}")
         rows = []
         for chunk in chunks:
-            if not isinstance(chunk.get("text"), str) or "embedding" not in chunk:
+            if (not isinstance(chunk, dict) or not isinstance(chunk.get("text"), str)
+                    or "embedding" not in chunk):
                 raise ValueError("each chunk needs a text string and an embedding")
             span = chunk.get("span")
             rows.append((
                 chunk["text"],
-                tokenize(chunk["text"]),
+                self._tokenize(chunk["text"]),
                 None if span is None else json.dumps(span, ensure_ascii=False, allow_nan=False),
                 self._pack_vector(chunk["embedding"]),
             ))
@@ -98,7 +106,7 @@ class SearchMixin:
         limit: int = 50,
     ) -> list[dict]:
         count = _fetch_count(uri_prefix, limit)
-        match = fts_query(query)
+        match = fts_query(query, self._tokenizer)
         if match is None:
             return []
         sql = (

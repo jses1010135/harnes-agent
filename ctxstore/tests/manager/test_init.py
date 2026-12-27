@@ -16,6 +16,7 @@ def test_empty_root_creates_layout(tmp_path):
     assert {"conversations", "messages", "items", "chunks", "chunks_fts", "chunks_vec",
             "runs", "run_events", "state_commits", "file_asts", "code_edits"} <= tables
     assert sm._conn().execute("select max(version) from schema_version").fetchone()[0] == 1
+    sm.close()
 
 
 def test_dim_mismatch_refuses(tmp_path):
@@ -34,6 +35,7 @@ def test_migration_keeps_old_data(tmp_path):
     sm = StorageManager(tmp_path / "s", embedding_dim=4, migrations_dir=mig)
     assert sm._conn().execute("select title from conversations").fetchone()[0] == "t"
     assert sm._conn().execute("select max(version) from schema_version").fetchone()[0] == 2
+    sm.close()
 
 
 def test_load_config_defaults(tmp_path):

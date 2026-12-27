@@ -6,6 +6,8 @@ import sqlite3
 from ctxstore.errors import StorageReadOnlyViolation
 from ctxstore.registry import method
 
+_TRANSIENT = ("locked", "busy", "interrupted")
+
 
 class MessagesMixin:
     @method("write")
@@ -50,5 +52,10 @@ class MessagesMixin:
         try:
             rows = self._query_only_conn().execute(statement, params).fetchall()
         except sqlite3.Error as error:
+            # Transient failures say nothing about the statement; the caller may retry them.
+            if isinstance(error, sqlite3.OperationalError) and any(
+                word in str(error) for word in _TRANSIENT
+            ):
+                raise
             raise ValueError(str(error)) from error
         return [dict(row) for row in rows]

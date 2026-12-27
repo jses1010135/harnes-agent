@@ -11,6 +11,8 @@ readers:
 call_timeout_seconds: 10
 batch_max_ops: 500
 max_body_mb: 32
+tokenizer:
+  dictionary: null  # path to a jieba dictionary, see README.md
 jobs:
   requeue_stale_seconds: 600
   requeue_interval_seconds: 60

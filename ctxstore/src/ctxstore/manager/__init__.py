@@ -13,6 +13,7 @@ from ctxstore.manager.index import IndexMixin
 from ctxstore.manager.jsonstore import JsonStoreMixin
 from ctxstore.manager.messages import MessagesMixin
 from ctxstore.manager.search import SearchMixin
+from ctxstore.tokenize import make_tokenizer
 
 _DIRS = ("db", "files/doc", "files/code", "json", "backups")
 
@@ -20,7 +21,17 @@ _DIRS = ("db", "files/doc", "files/code", "json", "backups")
 class StorageManager(
     MessagesMixin, FilesMixin, IndexMixin, SearchMixin, JsonStoreMixin
 ):
-    def __init__(self, root: Path, embedding_dim: int = 1024, migrations_dir: Path | None = None):
+    def __init__(
+        self,
+        root: Path,
+        embedding_dim: int = 1024,
+        migrations_dir: Path | None = None,
+        dictionary: Path | None = None,
+    ):
+        if dictionary is not None and not Path(dictionary).is_file():
+            raise StorageInitError(f"tokenizer dictionary not found: {dictionary}")
+        # One tokenizer for both indexing and querying.
+        self._tokenizer = make_tokenizer(dictionary)
         self.root = Path(root)
         self.embedding_dim = embedding_dim
         for name in _DIRS:

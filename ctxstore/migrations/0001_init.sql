@@ -22,6 +22,7 @@ CREATE TABLE messages(
 );
 CREATE INDEX messages_scope ON messages(scope, id);
 CREATE INDEX messages_consolidated ON messages(consolidated, session_id);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
 
 CREATE TABLE file_registry(
     file_id      TEXT PRIMARY KEY,

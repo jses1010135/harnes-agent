@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import unicodedata
 from pathlib import Path
 from uuid import uuid4
 
@@ -9,6 +10,28 @@ from ctxstore.errors import StorageNotFoundError
 from ctxstore.registry import method
 
 _CATEGORIES = ("doc", "code")
+_FORBIDDEN_CHARS = frozenset('/\\<>:"|?*')
+# Device names on Windows, with or without an extension.
+_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL", *(f"{port}{n}" for port in ("COM", "LPT") for n in range(1, 10))]
+)
+
+
+def _check_category(category: str) -> None:
+    if category not in _CATEGORIES:
+        raise ValueError(f"invalid category: {category!r}")
+
+
+def _check_file_name(name: str) -> None:
+    """The name becomes part of a path, so it must be legal on Windows too, on every OS."""
+    if (
+        not name
+        or any(c in _FORBIDDEN_CHARS or unicodedata.category(c) == "Cc" for c in name)
+        or name[-1] in ". "
+        or name.split(".")[0].rstrip(" ").upper() in _RESERVED_NAMES
+        or len(name.encode()) > 240  # leaves room for the id prefix
+    ):
+        raise ValueError(f"invalid file name: {name!r}")
 
 
 def sha256_file(path: str | Path) -> str:
@@ -29,11 +52,8 @@ class FilesMixin:
 
     @method("write", batchable=False)
     def save_file(self, category: str, file_name: str, content: bytes) -> str:
-        if category not in _CATEGORIES:
-            raise ValueError(f"invalid category: {category!r}")
-        # The name becomes part of a path, on Windows too. 240 leaves room for the id prefix.
-        if not file_name or any(c in file_name for c in "/\\:\0") or len(file_name.encode()) > 240:
-            raise ValueError(f"invalid file name: {file_name!r}")
+        _check_category(category)
+        _check_file_name(file_name)
         file_id = f"f_{uuid4().hex[:12]}"
         relative = f"files/{category}/{file_id}_{file_name}"
         path = self.root / relative
@@ -76,6 +96,7 @@ class FilesMixin:
 
     @method("idempotent")
     def register_external_file(self, category: str, collection: str, abs_path: str) -> str:
+        _check_category(category)
         path = Path(abs_path)
         if not path.is_absolute():
             raise ValueError(f"path must be absolute: {abs_path!r}")

@@ -4,11 +4,28 @@ import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 from ctxstore.registry import method
 
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+# os.umask can only be read by setting it; do that once, at import, before any threads use it.
+_UMASK = os.umask(0)
+os.umask(_UMASK)
+
+_REPLACE_RETRIES = 5
+
+
+def _replace(source: str, target: Path) -> None:
+    """os.replace, waiting out Windows readers that briefly hold the target open."""
+    for _ in range(_REPLACE_RETRIES):
+        try:
+            return os.replace(source, target)
+        except PermissionError:
+            time.sleep(0.05)
+    os.replace(source, target)
 
 
 class JsonStoreMixin:
@@ -25,7 +42,8 @@ class JsonStoreMixin:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 json.dump(data, file, ensure_ascii=False, allow_nan=False)
-            os.replace(tmp, path)
+            os.chmod(tmp, 0o666 & ~_UMASK)  # mkstemp creates it 0600
+            _replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
