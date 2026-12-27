@@ -1,14 +1,17 @@
 import asyncio
 import base64
+import json
 import logging
 import os
 import sqlite3
+import threading
 
+import psycopg
 import pytest
 
 from agentknow.app.errors import ToolError
 from agentknow.config import DatabaseConfig
-from agentknow.modules.db.adapters import SqliteAdapter, make_adapters
+from agentknow.modules.db.adapters import PostgresAdapter, SqliteAdapter, make_adapters
 from agentknow.modules.db.index import handle_introspect_db
 from agentknow.modules.db.tools import check_readonly_sql
 from agentknow.worker import HANDLERS
@@ -95,12 +98,101 @@ async def test_db_query_refuses(sqlite_source, query, q):
 
 @pytest.mark.parametrize("q", [
     "select 'a;b', 'delete', 'it''s' from orders", 'select id as "update" from orders',
-    "select id as `drop` from orders", "select replace(name, '甲', 'x') from orders",
+    "select replace(name, '甲', 'x') from orders",
     "  /* c */ -- d\n SELECT 1 ;; -- e; drop table orders", "(select 1)",
     "explain query plan select * from orders",
 ])
-def test_check_readonly_allows(q):
-    check_readonly_sql(q)
+@pytest.mark.parametrize("dialect", ["sqlite", "postgres"])
+def test_check_readonly_allows(q, dialect):
+    check_readonly_sql(q, dialect)
+
+
+@pytest.mark.parametrize("dialect, q", [
+    ("sqlite", "select id as `drop` from orders"),
+    ("sqlite", "select 1 as [x;delete], 2 from orders"),
+    ("sqlite", "select $a$, 1 from orders"),
+    ("postgres", "select $$a; delete$$, $t$ ' ; drop $t$"),
+    ("postgres", "select 1 /* a /* b */ ; delete */"),
+    ("postgres", "select E'a\\'; delete'"),
+])
+def test_check_readonly_reads_each_dialect(dialect, q):
+    check_readonly_sql(q, dialect)
+
+
+@pytest.mark.parametrize("dialect, q", [
+    ("sqlite", "select $a$, 1; delete from orders; select $a$"),
+    ("sqlite", "select 1 as [x'] ; delete from orders; select [']"),
+    ("sqlite", "select $a('), 1; delete from orders --'"),
+    ("sqlite", "select 1 /* /* */ ; delete from orders"),
+    ("postgres", "select 1 as `; delete from orders; select `"),
+    ("postgres", "select a['x]'] ; delete from orders"),
+    ("postgres", "select 1 --x\r; delete from orders"),
+    ("postgres", "select 1 /* /* */ ' */ ; delete from orders --'"),
+    ("postgres", "select E'x'\n'\\' ' ; delete from orders --'"),
+])
+def test_check_readonly_is_not_fooled(dialect, q):
+    with pytest.raises(ToolError) as e:
+        check_readonly_sql(q, dialect)
+    assert e.value.code == "READONLY_VIOLATION"
+
+
+@pytest.mark.parametrize("q", [
+    "select $a$, 1; delete from orders; select $a$",
+    "select 1 as [x'] ; delete from orders; select [']",
+])
+async def test_db_query_refuses_text_hidden_from_another_dialect(sqlite_source, query, q):
+    assert (await error_of(query(q))).code == "READONLY_VIOLATION"
+
+
+@pytest.mark.parametrize("q", [
+    "select zeroblob(300000000)", "select length(zeroblob(2000000)), zeroblob(2000000)",
+    "select hex(zeroblob(600000))",
+])
+async def test_huge_value_is_refused(sqlite_source, query, q):
+    error = await error_of(query(q))
+    assert error.code == "INVALID_ARGUMENT" and "substr" in error.hint
+
+
+async def test_rows_are_read_only_up_to_the_budget(sqlite_source):
+    adapter = SqliteAdapter("erp", str(sqlite_source))
+    r = await adapter.query(
+        "with recursive n(i) as (select 1 union all select i+1 from n where i<1000) "
+        "select printf('%.*c', 100000, 'a') from n", 1000, 5, max_chars=250000)
+    assert len(r["rows"]) == 3 and r["truncated"]
+
+
+async def test_first_row_of_long_columns_fits_the_budget(sqlite_source, query, cfg):
+    cfg.budget.max_tokens = 200
+    r = await query("select " + ", ".join(["printf('%.*c', 5000, 'a')"] * 20) + ", 'id-7', 42")
+    [row] = r["rows"]
+    assert r["truncated"] and row[-2:] == ["id-7", 42] and all(row[:20])
+    assert len(json.dumps(r["rows"])) <= 400
+
+
+async def test_failing_cancel_keeps_the_cancellation(monkeypatch, caplog):
+    started, release = threading.Event(), threading.Event()
+
+    class Connection:
+        def execute(self, *args):
+            pass
+
+        commit = close = execute
+
+        def cancel(self):
+            release.set()
+            raise RuntimeError("S3CRET")
+
+    def work(conn):
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: Connection())
+    task = asyncio.create_task(PostgresAdapter("pg", "dsn")._run(work, 5))
+    await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "RuntimeError" in caplog.text and "S3CRET" not in caplog.text
 
 
 async def test_connection_is_read_only_without_the_statement_check(sqlite_source, tmp_path):
@@ -139,7 +231,7 @@ async def test_result_kept_within_budget(sqlite_source, query, cfg):
                     "where i<500) select i from n", max_rows=1000)
     assert r["truncated"] and 0 < len(r["rows"]) < 100
     r = await query("select printf('%.*c', 10000, 'a')")
-    assert r["truncated"] and len(r["rows"][0][0]) == 100
+    assert r["truncated"] and len(r["rows"][0][0]) == 94
 
 
 async def test_query_timeout(sqlite_source, query, cfg, ctx):
@@ -193,7 +285,7 @@ async def test_password_never_shown(cfg, ctx, call, monkeypatch, caplog, dsn):
 
 
 def test_database_name_must_fit_a_uri():
-    for name in ("a/b", "a#b", "", " x"):
+    for name in ("a/b", "a#b", "", " x", ".", "..", "..."):
         with pytest.raises(ValueError):
             DatabaseConfig(name=name, type="sqlite", dsn_env="X")
 
@@ -281,8 +373,6 @@ PG_DSN = os.environ.get("L3_TEST_PG_DSN")
 @pytest.fixture
 def pg_source(cfg, ctx, monkeypatch):
     """"erp" on the server of L3_TEST_PG_DSN, with a schema of its own that is dropped."""
-    import psycopg
-
     with psycopg.connect(PG_DSN, autocommit=True) as conn:
         conn.execute("drop schema if exists l3_test cascade; create schema l3_test;"
                      "create table l3_test.orders(id int primary key, name text not null);"
@@ -315,13 +405,23 @@ class TestPostgres:
                   "select nextval('l3_test.seq')"]:
             assert (await error_of(query(q))).code == "READONLY_VIOLATION", q
         adapter = ctx.db["erp"]
-        for q in ["delete from l3_test.orders", "explain analyze delete from l3_test.orders",
-                  "with x as (delete from l3_test.orders returning *) select * from x",
-                  "select 1; commit; delete from l3_test.orders",
-                  "show all; commit; delete from l3_test.orders",
-                  "set transaction read write"]:
-            await error_of(adapter.query(q, 10, 5))
+        for q, code in [
+            ("delete from l3_test.orders", "INVALID_ARGUMENT"),  # not a query: no cursor
+            ("explain analyze delete from l3_test.orders", "READONLY_VIOLATION"),
+            ("with x as (delete from l3_test.orders returning *) select * from x",
+             "INVALID_ARGUMENT"),
+            ("select 1; commit; delete from l3_test.orders", "INVALID_ARGUMENT"),
+            ("show all; commit; delete from l3_test.orders", "INVALID_ARGUMENT"),
+            ("set transaction read write", "INVALID_ARGUMENT"),
+        ]:
+            assert (await error_of(adapter.query(q, 10, 5))).code == code, q
         assert pg_source.execute("select count(*) from l3_test.orders").fetchone() == (2,)
+
+    async def test_rows_are_read_only_up_to_the_budget(self, pg_source, ctx):
+        r = await ctx.db["erp"].query(
+            "select repeat('a', 100000) from generate_series(1, 1000)", 1000, 5,
+            max_chars=250000)
+        assert len(r["rows"]) == 3 and r["truncated"]
 
     async def test_errors(self, pg_source, query, ctx):
         assert (await error_of(query("select nope"))).code == "INVALID_ARGUMENT"

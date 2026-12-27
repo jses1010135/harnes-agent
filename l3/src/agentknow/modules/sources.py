@@ -128,7 +128,7 @@ async def delete_node(ctx: Ctx, uri: str, parent: str | None) -> int:
 # --- code_add_repo and docs_add ---
 
 def _source_name(name: str) -> str:
-    if not _NAME.fullmatch(name) or name in (".", ".."):
+    if not _NAME.fullmatch(name) or not name.strip("."):
         raise ValueError("letters, digits, '_', '-' and '.' only")
     return name
 

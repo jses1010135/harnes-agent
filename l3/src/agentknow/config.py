@@ -56,8 +56,8 @@ class DatabaseConfig(_Section):
     @field_validator("name")
     @classmethod
     def _fits_a_uri(cls, value: str) -> str:
-        if not re.fullmatch(r"[\w.\-]+", value):
-            raise ValueError("database name: letters, digits, '_', '-' and '.' only")
+        if not re.fullmatch(r"[\w.\-]+", value) or not value.strip("."):
+            raise ValueError("database name: letters, digits, '_', '-' and '.' only, and not all dots")
         return value
 
     @field_validator("type")

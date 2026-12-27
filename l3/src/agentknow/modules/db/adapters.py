@@ -7,6 +7,7 @@ and a connection failure never passes on the driver's text, which may quote the 
 import asyncio
 import base64
 import datetime
+import json
 import logging
 import math
 import os
@@ -28,6 +29,10 @@ log = logging.getLogger(__name__)
 
 _PING_TIMEOUT = 5.0
 _INTROSPECT_TIMEOUT = 300.0  # well inside the 600 s after which L4 takes a job back
+_MAX_CHARS = 8000  # of a result, when the caller names no budget
+# SQLite refuses a longer string or blob: a few times the budget, but never so little that
+# an ordinary long text (or the schema itself) is refused.
+_SQLITE_MIN_LENGTH = 1_000_000
 
 
 class Column(TypedDict):
@@ -50,7 +55,8 @@ class DBAdapter(Protocol):
 
     async def introspect(self) -> list[TableInfo]: ...
 
-    async def query(self, q: str, max_rows: int, timeout: float) -> dict: ...
+    async def query(self, q: str, max_rows: int, timeout: float,
+                    max_chars: int = ...) -> dict: ...
 
 
 def _json_value(value):
@@ -70,10 +76,22 @@ def _json_value(value):
     return str(value)  # Decimal, UUID, timedelta and whatever else the driver gives
 
 
-def _result(description, rows: list, max_rows: int) -> dict:
-    return {"columns": [column[0] for column in description],
-            "rows": [[_json_value(value) for value in row] for row in rows[:max_rows]],
-            "truncated": len(rows) > max_rows}
+def _result(cursor, max_rows: int, max_chars: int, batch: int) -> dict:
+    """The rows, read a few at a time and no further than the one that passes max_chars,
+    so that a large result is never all in memory."""
+    rows: list[list] = []
+    size = 0
+    while len(rows) <= max_rows and size <= max_chars:
+        fetched = cursor.fetchmany(min(batch, max_rows + 1 - len(rows)))
+        if not fetched:
+            break
+        for row in fetched:
+            rows.append([_json_value(value) for value in row])
+            size += len(json.dumps(rows[-1], ensure_ascii=False))
+            if size > max_chars:
+                break
+    return {"columns": [column[0] for column in cursor.description], "rows": rows[:max_rows],
+            "truncated": len(rows) > max_rows or size > max_chars}
 
 
 def _unavailable(name: str, why: str = "cannot be reached") -> ToolError:
@@ -152,6 +170,9 @@ class SqliteAdapter(_Adapter):
         code = getattr(error, "sqlite_errorname", None) or ""
         if code == "SQLITE_INTERRUPT":
             return _timed_out()
+        if code == "SQLITE_TOOBIG":
+            return ToolError("INVALID_ARGUMENT", "a value is too large to return",
+                             "請用 substr() 只取需要的部分")
         if code.startswith(("SQLITE_AUTH", "SQLITE_READONLY")):
             return ToolError("READONLY_VIOLATION", "the database is read only")
         if code.startswith(_SQLITE_DOWN):
@@ -159,13 +180,15 @@ class SqliteAdapter(_Adapter):
             return _unavailable(self.name)
         return ToolError("INVALID_ARGUMENT", str(error))
 
-    async def query(self, q: str, max_rows: int, timeout: float) -> dict:
+    async def query(self, q: str, max_rows: int, timeout: float,
+                    max_chars: int = _MAX_CHARS) -> dict:
         def work(conn):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, max(4 * max_chars, _SQLITE_MIN_LENGTH))
             conn.set_authorizer(_authorize)
             cursor = conn.execute(q)  # sqlite3 refuses more than one statement
             if cursor.description is None:
                 raise ToolError("INVALID_ARGUMENT", "the statement returns no rows")
-            return _result(cursor.description, cursor.fetchmany(max_rows + 1), max_rows)
+            return _result(cursor, max_rows, max_chars, batch=1)
 
         return await self._run(work, timeout)
 
@@ -224,7 +247,11 @@ class PostgresAdapter(_Adapter):
         def cancel() -> None:
             stop.set()
             for conn in connections:
-                conn.cancel()
+                try:  # must not take the place of the caller's cancellation or timeout
+                    conn.cancel()
+                except Exception as error:
+                    log.warning("cannot cancel a query of database %s: %s",
+                                self.name, type(error).__name__)
 
         def run():
             try:
@@ -262,7 +289,8 @@ class PostgresAdapter(_Adapter):
             return _unavailable(self.name, "lost the connection")
         return ToolError("INVALID_ARGUMENT", error.diag.message_primary or str(error))
 
-    async def query(self, q: str, max_rows: int, timeout: float) -> dict:
+    async def query(self, q: str, max_rows: int, timeout: float,
+                    max_chars: int = _MAX_CHARS) -> dict:
         def work(conn):
             # Both ways use the extended protocol, which takes one statement only. A server
             # side cursor keeps a large result on the server, but takes only a query.
@@ -271,7 +299,7 @@ class PostgresAdapter(_Adapter):
                 cursor.execute(q, **({"prepare": True} if plain else {}))
                 if cursor.description is None:
                     raise ToolError("INVALID_ARGUMENT", "the statement returns no rows")
-                return _result(cursor.description, cursor.fetchmany(max_rows + 1), max_rows)
+                return _result(cursor, max_rows, max_chars, batch=10)
 
         return await self._run(work, timeout)
 
@@ -297,7 +325,8 @@ class _Unconfigured(_Adapter):
         self.dialect = dialect
         self._why = f"has no connection string: set {dsn_env}"
 
-    async def query(self, q: str, max_rows: int, timeout: float) -> dict:
+    async def query(self, q: str, max_rows: int, timeout: float,
+                    max_chars: int = _MAX_CHARS) -> dict:
         raise _unavailable(self.name, self._why)
 
     async def introspect(self) -> list[TableInfo]:

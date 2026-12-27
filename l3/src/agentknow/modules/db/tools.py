@@ -1,5 +1,6 @@
 """db_query, the check that a statement only reads (D11), and l2 of a table."""
 
+import json
 import re
 
 from pydantic import BaseModel, Field
@@ -11,16 +12,28 @@ from agentknow.app.registry import ToolRegistry, ToolSpec
 from agentknow.modules import generic
 
 # Comments and quoted text, whose content says nothing about what a statement does; then
-# words and, one at a time, everything else. An unterminated quote or comment runs to the end.
-_TOKEN = re.compile(r"""
-      (?P<skip> \s+ | --[^\n]* | /\*.*?(?:\*/|\Z) )
-    | (?P<quoted>
-          [eE]'(?:\\.|''|[^'\\])*(?:'|\Z)
-        | '[^']*(?:'|\Z) | "[^"]*(?:"|\Z) | `[^`]*(?:`|\Z)
-        | \$(?P<tag>(?:[^\W\d]\w*)?)\$.*?(?:\$(?P=tag)\$|\Z) )
-    | (?P<word> [^\W\d][\w$]* )
-    | (?P<other> . )
-""", re.VERBOSE | re.DOTALL)
+# words and, one at a time, everything else. The two dialects differ in what hides text, so
+# each has its own tokenizer. An unterminated quote or comment runs to the end.
+_QUOTES = r""" '[^']*(?:'|\Z) | "[^"]*(?:"|\Z) """
+_WORD_AND_OTHER = r"| (?P<word> [^\W\d][\w$]* ) | (?P<other> . )"
+_E_BODY = r"(?:\\.|''|[^'\\])*(?:'|\Z)"
+_TOKENS = {
+    # [name] and `name` are quoted. A parameter such as $a$ or $a(') is one token, so the
+    # quote in it opens nothing.
+    "sqlite": re.compile(
+        r"(?P<skip> \s+ | --[^\n]* | /\*.*?(?:\*/|\Z) )"
+        r"| (?P<quoted> " + _QUOTES + r" | `[^`]*(?:`|\Z) | \[[^\]]*(?:\]|\Z) )"
+        r"| (?P<parameter> [$@:\#] (?:[\w$]|[^\x00-\x7f]|::)+ (?:\([^\s)]*\))? )"
+        + _WORD_AND_OTHER, re.VERBOSE | re.DOTALL),
+    # A -- comment also ends at \r, block comments nest (see _tokens), and there are E''
+    # strings, continued on a later line or not, and dollar quotes.
+    "postgres": re.compile(
+        r"(?P<skip> \s+ | --[^\n\r]* | (?P<comment> /\* ) )"
+        r"| (?P<quoted> [eE]'" + _E_BODY + r"(?:\s*[\n\r]\s*'" + _E_BODY + r")* | "
+        + _QUOTES + r" | \$(?P<tag>(?:[^\W\d]\w*)?)\$.*?(?:\$(?P=tag)\$|\Z) )"
+        + _WORD_AND_OTHER, re.VERBOSE | re.DOTALL),
+}
+_COMMENT_MARK = re.compile(r"/\*|\*/")
 _READS = frozenset({"select", "with", "explain", "show"})
 # Refused wherever they stand unquoted: a WITH, an EXPLAIN ANALYZE or a SELECT INTO writes too.
 _WRITES = frozenset({
@@ -33,14 +46,33 @@ def _refuse(why: str) -> ToolError:
                      "只能執行一個 SELECT、WITH、EXPLAIN 或 SHOW 語句")
 
 
-def check_readonly_sql(q: str) -> None:
+def _comment_end(q: str, position: int) -> int:
+    """Where a block comment opened just before position ends, counting the ones inside."""
+    depth = 1
+    for mark in _COMMENT_MARK.finditer(q, position):
+        depth += 1 if mark.group() == "/*" else -1
+        if not depth:
+            return mark.end()
+    return len(q)
+
+
+def _tokens(q: str, dialect: str):
+    """(kind, text) of everything but blanks and comments."""
+    pattern = _TOKENS[dialect]
+    position = 0
+    while token := pattern.match(q, position):
+        position = token.end()
+        if token.lastgroup != "skip":
+            yield token.lastgroup, token.group()
+        elif token.groupdict().get("comment"):
+            position = _comment_end(q, position)
+
+
+def check_readonly_sql(q: str, dialect: str) -> None:
     """One statement, starting with a reading keyword and naming no writing one."""
     first = None
     ended = False
-    for token in _TOKEN.finditer(q):
-        kind, text = token.lastgroup, token.group()
-        if kind == "skip":
-            continue
+    for kind, text in _tokens(q, dialect):
         if text == ";":
             ended = first is not None
             continue
@@ -72,26 +104,40 @@ async def db_query(ctx: Ctx, params: DbQueryParams) -> dict:
     if adapter is None:
         raise ToolError("NOT_FOUND", f"no database: {params.source[:200]!r}",
                         "用 browse(\"db://\") 查看有哪些資料庫")
-    check_readonly_sql(params.query)
-    result = await adapter.query(params.query, params.max_rows, ctx.config.tool_timeout_seconds)
-    return _within_budget(result, ctx.config.budget.max_tokens)
+    check_readonly_sql(params.query, adapter.dialect)
+    max_tokens = ctx.config.budget.max_tokens
+    result = await adapter.query(params.query, params.max_rows, ctx.config.tool_timeout_seconds,
+                                 max_chars=max_tokens * 2)  # as estimate_tokens counts them
+    return _within_budget(result, max_tokens)
+
+
+def _cut_row(row: list, limit: int) -> tuple[list, bool]:
+    """(the row with its long values cut so that its JSON fits limit characters, whether
+    any was). Short values stay whole; the long ones share what room is left."""
+    if len(json.dumps([row], ensure_ascii=False)) <= limit:
+        return row, False
+    cells = [json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+             for v in row]
+    texts = sorted((i for i, v in enumerate(cells) if isinstance(v, str)),
+                   key=lambda i: len(cells[i]))
+    bare = ["" if isinstance(v, str) else v for v in cells]
+    room = limit - len(json.dumps([bare], ensure_ascii=False))
+    cut = False
+    for done, i in enumerate(texts):
+        share = max(room // (len(texts) - done), 0)
+        if len(cells[i]) > share:
+            cells[i], cut = cells[i][:share], True
+        room -= len(json.dumps(cells[i], ensure_ascii=False)) - 2
+    return cells, cut
 
 
 def _within_budget(result: dict, max_tokens: int) -> dict:
-    """Cut long texts to the budget, then leave out the rows that do not fit it."""
-    limit = max_tokens * 2  # characters, as estimate_tokens counts them
-    cut = False
-    rows = []
-    for row in result["rows"]:
-        cells = []
-        for value in row:
-            if isinstance(value, str) and len(value) > limit:
-                value, cut = value[:limit], True
-            cells.append(value)
-        rows.append(cells)
-    rows, dropped = fit_list(rows, max_tokens)
+    """Cut long values to the budget, then leave out the rows that do not fit it."""
+    cut_rows = [_cut_row(row, max_tokens * 2) for row in result["rows"]]
+    rows, dropped = fit_list([row for row, _ in cut_rows], max_tokens)
     return {"columns": result["columns"], "rows": rows,
-            "truncated": result["truncated"] or cut or dropped}
+            "truncated": result["truncated"] or dropped
+            or any(cut for _, cut in cut_rows[:len(rows)])}
 
 
 # --- l2 of a table ---
@@ -130,5 +176,7 @@ def register(registry: ToolRegistry) -> None:
     registry.register(ToolSpec(
         "db_query",
         "Run one read-only SELECT (or WITH, EXPLAIN, SHOW) on a configured database; find "
-        "tables with search or browse(\"db://\"). max_rows is at most 1000.",
+        "tables with search or browse(\"db://\"). max_rows is at most 1000; long results are cut. "
+        "Select only what you need: the size of a single PostgreSQL value is bounded only by "
+        "the server (its read-only account and limits).",
         DbQueryParams, db_query, frozenset({"agent"}), "db"))

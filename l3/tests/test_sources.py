@@ -57,7 +57,7 @@ async def test_docs_add_requires_exactly_one_source(call, args):
     assert await code_of(call("docs_add", collection="hr", **args)) == "INVALID_ARGUMENT"
 
 
-@pytest.mark.parametrize("name", ["", "a/b", "a#b", "..", " a"])
+@pytest.mark.parametrize("name", ["", "a/b", "a#b", ".", "..", "...", " a"])
 async def test_bad_source_names(call, folder, name):
     assert await code_of(call("docs_add", collection=name, path=folder)) == "INVALID_ARGUMENT"
     assert await code_of(call("code_add_repo", name=name, path=folder)) == "INVALID_ARGUMENT"
