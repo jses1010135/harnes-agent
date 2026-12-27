@@ -68,5 +68,7 @@ def mount(app: FastAPI, services) -> None:
 
     @app.get("/events")
     async def session_events() -> EventSourceResponse:
+        if not await services.store.available():
+            raise HTTPException(503, "the state store is unavailable")
         return EventSourceResponse(
             _stream(services.events.subscribe_sessions(), _session_updated), ping=PING_SECONDS)

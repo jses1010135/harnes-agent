@@ -150,7 +150,7 @@ async def test_reconnect_no_dup_no_gap(sse_client, hub_with_run):  # Review Focu
 async def test_events_published_during_replay_are_sent_once(
         store, hub, hub_with_run, monkeypatch, cache_size):  # Review Focus 1
     hub.cache_size = cache_size
-    await hub_with_run.emit(5)
+    await hub_with_run.commit(5)  # in the store only, so the replay has to read them
     real = store.events_read
 
     async def read_while_the_run_goes_on(*args, **kwargs):
@@ -322,3 +322,42 @@ async def test_store_failing_mid_stream_ends_it(sse_client, store, hub_with_run,
     async with asyncio.timeout(5), aconnect_sse(
             sse_client, "GET", f"/runs/{hub_with_run.run_id}/events") as es:
         assert [e async for e in es.aiter_sse()] == []
+
+
+async def test_cache_evicts_the_lowest_seq_whatever_the_publish_order(store):
+    hub = EventHub(store, cache_size=2)
+    run = await _make_run(store, hub)
+    [one], [two], [three] = [await run.commit() for _ in range(3)]
+    for ev in (three, one, two):
+        hub.publish(run.run_id, ev)
+    assert sorted(hub._caches[run.run_id]) == [2, 3]
+
+
+@pytest.mark.parametrize("after,expected", [(0, [1, 2, 3]), (3, [])])
+async def test_replay_covered_by_the_cache_reads_no_events(
+        store, hub, hub_with_run, monkeypatch, after, expected):
+    await hub_with_run.emit(3)
+    reads = []
+    real = store.events_read
+
+    async def counting(*args, **kwargs):
+        reads.append(args)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "events_read", counting)
+    async with asyncio.timeout(5), contextlib.aclosing(
+            hub.subscribe(hub_with_run.run_id, after)) as stream:
+        got = [(await anext(stream))["seq"] for _ in expected]
+        live = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0.05)  # the replay is over: it now waits for the live queue
+        await hub_with_run.emit(1)
+        got.append((await live)["seq"])
+    assert got == [*expected, 4] and reads == []
+
+
+async def test_global_events_store_down_503(sse_client, store, monkeypatch):
+    async def down():
+        return False
+
+    monkeypatch.setattr(store, "available", down)
+    assert (await sse_client.get("/events")).status_code == 503

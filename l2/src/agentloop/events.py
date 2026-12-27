@@ -72,6 +72,7 @@ class EventHub:
         self.cache_size = cache_size
         self._queue_size = queue_size
         self._caches: dict[str, dict[int, Event]] = {}
+        self._latest: dict[str, int] = {}  # the highest seq published of each log
         # Keyed by root run id; None holds the subscribers of the session stream.
         self._listeners: dict[str | None, set[_Listener]] = {}
 
@@ -85,7 +86,8 @@ class EventHub:
             cache = self._caches.setdefault(root_run_id, {})
             cache[ev["seq"]] = ev
             while len(cache) > self.cache_size:
-                del cache[next(iter(cache))]
+                del cache[min(cache)]  # not the first put: publishing can be out of order
+            self._latest[root_run_id] = max(ev["seq"], self._latest.get(root_run_id, 0))
         self._send(root_run_id, ev)
 
     def publish_session(self, summary: dict) -> None:
@@ -133,6 +135,9 @@ class EventHub:
                 seq += 1
                 yield cached
                 continue
+            latest = self._latest.get(root)
+            if latest is not None and seq >= latest:
+                return  # nothing published is left; a later commit arrives live
             page = await self._store.events_read(root, seq, _PAGE)
             if not page:
                 return

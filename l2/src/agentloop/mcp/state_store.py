@@ -17,7 +17,7 @@ from typing import Any, Protocol
 
 from fastmcp import Client
 from mcp import MCPError
-from mcp_types import INTERNAL_ERROR, REQUEST_TIMEOUT
+from mcp_types import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, REQUEST_TIMEOUT
 
 
 class StateError(Exception):
@@ -111,7 +111,10 @@ def _check_tags(value: Any) -> None:
 def _accept(value: Any) -> Any:
     """A copy of a value the caller wants stored; INVALID_ARGUMENT if L3 would refuse it."""
     value = _copy(value)
-    _check_tags(value)
+    try:
+        _check_tags(value)
+    except RecursionError:
+        raise _invalid("not JSON serialisable: nested too deeply") from None
     return value
 
 
@@ -438,6 +441,9 @@ _CONNECT_TIMEOUT = 5.0
 _PROBE_TIMEOUT = 5.0
 _MAX_REQUEST = 4 * 1024 * 1024  # L3 keeps the MCP SDK's limit on a request body
 _ENVELOPE = 1024  # room for the JSON-RPC around the arguments
+# The server's answer to this one request, over a connection that works. Every other failure
+# (a closed connection, an ended session, an HTTP error) says the connection may be broken.
+_REPLY_ERRORS = (INVALID_PARAMS, METHOD_NOT_FOUND)
 
 
 def _too_large(error: Exception, size: int) -> bool:
@@ -489,7 +495,8 @@ class L3StateStore:
     The connection is opened on first use. A call that fails in transport raises
     StateUnavailable and retires the connection: the next call opens another, while the calls
     still in flight finish on the old one. A retry is left to the caller. A timed-out call, a
-    request L3 refuses for its size and a tool's own error leave the connection in use.
+    request L3 refuses for its size, a JSON-RPC error reply and a tool's own error leave the
+    connection in use.
     """
 
     def __init__(self, url: str):
@@ -509,7 +516,12 @@ class L3StateStore:
                 raise StateUnavailable("the state store is closed")
             if self._current is None:
                 client = Client(self._url, init_timeout=_CONNECT_TIMEOUT)
-                await client.__aenter__()  # closed by _close, from whichever task
+                try:
+                    await client.__aenter__()  # closed by _close, from whichever task
+                except asyncio.CancelledError:  # nobody else would close it
+                    with contextlib.suppress(Exception):
+                        await client.close()
+                    raise
                 self._current = _Connection(client)
                 self._open.add(self._current)
             self._current.calls += 1
@@ -558,7 +570,8 @@ class L3StateStore:
                                  "checkpoint 太大") from error
             if isinstance(error, MCPError) and error.code == REQUEST_TIMEOUT:
                 raise StateUnavailable(f"{failed}: {error}", code="TIMEOUT") from error
-            self._retire(connection)
+            if not (isinstance(error, MCPError) and error.code in _REPLY_ERRORS):
+                self._retire(connection)
             raise StateUnavailable(f"{failed}: {error}") from error
         finally:
             await self._release(connection)

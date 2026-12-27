@@ -3,6 +3,8 @@
 import asyncio
 
 import pytest
+from mcp import MCPError
+from mcp_types import INVALID_PARAMS, METHOD_NOT_FOUND
 
 from agentloop.mcp.state_store import (
     InMemoryStateStore,
@@ -531,8 +533,9 @@ async def test_tag_objects_are_invalid(store, tagged):
 
 
 async def test_tag_keys_that_are_not_tags_are_stored(store):
-    data = {"$b64": 1}, {"$b64": "x", "other": 1}
-    await store.session_create({"x": list(data)})
+    data = [{"$b64": 1}, {"$b64": "x", "other": 1}]
+    sid = await store.session_create({"x": data})
+    assert (await store.session_get(sid))["meta"] == {"x": data}
 
 
 async def test_checkpoint_metadata_none_is_invalid(store):
@@ -541,3 +544,57 @@ async def test_checkpoint_metadata_none_is_invalid(store):
         await store.commit("c", rid, checkpoint=_checkpoint("1", metadata=None))
     assert caught.value.code == "INVALID_ARGUMENT"
     assert await store.checkpoint_get("t") is None
+
+
+@pytest.mark.parametrize("code", [INVALID_PARAMS, METHOD_NOT_FOUND])
+async def test_an_error_reply_keeps_the_connection(fake_server, code):
+    store = L3StateStore(fake_server.url)
+    try:
+        await store.session_create({})
+        client = store._client
+
+        async def refuse(*args, **kwargs):
+            raise MCPError(code=code, message="no")
+
+        real, client.call_tool = client.call_tool, refuse
+        with pytest.raises(StateError):
+            await store.session_list()
+        client.call_tool = real
+        assert store._client is client and client.is_connected()
+    finally:
+        await store.aclose()
+
+
+async def test_deeply_nested_value_is_invalid():
+    store = InMemoryStateStore()
+    deep: list = []
+    for _ in range(5000):  # JSON takes it; walking it for tags does not
+        deep = [deep]
+    with pytest.raises(StateError) as caught:
+        await store.session_create({"x": deep})
+    assert caught.value.code == "INVALID_ARGUMENT"
+
+
+async def test_cancelled_connect_closes_the_client(monkeypatch):
+    entering, closed = asyncio.Event(), []
+
+    class Stuck:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            entering.set()
+            await asyncio.sleep(60)
+
+        async def close(self):
+            closed.append(self)
+
+    monkeypatch.setattr("agentloop.mcp.state_store.Client", Stuck)
+    store = L3StateStore("http://127.0.0.1:1/state-mcp")
+    call = asyncio.create_task(store.session_list())
+    await entering.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert len(closed) == 1 and store._client is None
+    await store.aclose()

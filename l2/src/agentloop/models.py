@@ -47,7 +47,7 @@ EVENT_TYPES = frozenset({
 
 class Event(TypedDict):
     seq: int | None  # None for a transient event, which is never stored
-    run_id: str
+    run_id: str | None  # None for session.updated of a session without runs
     type: str
     ts: str
     data: dict[str, Any]
