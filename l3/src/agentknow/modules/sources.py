@@ -92,6 +92,13 @@ async def enqueue(ctx: Ctx, module: str, kind: str, payload: dict, key: str) -> 
         module, kind, payload, priority=_PRIORITY, dedupe_key=f"{kind}:{key}")
 
 
+def tombstone(uri: str, module: str) -> list[tuple]:
+    """The calls, as (method, args), that blank an item and detach it from the tree, for one
+    that cannot be deleted by prefix. Its kind "removed" tells readers it is gone."""
+    item = {"uri": uri, "module": module, "kind": "removed", "parent_uri": "removed://"}
+    return [("upsert_item", (item,)), ("replace_chunks", (uri, []))]
+
+
 async def delete_node(ctx: Ctx, uri: str, parent: str | None) -> int:
     """Delete an item and all under it; returns how many items went.
 
@@ -106,9 +113,8 @@ async def delete_node(ctx: Ctx, uri: str, parent: str | None) -> int:
     # URIs sharing a prefix sort together, so a sibling would come right after this one.
     after = (await ctx.storage.list_children(parent, limit=1, cursor=uri))["items"]
     if after and after[0]["uri"].startswith(uri):
-        await ctx.storage.upsert_item(
-            {"uri": uri, "module": item["module"], "kind": "removed", "parent_uri": "removed://"})
-        await ctx.storage.replace_chunks(uri, [])
+        for method, args in tombstone(uri, item["module"]):
+            await getattr(ctx.storage, method)(*args)
         try:
             await ctx.storage.read_content(uri, length=0)
         except StorageNotFoundError:

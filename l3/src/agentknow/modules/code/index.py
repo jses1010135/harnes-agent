@@ -53,18 +53,13 @@ async def _tree(ctx: Ctx, top: str) -> tuple[dict[str, str | None], dict[str, tu
     files: dict[str, tuple[str, str]] = {}
     todo = [top]
     while todo:
-        parent, cursor = todo.pop(), None
-        while True:
-            page = await ctx.storage.list_children(parent, limit=500, cursor=cursor)
-            for item in page["items"]:
-                if item["kind"] == "directory":
-                    folders[item["uri"]] = parent
-                    todo.append(item["uri"])
-                elif item["kind"] == "file" and item["file_id"]:
-                    files[item["file_id"]] = (item["uri"], parent)
-            cursor = page["next_cursor"]
-            if cursor is None:
-                break
+        parent = todo.pop()
+        async for item in indexing.children(ctx, parent):
+            if item["kind"] == "directory":
+                folders[item["uri"]] = parent
+                todo.append(item["uri"])
+            elif item["kind"] == "file" and item["file_id"]:
+                files[item["file_id"]] = (item["uri"], parent)
     return folders, files
 
 
@@ -123,9 +118,14 @@ async def handle_index_repo(ctx: Ctx, payload: dict) -> None:
                for path in changes["added"]]
     changed += [entry["file_id"] for entry in changes["modified"]]
     changed += [f["file_id"] for f in await ctx.storage.list_files(repo, status="pending")]
-    ours = await _code_files(ctx, repo)
+    registered = {f["file_id"]: f["file_path"] for f in await ctx.storage.list_files(repo)
+                  if f["category"] == "code"}
     for file_id in dict.fromkeys(changed):
-        if file_id in ours:
+        if (path := registered.get(file_id)) is None:
+            continue
+        if language(source, Path(path).relative_to(root).as_posix()) is None:
+            await indexing.mark_unsupported(ctx, file_id, path)
+        else:
             await _enqueue_file(ctx, file_id)
 
 
@@ -192,6 +192,10 @@ def _bindings(parsed: ParsedFile, resolver: _Resolver) -> dict[str, tuple[str, s
             found[local] = (sub, None)  # from package import module
         elif (path := resolver.module(module)) is not None:
             found[local] = (path, name)
+        if name is None and "." in local:  # `import a.b` binds the name a too
+            package = local.partition(".")[0]
+            if (path := resolver.module(package)) is not None:
+                found.setdefault(package, (path, None))
     return found
 
 
@@ -245,16 +249,10 @@ async def _indexed_symbols(ctx: Ctx, uri: str) -> list[str]:
     """The symbols under a file item now; only classes have symbols under them."""
     found, todo = [], [uri]
     while todo:
-        parent, cursor = todo.pop(), None
-        while True:
-            page = await ctx.storage.list_children(parent, limit=500, cursor=cursor)
-            for item in page["items"]:
-                found.append(item["uri"])
-                if item["kind"] == "class":
-                    todo.append(item["uri"])
-            cursor = page["next_cursor"]
-            if cursor is None:
-                break
+        async for item in indexing.children(ctx, todo.pop()):
+            found.append(item["uri"])
+            if item["kind"] == "class":
+                todo.append(item["uri"])
     return found
 
 
@@ -268,10 +266,7 @@ def _stale_calls(stale: list[str], live: set[str]) -> list[indexing.Group]:
         if any(uri.startswith(prefix) for prefix in deleted):
             continue
         if any(other.startswith(uri) for other in live):
-            groups.append((0, [
-                ("upsert_item", ({"uri": uri, "module": "code", "kind": "removed",
-                                  "parent_uri": "removed://"},)),
-                ("replace_chunks", (uri, []))]))
+            groups.append((0, sources.tombstone(uri, "code")))
         else:
             groups.append((0, [("delete_items", (uri,))]))
             deleted.append(uri)
@@ -351,7 +346,7 @@ async def handle_index_file(ctx: Ctx, payload: dict) -> None:
     source, root, relative = located
     lang = language(source, relative)
     if lang is None:
-        await ctx.storage.update_file_status(file_id, "unsupported")
+        await indexing.mark_unsupported(ctx, file_id, info["file_path"])
         return
     try:
         data = await ctx.storage.read_file(file_id)
@@ -386,14 +381,18 @@ async def handle_index_file(ctx: Ctx, payload: dict) -> None:
         return sum(8 * len(c["text"]) + 6 * ctx.embedder.dim for c in chunks)
 
     doc = parsed["doc"]
-    groups: list[indexing.Group] = [(size(own[None]), [
-        ("upsert_item", ({
-            "uri": uri, "module": "code", "kind": "file", "parent_uri": parent,
-            "title": PurePosixPath(relative).name,
-            "l0": doc.split("\n")[0] if doc else PurePosixPath(relative).name,
-            "l1": "\n".join(s["signature"] for s in symbols), "file_id": file_id,
-            "content_hash": content_hash, "metadata": {"language": lang}},)),
-        ("replace_chunks", (uri, own[None]))])]
+    file_item = {
+        "uri": uri, "module": "code", "kind": "file", "parent_uri": parent,
+        "title": PurePosixPath(relative).name,
+        "l0": doc.split("\n")[0] if doc else PurePosixPath(relative).name,
+        "l1": "\n".join(s["signature"] for s in symbols), "file_id": file_id,
+        "metadata": {"language": lang}}
+    groups: list[indexing.Group] = []
+    previous = await ctx.storage.get_item(uri)
+    if previous is None or previous["kind"] == "removed":
+        # A new file is in the tree before its symbols are, so that a job that fails half
+        # way leaves nothing that the next scan cannot find. No hash: there is no AST yet.
+        groups.append((0, [("upsert_item", (file_item,))]))
     for symbol in symbols:
         item = _symbol_item(uri, file_id, lang, symbol)
         groups.append((size(own[symbol["qualname"]]) + 8 * len(symbol["doc"] or ""), [
@@ -414,9 +413,11 @@ async def handle_index_file(ctx: Ctx, payload: dict) -> None:
                       ("add_edges", (file_edges,))]
     else:
         edge_calls = [("replace_edges_from", (uri, file_edges + symbol_edges))]
-    # Last, in one batch: the edges, the AST and the status.
-    groups.append((_EDGE_BYTES * (len(file_edges) + len(symbol_edges))
+    # Last, in one batch: the file item with its hash, the edges, the AST and the status.
+    groups.append((size(own[None]) + _EDGE_BYTES * (len(file_edges) + len(symbol_edges))
                    + _NODE_BYTES * parsed["node_count"], [
+        ("upsert_item", ({**file_item, "content_hash": content_hash},)),
+        ("replace_chunks", (uri, own[None])),
         *edge_calls,
         ("save_ast", (file_id, lang, content_hash, parsed["ast"]),
          {"has_errors": parsed["has_errors"], "node_count": parsed["node_count"]}),

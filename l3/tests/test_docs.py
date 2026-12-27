@@ -280,3 +280,17 @@ async def test_config_folder_is_indexed(ctx, call, cfg_with_config_docs, run_job
     (cfg_with_config_docs.docs[0].path / "a.md").write_text("# alpha", encoding="utf-8")
     await refresh(ctx, call, run_jobs, "doc://configured")
     assert await uris(call, "alpha") == ["doc://configured/a.md#s1"]
+
+
+async def test_a_changed_unsupported_document_is_not_queued_again(ctx, call, tmp_path, run_jobs):
+    d = tmp_path / "hr"
+    await add_folder(ctx, call, run_jobs, d, {"a.md": "# A\nx\n", "b.docx": "one"})
+    (d / "b.docx").write_text("two, longer", encoding="utf-8")
+    for _ in range(2):
+        await call("index_refresh", uri_prefix="doc://hr")
+        job = await ctx.storage.claim_job("t")
+        await index.handle_index_docs(ctx, job["payload"])
+        await ctx.storage.complete_job(job["id"])
+        assert await ctx.storage.claim_job("t") is None
+    statuses = {f["file_name"]: f["index_status"] for f in await ctx.storage.list_files("hr")}
+    assert statuses == {"a.md": "indexed", "b.docx": "unsupported"}

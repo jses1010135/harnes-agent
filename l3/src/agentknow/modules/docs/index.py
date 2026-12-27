@@ -29,13 +29,8 @@ async def _documents(ctx: Ctx, collection: str) -> set[str]:
 
 async def _items_by_file(ctx: Ctx, parent: str) -> dict[str, str]:
     """file_id -> uri of the collection's documents."""
-    found, cursor = {}, None
-    while True:
-        page = await ctx.storage.list_children(parent, limit=500, cursor=cursor)
-        found |= {item["file_id"]: item["uri"] for item in page["items"] if item["file_id"]}
-        cursor = page["next_cursor"]
-        if cursor is None:
-            return found
+    return {item["file_id"]: item["uri"]
+            async for item in indexing.children(ctx, parent) if item["file_id"]}
 
 
 async def handle_index_docs(ctx: Ctx, payload: dict) -> None:
@@ -67,10 +62,15 @@ async def handle_index_docs(ctx: Ctx, payload: dict) -> None:
                for path in changes["added"]]
     changed += [entry["file_id"] for entry in changes["modified"]]
     changed += [f["file_id"] for f in await ctx.storage.list_files(collection, status="pending")]
-    ours = await _documents(ctx, collection)
+    registered = {f["file_id"]: f["file_path"] for f in await ctx.storage.list_files(collection)
+                  if f["category"] == "doc"}
     for file_id in dict.fromkeys(changed):
-        if file_id in ours:
+        if (path := registered.get(file_id)) is None:
+            continue
+        if PurePosixPath(path).suffix.lower() in SUPPORTED:
             await _enqueue_doc(ctx, file_id)
+        else:
+            await indexing.mark_unsupported(ctx, file_id, path)
 
 
 async def _locate(ctx: Ctx, info: dict) -> tuple[str, str] | None:
@@ -91,13 +91,7 @@ async def _locate(ctx: Ctx, info: dict) -> tuple[str, str] | None:
 
 
 async def _sections_under(ctx: Ctx, uri: str) -> list[str]:
-    found, cursor = [], None
-    while True:
-        page = await ctx.storage.list_children(uri, limit=500, cursor=cursor)
-        found += [item["uri"] for item in page["items"]]
-        cursor = page["next_cursor"]
-        if cursor is None:
-            return found
+    return [item["uri"] async for item in indexing.children(ctx, uri)]
 
 
 def _l0(name: str, sections: list[Section]) -> str:
@@ -124,7 +118,7 @@ async def handle_index_doc(ctx: Ctx, payload: dict) -> None:
     collection, relative = located
     name = PurePosixPath(relative).name
     if PurePosixPath(name).suffix.lower() not in SUPPORTED:
-        await ctx.storage.update_file_status(file_id, "unsupported")
+        await indexing.mark_unsupported(ctx, file_id, info["file_path"])
         return
     data = await ctx.storage.read_file(file_id)
     content_hash = hashlib.sha256(data).hexdigest()

@@ -155,7 +155,7 @@ async def test_reindexing_keeps_a_sibling_files_edges(ctx, repo_factory, run_job
     (repo / "a.py").write_bytes(b"def three():\n    pass\n")
     await refresh(ctx, call, run_jobs, "code://r")
     assert await neighbors(ctx, "code://r/a.py.py", "contains") == {"code://r/a.py.py#two"}
-    assert await neighbors(ctx, "code://r/a.py", "contains") >= {"code://r/a.py#three"}
+    assert await neighbors(ctx, "code://r/a.py", "contains") == {"code://r/a.py#three"}
 
 
 async def test_a_removed_symbol_leaves_its_prefix_sibling(ctx, repo_factory, run_jobs, call):
@@ -256,3 +256,63 @@ async def test_a_missing_folder_keeps_the_index(ctx, repo_factory, run_jobs, cal
         await run_jobs(ctx)
     assert e.value.code == "NOT_FOUND"
     assert await ctx.storage.get_item("code://r/a.py#f") is not None
+
+
+async def test_the_file_items_hash_always_matches_the_stored_ast(ctx, repo_factory, run_jobs, call,
+                                                               monkeypatch):
+    many = "".join(f"def f{n}():\n    pass\n" for n in range(300))
+    repo = repo_factory({"many.py": many.encode()})
+    await add(ctx, call, run_jobs, repo, name="r")
+    old = await ctx.storage.get_item("code://r/many.py")
+    (repo / "many.py").write_bytes((many + "def extra():\n    pass\n").encode())
+    await call("index_refresh", uri_prefix="code://r")
+    real, sent = ctx.storage.batch, []
+
+    def failing():
+        sent.append(1)
+        if len(sent) == 3:  # index_repo's, then the file's first; this is its last
+            raise RuntimeError("L4 went away")
+        return real()
+
+    monkeypatch.setattr(ctx.storage, "batch", failing)
+    with pytest.raises(RuntimeError):
+        await run_jobs(ctx)
+    item = await ctx.storage.get_item("code://r/many.py")
+    assert item["content_hash"] == old["content_hash"]
+    assert (await ctx.storage.get_ast(item["file_id"]))["content_hash"] == item["content_hash"]
+
+
+async def test_a_changed_unsupported_file_is_not_queued_again(ctx, repo_factory, run_jobs, call):
+    repo = repo_factory({"a.py": b"x = 1\n", "README.md": b"one"})
+    await add(ctx, call, run_jobs, repo, name="r")
+    (repo / "README.md").write_bytes(b"two, longer")
+    for _ in range(2):
+        await call("index_refresh", uri_prefix="code://r")
+        job = await ctx.storage.claim_job("t")
+        await index.handle_index_repo(ctx, job["payload"])
+        await ctx.storage.complete_job(job["id"])
+        assert await ctx.storage.claim_job("t") is None
+    paths = [str(repo / "a.py"), str(repo / "README.md")]
+    assert (await ctx.storage.detect_changes("r", paths))["modified"] == []
+    statuses = {f["file_name"]: f["index_status"] for f in await ctx.storage.list_files("r")}
+    assert statuses == {"a.py": "indexed", "README.md": "unsupported"}
+
+
+async def test_import_of_a_submodule_binds_the_package_name(ctx, repo_factory, run_jobs, call):
+    repo = repo_factory({
+        "a/__init__.py": b"def x():\n    pass\n", "a/b.py": b"def y():\n    pass\n",
+        "use.py": b"import a.b\ndef f():\n    a.x()\n    a.b.y()\n"})
+    await add(ctx, call, run_jobs, repo, name="r")
+    assert await neighbors(ctx, "code://r/use.py#f", "calls") == {
+        "code://r/a/__init__.py#x", "code://r/a/b.py#y"}
+
+
+async def test_a_link_out_of_the_repo_is_not_indexed(ctx, repo_factory, run_jobs, call, tmp_path):
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "secret.py").write_bytes(b"def secret():\n    pass\n")
+    repo = repo_factory({"a.py": b"x = 1\n"})
+    (repo / "link.py").symlink_to(tmp_path / "outside" / "secret.py")
+    (repo / "linked").symlink_to(tmp_path / "outside", target_is_directory=True)
+    await add(ctx, call, run_jobs, repo, name="r")
+    assert [f["file_name"] for f in await ctx.storage.list_files("r")] == ["a.py"]
+    assert await children(ctx, "code://r") == ["code://r/a.py"]

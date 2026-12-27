@@ -1,8 +1,11 @@
 """What the index jobs of the docs and code modules share: walking a source's folder,
+listing an item's children,
 embedding chunk texts, and writing to L4 in batches it accepts."""
 
+import hashlib
 import logging
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 from agentknow.app.pipeline import Ctx
@@ -44,6 +47,29 @@ def source_root(ctx: Ctx, source: dict) -> Path:
     if not root.is_dir():
         raise FileNotFoundError(f"no such folder: {root}")
     return root
+
+
+async def children(ctx: Ctx, uri: str) -> AsyncIterator[dict]:
+    """The items directly under uri, in uri order, read a page at a time."""
+    cursor = None
+    while True:
+        page = await ctx.storage.list_children(uri, limit=500, cursor=cursor)
+        for item in page["items"]:
+            yield item
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return
+
+
+async def mark_unsupported(ctx: Ctx, file_id: str, path: str) -> None:
+    """Record that no parser takes the file, with the hash it has now, so that
+    detect_changes reports it again only when it changes again."""
+    try:
+        with open(path, "rb") as file:
+            content_hash = hashlib.file_digest(file, "sha256").hexdigest()
+    except FileNotFoundError:  # the next scan unregisters it
+        return
+    await ctx.storage.update_file_status(file_id, "unsupported", content_hash)
 
 
 async def embed_texts(ctx: Ctx, texts: list[str]) -> list[list[float]]:
