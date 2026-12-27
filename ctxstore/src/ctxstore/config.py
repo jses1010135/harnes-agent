@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # YAML section -> {key inside the section: StorageConfig field}
 _SECTIONS = {
@@ -24,17 +24,17 @@ class StorageConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     host: str = "127.0.0.1"
-    port: int = 8650
+    port: int = Field(8650, ge=1, le=65535)  # not 0: the Host check needs the real port
     root: Path
-    embedding_dim: int = 1024
-    queue_max: int = 1000
-    pool_size: int = 4
-    call_timeout_seconds: float = 10
-    backup_timeout_seconds: float = 300
-    batch_max_ops: int = 500
-    max_body_mb: int = 32
-    requeue_stale_seconds: int = 600
-    requeue_interval_seconds: int = 60
+    embedding_dim: int = Field(1024, ge=1)
+    queue_max: int = Field(1000, ge=1)
+    pool_size: int = Field(4, ge=1)
+    call_timeout_seconds: float = Field(10, gt=0, allow_inf_nan=False)
+    backup_timeout_seconds: float = Field(300, gt=0, allow_inf_nan=False)
+    batch_max_ops: int = Field(500, ge=1)
+    max_body_mb: int = Field(32, gt=0)
+    requeue_stale_seconds: int = Field(600, gt=0)
+    requeue_interval_seconds: int = Field(60, gt=0)
     dictionary: Path | None = None  # jieba dictionary; None means jieba's own
 
     @field_validator("host")

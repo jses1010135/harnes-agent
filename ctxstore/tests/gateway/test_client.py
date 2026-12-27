@@ -393,11 +393,13 @@ def test_version_is_checked_before_the_first_call(health):
     c = StorageClient(embedding_dim=4)
     c._http.close()
     c._http = httpx.Client(transport=httpx.MockTransport(respond), base_url=c.base_url)
-    for _ in range(2):
-        with pytest.raises(StorageVersionError):
-            c.job_stats()
-    assert calls == ["/v1/health", "/v1/health"]
-    c.close()
+    try:
+        for _ in range(2):
+            with pytest.raises(StorageVersionError):
+                c.job_stats()
+        assert calls == ["/v1/health", "/v1/health"]
+    finally:
+        c.close()
 
 
 def test_a_failed_version_check_is_tried_again_next_time():
@@ -416,10 +418,12 @@ def test_a_failed_version_check_is_tried_again_next_time():
     c = StorageClient()
     c._http.close()
     c._http = httpx.Client(transport=httpx.MockTransport(respond), base_url=c.base_url)
-    for _ in range(3):
-        c.job_stats()
-    assert paths.count("/v1/health") == 2
-    c.close()
+    try:
+        for _ in range(3):
+            c.job_stats()
+        assert paths.count("/v1/health") == 2
+    finally:
+        c.close()
 
 
 # --- V1: timeouts ---

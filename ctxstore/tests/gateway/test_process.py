@@ -190,16 +190,99 @@ def test_a_port_in_use_is_an_init_failure_not_a_held_lock(tmp_path):
 
 @pytest.mark.parametrize("extra", [
     "nonsense: 1\n", "embedding_dim: many\n", ": [\n",
-    "tokenizer: {dictionary: missing.txt}\nembedding_dim: 4\n"])
+    "tokenizer: {dictionary: missing.txt}\nembedding_dim: 4\n",
+    "listen: {port: 70000}\n", "listen: {port: 0}\n",
+    "readers: {pool_size: 0}\n", "writer: {queue_max: 0}\n",
+    "call_timeout_seconds: .inf\n", "call_timeout_seconds: .nan\n", "call_timeout_seconds: 0\n",
+    "backup_timeout_seconds: .inf\n", "backup_timeout_seconds: -1\n",
+    "jobs: {requeue_interval_seconds: 0}\n", "jobs: {requeue_stale_seconds: 0}\n",
+    "batch_max_ops: 0\n", "max_body_mb: 0\n", "embedding_dim: 0\n"])
 def test_a_bad_config_is_an_init_failure(tmp_path, extra):
     result = run_main(tmp_path, extra=extra)
-    assert result.returncode == 4
+    assert result.returncode == 4, result.stderr
     assert result.stderr.strip() and "Traceback" not in result.stderr
 
 
 def test_a_missing_config_is_an_init_failure(tmp_path, capsys):
     assert entry.main(["--config", str(tmp_path / "none.yaml")]) == 4
     assert "none.yaml" in capsys.readouterr().err
+
+
+def lock_is_free(root) -> bool:
+    with FileLock(root / ".gateway.lock", timeout=0):
+        return True
+
+
+@pytest.fixture
+def closed_managers(monkeypatch):
+    """The managers main() has closed."""
+    closed = []
+    close = entry.StorageManager.close
+
+    def recording(manager):
+        closed.append(manager)
+        close(manager)
+
+    monkeypatch.setattr(entry.StorageManager, "close", recording)
+    return closed
+
+
+def logged_tracebacks(caplog):
+    return [str(r.exc_info[1]) for r in caplog.records if r.exc_info]
+
+
+def test_an_unexpected_error_before_serving_is_an_init_failure(
+        tmp_path, monkeypatch, caplog, closed_managers):
+    config, _ = write_config(tmp_path)
+
+    def start(executor):
+        raise RuntimeError("no threads")
+
+    monkeypatch.setattr(entry.Executor, "start", start)
+    assert entry.main(["--config", str(config)]) == 4
+    assert logged_tracebacks(caplog) == ["no threads"]
+    assert len(closed_managers) == 1 and lock_is_free(tmp_path)
+
+
+def test_an_unexpected_error_while_serving_is_a_runtime_failure(
+        tmp_path, monkeypatch, caplog, closed_managers):
+    config, _ = write_config(tmp_path)
+    executors = []
+
+    async def serve(server, executor):
+        executors.append(executor)
+        server.started = True
+        raise RuntimeError("boom while serving")
+
+    monkeypatch.setattr(entry, "_serve", serve)
+    assert entry.main(["--config", str(config)]) == 1
+    assert logged_tracebacks(caplog) == ["boom while serving"]
+    assert not executors[0]._running
+    assert len(closed_managers) == 1 and lock_is_free(tmp_path)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_a_signal_while_opening_the_storage_stops_cleanly(
+        tmp_path, monkeypatch, caplog, closed_managers, sig):
+    config, _ = write_config(tmp_path)
+
+    def unhandled(signum, frame):
+        raise RuntimeError("main() had not taken over the signal")
+
+    class Interrupted(entry.StorageManager):
+        def __init__(self, *args, **kwargs):
+            signal.raise_signal(sig)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(entry, "StorageManager", Interrupted)
+    previous = signal.signal(sig, unhandled)
+    try:
+        assert entry.main(["--config", str(config)]) == 0
+        assert signal.getsignal(sig) is unhandled  # put back
+    finally:
+        signal.signal(sig, previous)
+    assert not logged_tracebacks(caplog)
+    assert len(closed_managers) == 1 and lock_is_free(tmp_path)
 
 
 # --- running and stopping ---

@@ -30,9 +30,10 @@ Only one process may use a storage directory (the gateway or a `LocalStorageClie
 | Exit code | Meaning |
 |---|---|
 | 0 | stopped by a signal |
+| 1 | failed while running (the traceback is logged) |
 | 2 | `listen.host` is not a loopback address (also: bad command line) |
 | 3 | the storage directory is in use |
-| 4 | could not start: bad config, database or dictionary, or the port is taken |
+| 4 | could not start: bad config (including out-of-range values), database or dictionary, or the port is taken |
 
 ## macOS
 

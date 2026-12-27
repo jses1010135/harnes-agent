@@ -1,7 +1,8 @@
 """The L4 Storage Gateway process: python -m ctxstore [--config storage.yaml].
 
-Exit codes: 0 stopped by SIGINT/SIGTERM, 2 listen.host is not loopback, 3 the storage
-directory is in use, 4 it could not start (bad config, database, port in use, ...).
+Exit codes: 0 stopped by SIGINT/SIGTERM, 1 failed while running, 2 listen.host is not
+loopback, 3 the storage directory is in use, 4 it could not start (bad config, database,
+port in use, ...).
 """
 
 import argparse
@@ -16,11 +17,13 @@ from filelock import FileLock, Timeout
 from pydantic import ValidationError
 
 from ctxstore.config import StorageConfig, load_config
+from ctxstore.errors import StorageInitError
 from ctxstore.executor import Executor
 from ctxstore.http import create_app
 from ctxstore.manager import StorageManager
 from ctxstore.registry import MethodRegistry
 
+EXIT_RUNTIME_FAILED = 1
 EXIT_NOT_LOOPBACK = 2
 EXIT_IN_USE = 3
 EXIT_INIT_FAILED = 4
@@ -28,6 +31,25 @@ EXIT_INIT_FAILED = 4
 _SIGNALS = [signal.SIGINT, signal.SIGTERM]
 if hasattr(signal, "SIGBREAK"):  # Windows
     _SIGNALS.append(signal.SIGBREAK)
+
+log = logging.getLogger("ctxstore")
+
+
+class _StopSignal:
+    """The handler for SIGINT and SIGTERM, from before the storage is opened.
+
+    It never interrupts what is running: a server that exists, or is made later, is told to
+    exit.
+    """
+
+    def __init__(self):
+        self.received = False
+        self.server: uvicorn.Server | None = None
+
+    def __call__(self, signum, frame) -> None:
+        self.received = True
+        if self.server is not None:
+            self.server.should_exit = True
 
 
 class _LogFormat(logging.Formatter):
@@ -60,45 +82,57 @@ async def _serve(server: uvicorn.Server, executor: Executor) -> None:
         await asyncio.to_thread(executor.stop)
 
 
-def _run(config: StorageConfig, manager: StorageManager) -> int:
-    executor = Executor(
-        manager,
-        MethodRegistry.from_manager(),
-        queue_max=config.queue_max,
-        pool_size=config.pool_size,
-        timeout=config.call_timeout_seconds,
-        requeue_stale_seconds=config.requeue_stale_seconds,
-        requeue_interval_seconds=config.requeue_interval_seconds,
-    )
-    executor.start()
+def _run(config: StorageConfig, stop: _StopSignal) -> int:
+    """Open the storage and serve it, with the lock held."""
+    server = None
     try:
-        # uvicorn makes the socket from host and port, so asyncio sets TCP_NODELAY on it.
-        server = uvicorn.Server(uvicorn.Config(
-            create_app(executor, config),
-            host=config.host,
-            port=config.port,
-            log_config=None,
-            access_log=False,  # create_app logs every request
-            lifespan="off",
-            ws="none",
-            # A client that stalls mid-request must not keep the process up for ever.
-            timeout_graceful_shutdown=int(config.call_timeout_seconds) + 5,
-        ))
-
-        def stop(signum, frame):
-            server.should_exit = True
-
-        # uvicorn handles the signals while serving, then raises them again for the handlers
-        # it found. With the default ones the process would die before cleaning up.
-        previous = {sig: signal.signal(sig, stop) for sig in _SIGNALS}
+        manager = StorageManager(
+            config.root,
+            embedding_dim=config.embedding_dim,
+            dictionary=config.dictionary,
+            backup_timeout_seconds=config.backup_timeout_seconds,
+        )
         try:
-            asyncio.run(_serve(server, executor))
+            executor = Executor(
+                manager,
+                MethodRegistry.from_manager(),
+                queue_max=config.queue_max,
+                pool_size=config.pool_size,
+                timeout=config.call_timeout_seconds,
+                requeue_stale_seconds=config.requeue_stale_seconds,
+                requeue_interval_seconds=config.requeue_interval_seconds,
+            )
+            try:
+                executor.start()
+                # uvicorn makes the socket from host and port, so asyncio sets TCP_NODELAY.
+                server = uvicorn.Server(uvicorn.Config(
+                    create_app(executor, config),
+                    host=config.host,
+                    port=config.port,
+                    log_config=None,
+                    access_log=False,  # create_app logs every request
+                    lifespan="off",
+                    ws="none",
+                    # A client that stalls mid-request must not keep the process up for ever.
+                    timeout_graceful_shutdown=int(config.call_timeout_seconds) + 5,
+                ))
+                stop.server = server
+                if stop.received:
+                    return 0
+                asyncio.run(_serve(server, executor))
+            finally:
+                executor.stop()  # does nothing if _serve has stopped it
         finally:
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
-    finally:
-        executor.stop()  # does nothing if _serve has stopped it
-    if not server.started:
+            manager.close()
+    except StorageInitError as error:  # says what is wrong; a traceback would add nothing
+        return _fail(EXIT_INIT_FAILED, f"cannot open the storage: {error}")
+    except Exception:
+        if server is not None and server.started:
+            log.exception("the gateway failed")
+            return EXIT_RUNTIME_FAILED
+        log.exception("cannot start the gateway")
+        return EXIT_INIT_FAILED
+    if not server.started and not stop.received:
         return _fail(EXIT_INIT_FAILED, f"cannot listen on {config.host}:{config.port}")
     return 0
 
@@ -127,21 +161,15 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         return _fail(EXIT_INIT_FAILED, f"cannot lock {config.root}: {error}")
 
+    # uvicorn handles the signals while serving, then raises them again for the handlers it
+    # found. With the default ones the process would die before cleaning up.
+    stop = _StopSignal()
+    previous = {sig: signal.signal(sig, stop) for sig in _SIGNALS}
     try:
-        try:
-            manager = StorageManager(
-                config.root,
-                embedding_dim=config.embedding_dim,
-                dictionary=config.dictionary,
-                backup_timeout_seconds=config.backup_timeout_seconds,
-            )
-        except Exception as error:
-            return _fail(EXIT_INIT_FAILED, f"cannot open the storage: {error}")
-        try:
-            return _run(config, manager)
-        finally:
-            manager.close()
+        return _run(config, stop)
     finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
         lock.release()
 
 
