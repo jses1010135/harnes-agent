@@ -6,7 +6,7 @@ import pytest
 
 from agentloop.loop.react import TRUNCATED_CALL, sendable
 from agentloop.mcp.state_store import StateError, StateUnavailable
-from agentloop.runs.manager import _Run
+from agentloop.runs.run import Run as _Run
 from conftest import (
     all_events, run_to_end, start_run, status, wait_run_events, wait_status, wait_until)
 
