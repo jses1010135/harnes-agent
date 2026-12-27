@@ -3,6 +3,7 @@
 import json
 
 from ctxstore.errors import StorageNotFoundError
+from ctxstore.manager.messages import to_json
 from ctxstore.manager.search import delete_chunks
 from ctxstore.registry import method
 
@@ -39,8 +40,8 @@ class IndexMixin:
             raise ValueError("metadata must be an object")
         values = {key: item.get(key) for key in _COLUMNS}
         if values["span"] is not None:
-            values["span"] = json.dumps(values["span"], ensure_ascii=False, allow_nan=False)
-        values["metadata"] = json.dumps(values["metadata"] or {}, ensure_ascii=False, allow_nan=False)
+            values["span"] = to_json(values["span"])
+        values["metadata"] = to_json(values["metadata"] or {})
         updates = ", ".join(f"{key} = excluded.{key}" for key in _COLUMNS[1:])
         with self._write() as conn:
             conn.execute(

@@ -6,6 +6,7 @@ import sqlite3
 import struct
 
 from ctxstore.errors import StorageNotFoundError
+from ctxstore.manager.messages import to_json
 from ctxstore.registry import method
 from ctxstore.tokenize import fts_query, tokenize
 
@@ -77,7 +78,7 @@ class SearchMixin:
             rows.append((
                 chunk["text"],
                 self._tokenize(chunk["text"]),
-                None if span is None else json.dumps(span, ensure_ascii=False, allow_nan=False),
+                None if span is None else to_json(span),
                 None if chunk["embedding"] is None else self._pack_vector(chunk["embedding"]),
             ))
         with self._write() as conn:

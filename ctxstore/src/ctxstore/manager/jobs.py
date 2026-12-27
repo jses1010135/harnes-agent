@@ -4,6 +4,7 @@ import json
 import sqlite3
 
 from ctxstore.errors import StorageNotFoundError
+from ctxstore.manager.messages import to_json
 from ctxstore.registry import method
 from ctxstore.timeutil import days_ago_iso, now_iso, seconds_from_now_iso
 
@@ -37,7 +38,7 @@ class JobsMixin:
         """Returns None if a queued or running job already has this dedupe_key."""
         if not isinstance(payload, dict):
             raise ValueError("payload must be an object")
-        text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        text = to_json(payload)
         with self._write() as conn:
             rows = conn.execute(
                 "INSERT INTO jobs(module, kind, payload, priority, dedupe_key)"
@@ -57,7 +58,7 @@ class JobsMixin:
             params = [worker_id, now, now]
             if kinds is not None:
                 where += " AND kind IN (SELECT value FROM json_each(?))"
-                params.append(json.dumps(kinds))
+                params.append(to_json(kinds))
             # fetchall, so that the statement is finished before COMMIT.
             rows = conn.execute(
                 "UPDATE jobs SET status = 'running', claimed_by = ?, attempts = attempts + 1,"

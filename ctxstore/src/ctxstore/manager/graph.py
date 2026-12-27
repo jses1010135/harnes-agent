@@ -3,6 +3,7 @@
 import json
 from typing import Literal
 
+from ctxstore.manager.messages import to_json
 from ctxstore.registry import method
 
 _REQUIRED = ("src_uri", "dst_uri", "rel")
@@ -33,7 +34,7 @@ def _edge_row(edge: dict) -> tuple:
     metadata = edge.get("metadata")
     if metadata is not None and not isinstance(metadata, dict):
         raise ValueError("edge metadata must be an object")
-    text = json.dumps(metadata or {}, ensure_ascii=False, allow_nan=False)
+    text = to_json(metadata or {})
     return (*(edge[key] for key in _REQUIRED), text)
 
 

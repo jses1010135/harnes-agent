@@ -1,8 +1,14 @@
+from decimal import Decimal
+from fractions import Fraction
 import pytest
 
 from ctxstore.errors import StorageNotFoundError
 from ctxstore.timeutil import days_ago_iso
 from helpers import backdate
+
+
+class Float(float):
+    """A float subclass, like numpy.float64."""
 
 
 def test_invalidate_hides_fact(store):
@@ -218,3 +224,15 @@ def test_unserialisable_message_values(store):
             store.save_message("s1", "user", "x", metadata=metadata)
     with pytest.raises(ValueError):
         store.list_messages("session:s1", metadata_filter={"n": 10**400})
+
+
+@pytest.mark.parametrize("confidence", [Fraction(1, 2), Float(0.5)])
+def test_confidence_accepts_any_real(store, confidence):
+    store.save_fact({"scope": "s", "statement": "t", "confidence": confidence})
+    assert store.get_facts("s")[0]["confidence"] == 0.5
+
+
+@pytest.mark.parametrize("confidence", [True, Fraction(3, 2), Float("nan"), Decimal("0.5"), 1j])
+def test_confidence_rejects_non_reals_and_out_of_range(store, confidence):
+    with pytest.raises(ValueError):
+        store.save_fact({"scope": "s", "statement": "t", "confidence": confidence})

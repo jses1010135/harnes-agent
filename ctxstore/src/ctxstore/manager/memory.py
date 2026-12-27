@@ -1,6 +1,7 @@
 """Memory: facts with a validity period, and the retention of messages."""
 
 import json
+import numbers
 import re
 import uuid
 
@@ -31,7 +32,10 @@ def _check_fact(fact: dict) -> None:
         raise ValueError("fact valid_from must be a string")
     confidence = fact.get("confidence")
     # The range comparison also refuses NaN and infinity.
-    if confidence is not None and not (type(confidence) in (int, float) and 0 <= confidence <= 1):
+    if confidence is not None and not (
+        isinstance(confidence, numbers.Real) and not isinstance(confidence, bool)
+        and 0 <= confidence <= 1
+    ):
         raise ValueError("fact confidence must be a number between 0 and 1")
 
 
@@ -57,12 +61,15 @@ class MemoryMixin:
         entities, sources = (
             to_json(fact.get(key) or []) for key in ("entities", "source_message_ids")
         )
+        confidence = fact.get("confidence")
+        if confidence is not None:
+            confidence = float(confidence)  # sqlite3 cannot bind every Real
         with self._write() as conn:
             conn.execute(
                 "INSERT INTO memory_facts(uri, scope, statement, entities, valid_from,"
                 " source_message_ids, confidence) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (uri, scope, statement, entities, fact.get("valid_from") or now_iso(), sources,
-                 fact.get("confidence")),
+                 confidence),
             )
             self.upsert_item({"uri": uri, "module": "memory", "kind": "fact", "l0": statement})
             self.replace_chunks(uri, [{"text": statement, "embedding": fact.get("embedding")}])

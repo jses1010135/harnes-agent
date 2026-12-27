@@ -7,6 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from ctxstore.manager.messages import to_json
 from ctxstore.registry import method
 
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
@@ -37,11 +38,12 @@ class JsonStoreMixin:
     @method("idempotent", batchable=False)
     def save_json(self, name: str, data: dict | list) -> str:
         path = self._json_path(name)
+        text = to_json(data)
         # A unique temp file in the same directory, then an atomic swap.
         fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
-                json.dump(data, file, ensure_ascii=False, allow_nan=False)
+                file.write(text)
             os.chmod(tmp, 0o666 & ~_UMASK)  # mkstemp creates it 0600
             _replace(tmp, path)
         except BaseException:
