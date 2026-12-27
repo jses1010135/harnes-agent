@@ -10,6 +10,11 @@ From the repository root, in a virtual environment (Python 3.11+):
 pip install -e ctxstore-client -e "ctxstore[test]"
 ```
 
+Install `ctxstore-client` first, or in the same command as above. `ctxstore` depends on
+it by name, and it is not on PyPI: installing `ctxstore` alone makes pip look for
+`ctxstore-client` there and fail (or install someone else's package, should one ever be
+published under that name).
+
 ## Run
 
 From `ctxstore/`:
@@ -34,6 +39,17 @@ Only one process may use a storage directory (the gateway or a `LocalStorageClie
 | 2 | `listen.host` is not a loopback address (also: bad command line) |
 | 3 | the storage directory is in use |
 | 4 | could not start: bad config (including out-of-range values), database or dictionary, or the port is taken |
+
+## Client timeouts
+
+`StorageClient` and `AsyncStorageClient` wait 15 s for an answer by default. Keep this
+above the server's `call_timeout_seconds` (10 s by default), so that the server's TIMEOUT
+("the write may still complete") arrives first. With a shorter client timeout the client
+gives up first, and may send an idempotent call again while the first one is still
+running. If you raise `call_timeout_seconds`, raise the client's too:
+`StorageClient(timeout=40)`. Both clients can be used as context managers
+(`with StorageClient() as client:` / `async with AsyncStorageClient() as client:`),
+which close them on exit.
 
 ## Schema migrations
 

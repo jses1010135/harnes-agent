@@ -7,7 +7,7 @@ name = "ctxstore-client"
 version = "0.1.0"
 description = "Client for the L4 Storage Gateway"
 requires-python = ">=3.11"
-dependencies = ["httpx", "pydantic>=2"]
+dependencies = ["httpx"]
 
 [project.optional-dependencies]
 test = ["pytest", "pytest-asyncio"]
