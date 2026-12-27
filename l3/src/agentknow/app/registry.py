@@ -10,7 +10,8 @@ if TYPE_CHECKING:
     from agentknow.app.pipeline import Ctx
 
 PROFILES = frozenset({"agent", "state", "admin_only"})
-MODULES = frozenset({"code", "docs", "db", "memory", "state"})
+# "core" is the generic tools' module: it has no switch in server.yaml, so it is always on.
+MODULES = frozenset({"code", "docs", "db", "memory", "state", "core"})
 # Endpoint -> the profile whose tools it shows; None shows every tool.
 ENDPOINTS = {"mcp": "agent", "state-mcp": "state", "admin-mcp": None}
 

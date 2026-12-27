@@ -36,11 +36,39 @@ class _PipelineTool(Tool):
             ) from None
 
 
+# Where a JSON schema holds further schemas.
+_SCHEMA_MAPS = ("properties", "$defs")  # name -> schema
+_SCHEMA_PARTS = ("items", "additionalProperties", "anyOf", "oneOf", "allOf", "prefixItems")
+
+
+def _prune(schema, *, model: bool = False):
+    """The schema without what pydantic adds by itself: every `title`, and a model's
+    `description`, which is its docstring (model=True)."""
+    if isinstance(schema, list):
+        return [_prune(part) for part in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {}
+    for key, value in schema.items():
+        if key == "title" or (model and key == "description"):
+            continue
+        if key in _SCHEMA_MAPS:
+            # The keys here are names, so a field called "title" is safe.
+            value = {name: _prune(part, model=key == "$defs") for name, part in value.items()}
+        elif key in _SCHEMA_PARTS:
+            value = _prune(value)
+        out[key] = value
+    return out
+
+
 def _tool(spec: ToolSpec, registry: ToolRegistry, make_ctx: CtxFactory) -> Tool:
     return _PipelineTool(
         name=spec.name,
         description=spec.description,
-        parameters={**spec.params.model_json_schema(), "additionalProperties": False},
+        parameters={
+            **_prune(spec.params.model_json_schema(), model=True),
+            "additionalProperties": False,
+        },
         call=partial(run_tool, registry, make_ctx, spec.name),
     )
 
@@ -64,8 +92,10 @@ def build_app(registry: ToolRegistry, make_ctx: CtxFactory) -> Starlette:
                 await stack.enter_async_context(sub.lifespan(sub))
             yield
 
-    return Starlette(
+    app = Starlette(
         routes=[route for sub in apps for route in sub.routes],
         middleware=apps[0].user_middleware,  # the same for all three
         lifespan=lifespan,
     )
+    app.state.transport_type = "streamable-http"  # read by fastmcp's request middleware
+    return app

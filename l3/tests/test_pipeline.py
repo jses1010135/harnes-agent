@@ -194,7 +194,7 @@ async def test_concurrent_calls_have_their_own_request_ids(make_ctx):
     assert len({r["ctx"] for r in results}) == 3
 
 
-@pytest.mark.parametrize("module", ["code", "docs", "db", "memory", "state"])
+@pytest.mark.parametrize("module", ["code", "docs", "db", "memory", "state", "core"])
 def test_register_knowledge_modules(module):
     ToolRegistry().register(spec("echo", echo, EchoParams, module=module))
 

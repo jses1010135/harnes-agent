@@ -3,7 +3,8 @@ import json
 import httpx
 import pytest
 from fastmcp import Client
-from pydantic import BaseModel
+from fastmcp.server.dependencies import get_context
+from pydantic import BaseModel, Field
 
 from agentknow.app.errors import ToolError
 from agentknow.app.registry import ToolRegistry, ToolSpec
@@ -145,3 +146,53 @@ async def test_foreign_host_or_origin_is_refused(l3_server_with_three_tools, hea
             response = await http.post(
                 l3_server_with_three_tools.url(ep), json={}, headers=headers)
             assert response.status_code == status
+
+
+class Inner(BaseModel):
+    """docstring that must not reach the schema"""
+
+    title: str = Field(description="a field called title")
+
+
+class TitledParams(BaseModel):
+    """docstring that must not reach the schema"""
+
+    title: str = "t"
+    inner: Inner | None = Field(None, description="nested")
+    inners: list[Inner] = []
+
+
+def schema_titles(node, path=()):
+    """Paths of the pydantic-made `title` keywords; a property *named* title is not one."""
+    if isinstance(node, list):
+        for i, item in enumerate(node):
+            yield from schema_titles(item, (*path, i))
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key == "title" and path[-1:] != ("properties",):
+                yield path
+            yield from schema_titles(value, (*path, key))
+
+
+async def test_input_schema_has_no_titles_or_docstrings(l3_server):
+    registry = ToolRegistry()
+    registry.register(spec("t", a, TitledParams, "agent"))
+    async with Client(l3_server(registry).url("mcp")) as c:
+        [t] = await c.list_tools()
+    schema = t.input_schema
+    assert list(schema_titles(schema)) == []
+    assert set(schema["properties"]) == {"title", "inner", "inners"}
+    assert schema["properties"]["inner"]["description"] == "nested"
+    assert "docstring" not in json.dumps(schema)
+    assert schema["$defs"]["Inner"]["properties"]["title"] == {
+        "type": "string", "description": "a field called title"}
+
+
+async def test_app_names_its_transport(l3_server):
+    async def transport(ctx, params):
+        return {"transport": get_context().transport}
+
+    registry = ToolRegistry()
+    registry.register(spec("t", transport, NoParams, "agent"))
+    result = await call(l3_server(registry), "mcp", "t", {})
+    assert result.structured_content == {"transport": "streamable-http"}

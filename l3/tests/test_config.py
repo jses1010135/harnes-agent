@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from agentknow.config import ServerConfig, load_config
 
@@ -80,3 +81,9 @@ def test_bad_config_refused(tmp_path, text):
 def test_example_config_loads():
     config = load_config(Path(__file__).parents[1] / "server.yaml")
     assert config.port == 8600
+
+
+def test_core_module_is_always_on():
+    assert ServerConfig().modules.enabled("core")
+    with pytest.raises(ValidationError):
+        ServerConfig(modules={"core": False})
