@@ -34,7 +34,10 @@ class AdminMixin:
         dest = Path(dest_path).resolve()
         if backups not in dest.parents or dest.is_dir():
             raise ValueError(f"backup destination must be a file under {backups}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except (FileExistsError, NotADirectoryError):
+            raise ValueError(f"backup destination is under a file: {dest}") from None
         try:
             with closing(sqlite3.connect(dest)) as target:
                 self._conn().backup(target)

@@ -52,3 +52,10 @@ def test_health_reports_the_injected_queue_depth(store):
 def test_backup_is_not_exposed_over_http_or_batch(store):
     spec = store.backup.__storage_method__
     assert (spec.kind, spec.batchable, spec.http) == ("write", False, False)
+
+
+@pytest.mark.parametrize("parts", [("file", "b.db"), ("file", "deeper", "b.db")])
+def test_backup_under_a_file_is_rejected(store, parts):                  # T4
+    (store.root / "backups" / "file").write_text("x")
+    with pytest.raises(ValueError):
+        store.backup(str(store.root.joinpath("backups", *parts)))
