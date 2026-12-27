@@ -116,6 +116,8 @@ class AnthropicLLM:
         self, request: dict, on_delta: OnDelta | None, wants_json: bool
     ) -> LLMResponse:
         final = None
+        # Each tool_use block's input as sent, by block index: the SDK repairs bad JSON.
+        inputs: dict[int, str] = {}
         try:
             manager = self._client.beta.messages.stream(**request)
             stream = await manager.__aenter__()
@@ -134,11 +136,18 @@ class AnthropicLLM:
                     raise _Discard("the model's tool input was not JSON") from None
                 except Exception as error:
                     raise self._error(error) from None
+                _collect_input(inputs, event)
                 if on_delta is not None and event.type in ("text", "thinking"):
                     await on_delta(
                         event.type, event.text if event.type == "text" else event.thinking)
         finally:
             await manager.__aexit__(None, None, None)
+        if final.stop_reason == "tool_use":  # the only case in which tools are run
+            try:
+                for text in filter(None, inputs.values()):
+                    json.loads(text)
+            except ValueError:
+                raise _Discard("the model's tool input was not JSON") from None
         return _response(final, wants_json)
 
     def _error(self, error: Exception) -> LLMError:
@@ -155,13 +164,26 @@ class AnthropicLLM:
         return LLMError(text[:_MAX_ERROR])
 
 
+def _collect_input(inputs: dict[int, str], event: Any) -> None:
+    if event.type == "content_block_start" and event.content_block.type == "tool_use":
+        inputs[event.index] = ""
+    elif event.type == "content_block_delta" and event.delta.type == "input_json_delta":
+        if event.index in inputs:
+            inputs[event.index] += event.delta.partial_json
+    elif event.type == "content_block_stop" and event.incomplete:
+        inputs.pop(event.index, None)  # the SDK drops the block from the content too
+
+
 def _response(final: Any, wants_json: bool) -> LLMResponse:
+    if final.stop_reason is None:  # no message_delta: the content is only part of it
+        raise LLMError("the response stream ended early")
     if final.stop_reason == "refusal":
         details = final.stop_details
         raise LLMRefusal(None if details is None else details.model_dump(exclude_none=True))
     if final.stop_reason == "schema_enforcement_failed":
         raise _Discard("the output did not match the schema")
-    content = [block.model_dump(exclude_none=True) for block in final.content]
+    # by_alias: the API's own names ("from" of a fallback block, not the SDK's from_).
+    content = [block.model_dump(exclude_none=True, by_alias=True) for block in final.content]
     response = LLMResponse(
         content=content,
         stop_reason=final.stop_reason,

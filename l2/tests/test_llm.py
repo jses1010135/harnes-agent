@@ -197,7 +197,7 @@ async def test_deltas_content_and_compaction(sdk, llm):
     ]
     sdk.replies = [{"final": _message(content), "events": [
         SimpleNamespace(type="thinking", thinking="t"),
-        SimpleNamespace(type="content_block_delta"),
+        SimpleNamespace(type="message_start"),
         SimpleNamespace(type="text", text="a"),
         SimpleNamespace(type="text", text="b")]}]
     deltas, on_delta = _collector()
@@ -286,6 +286,105 @@ async def test_sdk_errors_become_llm_errors_without_secrets(sdk, llm, error, say
     assert says in str(caught.value) and "sk-test-secret" not in str(caught.value)
     assert caught.value.__suppress_context__  # a traceback does not show the original either
     assert len(sdk.calls) == 1  # the SDK has done its own retries
+
+
+# -- the real SDK over a mock transport
+
+def _start(index, **block):
+    return {"type": "content_block_start", "index": index, "content_block": block}
+
+
+def _delta(index, type, **fields):
+    return {"type": "content_block_delta", "index": index, "delta": {"type": type, **fields}}
+
+
+def _stop(index):
+    return {"type": "content_block_stop", "index": index}
+
+
+def _sse(*blocks, stop_reason="end_turn"):
+    """One response's events. Without a stop_reason the stream just ends, cut off."""
+    events = [{"type": "message_start", "message": {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6",
+        "content": [], "stop_reason": None, "usage": {"input_tokens": 7, "output_tokens": 1}}},
+        *blocks]
+    if stop_reason is not None:
+        events += [{"type": "message_delta", "delta": {"stop_reason": stop_reason},
+                    "usage": {"output_tokens": 9}}, {"type": "message_stop"}]
+    return events
+
+
+def _text(index, text):
+    return [_start(index, type="text", text=""), _delta(index, "text_delta", text=text),
+            _stop(index)]
+
+
+def _tool_call(partial_json):
+    return _sse(_start(0, type="tool_use", id="toolu_1", name="l3__search", input={}),
+                *[_delta(0, "input_json_delta", partial_json=part) for part in partial_json],
+                _stop(0), stop_reason="tool_use")
+
+
+@pytest.fixture
+async def wire():
+    """An AnthropicLLM whose HTTP is wire.replies, one per request; wire.sent keeps bodies."""
+    fake = SimpleNamespace(sent=[], replies=[])
+
+    def handle(request):
+        fake.sent.append(json.loads(request.content))
+        body = "".join(
+            f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in fake.replies.pop(0))
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    fake.llm = AnthropicLLM(L2Config().llm, client=AsyncAnthropic(
+        api_key="k", base_url="http://anthropic.test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))))
+    yield fake
+    await fake.llm.aclose()
+
+
+async def test_a_fallback_block_goes_back_with_from(wire):
+    models = {"from": {"model": "claude-opus-5-6"}, "to": {"model": "claude-opus-5-5"}}
+    wire.replies = [
+        _sse(_start(0, type="fallback", **models,
+                    trigger={"type": "refusal", "category": "cyber"}), _stop(0),
+             *_text(1, "ok")),
+        _sse(*_text(0, "more")),
+    ]
+    history = [{"role": "user", "content": "hi"}]
+    first = await _complete(wire.llm, messages=history)
+    history += [{"role": "assistant", "content": first["content"]},
+                {"role": "user", "content": "go on"}]
+    await _complete(wire.llm, messages=history)
+    for block in (first["content"][0], wire.sent[1]["messages"][1]["content"][0]):
+        assert block["from"] == models["from"] and "from_" not in block
+
+
+BAD_INPUT = {"cut off": ['{"path":"a",', '"content":"xx'], "trailing junk": ['{"a":1} junk']}
+
+
+@pytest.mark.parametrize("parts", BAD_INPUT.values(), ids=BAD_INPUT.keys())
+async def test_tool_input_that_is_not_json_is_not_repaired(wire, parts):
+    wire.replies = [_tool_call(parts), _tool_call(['{"a"', ':1}'])]
+    r = await _complete(wire.llm, tools=[TOOL])
+    assert r["content"][0]["input"] == {"a": 1} and len(wire.sent) == 2
+    wire.replies = [_tool_call(parts)] * 3
+    with pytest.raises(LLMError, match="not JSON"):
+        await _complete(wire.llm, tools=[TOOL])
+    assert len(wire.sent) == 5
+
+
+async def test_a_tool_call_without_input_is_fine(wire):
+    wire.replies = [_tool_call([""])]
+    assert (await _complete(wire.llm, tools=[TOOL]))["content"][0]["input"] == {}
+
+
+async def test_a_stream_cut_off_before_its_stop_reason_is_an_error(wire):
+    wire.replies = [_sse(_start(0, type="text", text=""),
+                         _delta(0, "text_delta", text="half"), stop_reason=None)]
+    with pytest.raises(LLMError, match="ended early"):
+        await _complete(wire.llm)
+    assert len(wire.sent) == 1
 
 
 # -- tool input
