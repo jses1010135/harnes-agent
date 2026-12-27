@@ -8,6 +8,7 @@ from fastmcp import Client
 
 from agentloop.config import L2Config, McpServerConfig
 from agentloop.mcp.tool_gateway import ToolCallError, ToolGateway
+from fake_mcp_server import WIDE
 from fake_state_mcp import free_port
 
 
@@ -51,7 +52,9 @@ async def test_hidden_tools_not_listed(gateway):
     names = _names(gateway.tools())
     assert "l3__search" in names and "l3__memory_write" not in names
     assert "l3__memory_list" not in names and "l3__state_commit" not in names
-    assert "ext__memory_write" in names  # ext's config hides nothing
+    # ext is an alias of L3 under another name: L3's hidden set holds there too.
+    assert not {"ext__memory_write", "ext__memory_list", "ext__state_commit"} & names
+    assert "ext__search" in names
 
 
 async def test_tool_info_keeps_the_servers_schema(fake_mcp, gateway):
@@ -93,7 +96,8 @@ async def test_names_the_model_api_would_refuse_are_left_out(fake_mcp, make_gate
     """One such name would fail every request that lists it."""
     cfg = McpServerConfig(url=fake_mcp.url)
     gateway = await make_gateway({"a.b": cfg, "s" * 58: cfg})
-    assert _names(gateway.tools()) == {f"{'s' * 58}__boom", f"{'s' * 58}__huge"}
+    assert _names(gateway.tools()) == {f"{'s' * 58}__boom", f"{'s' * 58}__huge",
+                                       f"{'s' * 58}__wide"}
 
 
 # -- approval (D10)
@@ -105,7 +109,7 @@ async def test_approval_rules(gateway):
     assert not gateway.needs_approval("l3__code_edit", {"dry_run": True})
     assert not gateway.needs_approval("l3__search", {})
     assert gateway.needs_approval("ext__anything", {})                # 不受信任的 server
-    assert not gateway.needs_approval("ext__code_edit", {"dry_run": True})
+    assert gateway.needs_approval("ext__code_edit", {"dry_run": True})
 
 
 async def test_dry_run_exempts_only_a_tool_that_has_one(gateway):
@@ -116,6 +120,25 @@ async def test_subagents_get_no_tool_that_may_need_approval(gateway):
     names = _names(gateway.tools(for_subagent=True))
     assert "l3__search" in names and "l3__code_edit" not in names
     assert not any(name.startswith("ext__") for name in names)
+
+
+async def test_code_edit_needs_approval_on_every_server(fake_mcp, make_gateway):
+    cfg = McpServerConfig(url=fake_mcp.url, trusted=True)
+    gateway = await make_gateway({"code": cfg})
+    assert gateway.needs_approval("code__code_edit", {"dry_run": False})
+    assert not gateway.needs_approval("code__code_edit", {"dry_run": True})  # trusted
+    assert _info(gateway, "code__code_edit")["approval"] == "unless_dry_run"
+    assert not gateway.needs_approval("code__search", {})
+    assert not {"code__memory_write", "code__state_commit"} & _names(gateway.tools())
+    r = await gateway.call("code__memory_write", {"scope": "s", "content": "c"})
+    assert r["is_error"] and fake_mcp.calls("memory_write") == []
+
+
+async def test_no_other_tool_is_exempted_by_dry_run(fake_mcp, make_gateway):
+    gateway = await make_gateway({"l3": McpServerConfig(
+        url=fake_mcp.url, trusted=True, approval_required_tools=["purge"])})
+    assert _info(gateway, "l3__purge")["approval"] == "always"
+    assert gateway.needs_approval("l3__purge", {"dry_run": True})
 
 
 # -- calls
@@ -146,6 +169,18 @@ async def test_huge_result_truncated_in_gateway(gateway):
     r = await gateway.call("l3__huge", {})
     assert len(r["text"]) <= 20100 and "已截斷" in r["text"]
     assert r["text"] == "x" * 20000 + "…（已截斷，共 2000000 字元）"
+
+
+async def test_truncation_counts_characters_not_bytes(gateway):
+    r = await gateway.call("l3__wide", {})
+    full = WIDE
+    assert r["text"] == full[:20000] + f"…（已截斷，共 {len(full)} 字元）"
+    r["text"].encode("utf-8")  # no character was cut in half
+
+
+async def test_a_huge_error_message_is_capped(gateway):
+    r = await gateway.call("l3__boom", {"size": 50000})
+    assert len(r["error"]["message"]) == 20000 and len(r["text"]) <= 20100
 
 
 async def test_call_raw_returns_the_whole_result(fake_mcp, gateway):
@@ -208,3 +243,55 @@ async def test_a_timeout_is_an_error_result_and_is_not_retried(fake_mcp, make_ga
     r = await gateway.call("l3__search", {})
     assert r["is_error"] and r["error"]["code"] == "TIMEOUT"
     assert calls == 1 and gateway.status()["l3"] is True
+
+
+# -- a server that was down is listed again
+
+async def test_a_server_down_at_connect_is_discovered_later(fake_mcp, make_gateway):
+    await fake_mcp.stop()
+    gateway = await make_gateway(_servers(fake_mcp.url), retry_interval=0)
+    assert gateway.status() == {"l3": False, "ext": False} and gateway.tools() == []
+    r = await gateway.call("l3__search", {})
+    assert r["error"]["code"] == "SOURCE_UNAVAILABLE"
+    await fake_mcp.start()
+    await gateway.refresh()
+    assert gateway.status() == {"l3": True, "ext": True}
+    assert {"l3__search", "ext__search"} <= _names(gateway.tools())
+
+
+async def test_tools_starts_a_rediscovery(fake_mcp, make_gateway):
+    await fake_mcp.stop()
+    gateway = await make_gateway(_servers(fake_mcp.url), retry_interval=0)
+    await fake_mcp.start()
+    async with asyncio.timeout(5):
+        while "l3__search" not in _names(gateway.tools()):
+            await asyncio.sleep(0.02)
+    assert gateway.status()["l3"] is True
+
+
+async def test_a_call_discovers_its_server_first(fake_mcp, make_gateway):
+    await fake_mcp.stop()
+    gateway = await make_gateway(_servers(fake_mcp.url), retry_interval=0)
+    await fake_mcp.start()
+    results = await asyncio.gather(*(gateway.call("l3__search", {}) for _ in range(3)))
+    assert [r["is_error"] for r in results] == [False] * 3
+    assert gateway.status() == {"l3": True, "ext": False}  # only the server named
+
+
+async def test_rediscovery_is_rate_limited(fake_mcp, make_gateway):
+    await fake_mcp.stop()
+    gateway = await make_gateway(_servers(fake_mcp.url))  # at most once per 10 s
+    await fake_mcp.start()
+    await gateway.refresh()
+    assert gateway.tools() == []
+    assert (await gateway.call("l3__search", {}))["error"]["code"] == "SOURCE_UNAVAILABLE"
+    assert gateway.status()["l3"] is False and fake_mcp.calls("search") == []
+
+
+async def test_a_failed_rediscovery_keeps_the_known_tools(fake_mcp, make_gateway):
+    gateway = await make_gateway(_servers(fake_mcp.url), retry_interval=0)
+    await fake_mcp.stop()
+    assert (await gateway.call("l3__search", {}))["is_error"]
+    await gateway.refresh()
+    assert "l3__search" in _names(gateway.tools())
+    assert (await gateway.call("l3__search", {}))["error"]["code"] == "SOURCE_UNAVAILABLE"

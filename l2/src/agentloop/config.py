@@ -77,6 +77,15 @@ class L2Config(_Section):
     mcp_servers: dict[str, McpServerConfig] = Field(default_factory=_default_mcp_servers)
     state_store: StateStoreConfig = Field(default_factory=StateStoreConfig)
 
+    @field_validator("mcp_servers")
+    @classmethod
+    def _no_separator_in_server_names(cls, value):
+        """A tool is named {server}__{tool}."""
+        for name in value:
+            if "__" in name:
+                raise ValueError(f"an MCP server's name cannot hold '__': {name!r}")
+        return value
+
     @field_validator("mcp_servers", mode="before")
     @classmethod
     def _l3_over_its_defaults(cls, value):

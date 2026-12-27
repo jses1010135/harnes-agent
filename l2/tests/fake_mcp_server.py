@@ -17,6 +17,7 @@ from fastmcp.exceptions import ToolError
 from fake_state_mcp import LoopbackMcpServer
 
 HUGE = 2_000_000
+WIDE = "中😀é" * 10_000  # 30000 characters, 90000 bytes
 
 
 def _sha256(text: str) -> str:
@@ -99,8 +100,16 @@ class FakeMcpServer(LoopbackMcpServer):
             return {"seqs": []}
 
         @tool
-        async def boom() -> dict:
-            raise _error("NOT_FOUND", "nothing there", "look elsewhere")
+        async def boom(size: int = 0) -> dict:
+            raise _error("NOT_FOUND", "x" * size or "nothing there", "look elsewhere")
+
+        @tool
+        async def wide() -> str:
+            return WIDE
+
+        @tool
+        async def purge(dry_run: bool = False) -> dict:
+            return {}
 
         @tool
         async def huge() -> str:

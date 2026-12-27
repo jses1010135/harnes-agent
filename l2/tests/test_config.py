@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from agentloop.config import L2Config, load_config
 
@@ -61,3 +62,9 @@ def test_other_servers_start_from_the_plain_defaults(tmp_path):
     c = load_config(_write(tmp_path, "mcp_servers: {x: {url: http://127.0.0.1:1/mcp}}"))
     x = c.mcp_servers["x"]
     assert (x.trusted, x.hidden_tools, x.approval_required_tools) == (False, [], [])
+
+
+@pytest.mark.parametrize("name", ["a__b", "l3__"])
+def test_a_server_name_cannot_hold_the_tool_name_separator(name):
+    with pytest.raises(ValidationError, match="__"):
+        L2Config.model_validate({"mcp_servers": {name: {"url": "http://127.0.0.1:1/mcp"}}})
