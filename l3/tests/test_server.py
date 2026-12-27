@@ -93,3 +93,49 @@ def test_server_starts_without_l4_and_stops_when_signalled(tmp_path, process, si
     child.send_signal(signum)
     assert child.wait(TIMEOUT) == 0
     assert "Traceback" not in child.stderr.read()
+
+
+# --- signals before and while serving (final review) ---
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_a_signal_during_the_startup_health_check_exits_0(tmp_path, process, signum):
+    from conftest import _listen
+    silent = _listen(0)  # takes L4's connection and never answers
+    silent.settimeout(TIMEOUT)
+    try:
+        path = write_config(tmp_path, f"http://127.0.0.1:{silent.getsockname()[1]}/v1",
+                            port=free_port())
+        child = process("-m", "agentknow.server", "--config", path)
+        connection, _ = silent.accept()  # the health check is waiting
+        with connection:
+            child.send_signal(signum)
+            assert child.wait(TIMEOUT) == 0
+    finally:
+        silent.close()
+    error = child.stderr.read()
+    assert "Traceback" not in error and "Uvicorn running" not in error, error
+
+
+def test_a_second_signal_while_a_stream_is_open_exits_130(l4, tmp_path, process):
+    import httpx
+    port = free_port()
+    child = process("-m", "agentknow.server", "--config",
+                    write_config(tmp_path, l4.url, port=port))
+    read_until(child, "Uvicorn running")
+    url = f"http://127.0.0.1:{port}/mcp"
+    accept = {"accept": "application/json, text/event-stream"}
+    with httpx.Client(trust_env=False, timeout=TIMEOUT) as http:
+        init = http.post(url, headers=accept, json={
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"}}})
+        session = {"mcp-session-id": init.headers["mcp-session-id"],
+                   "mcp-protocol-version": "2025-06-18"}
+        http.post(url, headers={**accept, **session},
+                  json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+        with http.stream("GET", url, headers={"accept": "text/event-stream", **session}):
+            child.send_signal(signal.SIGTERM)
+            read_until(child, "Waiting for")  # uvicorn waits for the open stream
+            assert child.poll() is None
+            child.send_signal(signal.SIGTERM)
+            assert child.wait(TIMEOUT) == 130
