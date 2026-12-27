@@ -17,7 +17,7 @@ from typing import Any, Protocol
 
 from fastmcp import Client
 from mcp import MCPError
-from mcp_types import INTERNAL_ERROR
+from mcp_types import INTERNAL_ERROR, REQUEST_TIMEOUT
 
 
 class StateError(Exception):
@@ -74,6 +74,7 @@ class StateStore(Protocol):
         after_id: int | None = None, limit: int = 100,
     ) -> list[dict]: ...
     async def available(self) -> bool: ...
+    async def aclose(self) -> None: ...
 
 
 def _invalid(message: str) -> StateError:
@@ -93,6 +94,25 @@ def _wire_json(value: Any) -> str:
 def _copy(value: Any) -> Any:
     """What L4 would give back, sharing nothing with the caller."""
     return json.loads(_wire_json(value))
+
+
+def _check_tags(value: Any) -> None:
+    """L3 refuses the wire forms of bytes and vectors anywhere: L4 would not read them back."""
+    if isinstance(value, dict):
+        if len(value) == 1 and any(
+                key in ("$b64", "$f32") and isinstance(part, str) for key, part in value.items()):
+            raise _invalid("an object whose only key is $b64 or $f32 cannot be stored")
+        value = list(value.values())
+    if isinstance(value, list):
+        for part in value:
+            _check_tags(part)
+
+
+def _accept(value: Any) -> Any:
+    """A copy of a value the caller wants stored; INVALID_ARGUMENT if L3 would refuse it."""
+    value = _copy(value)
+    _check_tags(value)
+    return value
 
 
 def _payload(record: dict, key: str) -> bytes:
@@ -140,7 +160,7 @@ def _run_fields(fields: dict) -> dict:
         count = fields["pending_approvals"]
         if type(count) is not int or count < 0:
             raise _invalid("pending_approvals must be a non-negative integer")
-    return _copy(fields)
+    return _accept(fields)
 
 
 def _checkpoint_row(checkpoint: dict) -> dict:
@@ -150,7 +170,9 @@ def _checkpoint_row(checkpoint: dict) -> dict:
         raise _invalid(f"invalid checkpoint: missing {missing}, unknown {unknown}")
     defaults = {"checkpoint_ns": "", "parent_checkpoint_id": None, "type": None, "metadata": {}}
     row = {**defaults, **checkpoint, "checkpoint": _payload(checkpoint, "checkpoint")}
-    row["metadata"] = _copy(row["metadata"] or {})
+    if not isinstance(row["metadata"], dict):
+        raise _invalid("checkpoint metadata must be an object")
+    row["metadata"] = _accept(row["metadata"])
     return {key: row[key] for key in _CHECKPOINT_KEYS}
 
 
@@ -199,7 +221,7 @@ class InMemoryStateStore:
 
     async def session_create(self, meta: dict) -> str:
         _title(meta)
-        meta, session_id, now = _copy(meta), str(uuid.uuid4()), _now()
+        meta, session_id, now = _accept(meta), str(uuid.uuid4()), _now()
         self._sessions[session_id] = {
             "session_id": session_id, "meta": meta, "created_at": now, "updated_at": now}
         return session_id
@@ -228,7 +250,7 @@ class InMemoryStateStore:
 
     async def session_update(self, id: str, meta: dict) -> None:
         _title(meta)
-        meta = _copy(meta)
+        meta = _accept(meta)
         self._session(id).update(meta=meta, updated_at=_now())
 
     async def run_create(self, run: dict) -> str:
@@ -280,7 +302,7 @@ class InMemoryStateStore:
             if set(event) != _EVENT_KEYS or not all(
                     isinstance(event[key], str) for key in ("type", "ts")):
                 raise _invalid("each event needs exactly type, ts, data")
-        new_events = _copy(list(events))
+        new_events = _accept(list(events))
         cp = None if checkpoint is None else _checkpoint_row(checkpoint)
         rows = [_write_row(write) for write in writes]
 
@@ -365,7 +387,7 @@ class InMemoryStateStore:
             raise StateUnavailable("fail_memory_write is set")
         if kind not in _MEMORY_KINDS:
             raise _invalid(f"unknown kind: {kind}")
-        metadata = _copy(metadata or {})
+        metadata = _accept(metadata or {})
         role = metadata.get("role")
         if not isinstance(role, str | None):
             raise _invalid("role must be a string")
@@ -454,51 +476,92 @@ def _tool_error(text: str) -> StateError:
     return StateError(code, message, hint)
 
 
+class _Connection:
+    def __init__(self, client: Client):
+        self.client = client
+        self.calls = 0  # in flight
+        self.retired = False  # no new calls; closed when the last one finishes
+
+
 class L3StateStore:
     """L3's state and memory tools over one long-lived connection to /state-mcp.
 
-    The connection is opened on first use. A call that fails in transport drops it, raises
-    StateUnavailable and leaves the retry to the caller; the next call connects again.
+    The connection is opened on first use. A call that fails in transport raises
+    StateUnavailable and retires the connection: the next call opens another, while the calls
+    still in flight finish on the old one. A retry is left to the caller. A timed-out call, a
+    request L3 refuses for its size and a tool's own error leave the connection in use.
     """
 
     def __init__(self, url: str):
         self._url = url
-        self._client: Client | None = None
+        self._current: _Connection | None = None
+        self._open: set[_Connection] = set()  # the current one and the retired ones in use
         self._lock = asyncio.Lock()
+        self._closed = False
 
-    async def _connect(self) -> Client:
+    @property
+    def _client(self) -> Client | None:
+        return None if self._current is None else self._current.client
+
+    async def _acquire(self) -> _Connection:
         async with self._lock:
-            if self._client is None:
+            if self._closed:
+                raise StateUnavailable("the state store is closed")
+            if self._current is None:
                 client = Client(self._url, init_timeout=_CONNECT_TIMEOUT)
-                await client.__aenter__()  # closed by _drop, from whichever task
-                self._client = client
-            return self._client
+                await client.__aenter__()  # closed by _close, from whichever task
+                self._current = _Connection(client)
+                self._open.add(self._current)
+            self._current.calls += 1
+            return self._current
 
-    async def _drop(self, client: Client | None) -> None:
-        if client is None:
+    def _retire(self, connection: _Connection) -> None:
+        connection.retired = True
+        if self._current is connection:
+            self._current = None
+
+    async def _release(self, connection: _Connection) -> None:
+        connection.calls -= 1
+        if connection.retired and connection.calls == 0:
+            await self._close(connection)
+
+    async def _close(self, connection: _Connection) -> None:
+        if connection not in self._open:
             return
-        if self._client is client:
-            self._client = None
-        with contextlib.suppress(Exception):  # it is already broken
-            await client.close()
+        self._open.discard(connection)
+        with contextlib.suppress(Exception):  # it may be broken already
+            await connection.client.close()
 
     async def aclose(self) -> None:
-        async with self._lock:
-            await self._drop(self._client)
+        """Close for good, ending any call still in flight with StateUnavailable."""
+        self._closed = True
+        async with self._lock:  # a connection being opened now is closed too
+            for connection in list(self._open):
+                self._retire(connection)
+                await self._close(connection)
 
-    async def _call(self, tool: str, args: dict, timeout: float = _CALL_TIMEOUT) -> dict:
+    async def _call(self, tool: str, args: dict, timeout: float | None = None) -> dict:
         size = len(_wire_json(args).encode())  # a bad value is the caller's error
-        client = None
+        failed = f"{tool} at {self._url} failed"
         try:
-            client = await self._connect()
-            result = await client.call_tool(
-                tool, args, timeout=timeout, raise_on_error=False)
+            connection = await self._acquire()
+        except StateError:
+            raise
         except Exception as error:
-            await self._drop(client)
+            raise StateUnavailable(f"{failed}: {error}") from error
+        try:
+            result = await connection.client.call_tool(
+                tool, args, timeout=timeout or _CALL_TIMEOUT, raise_on_error=False)
+        except Exception as error:
             if _too_large(error, size):
                 raise StateError("TOO_LARGE", f"{tool}: {size} bytes is more than L3 takes",
                                  "checkpoint 太大") from error
-            raise StateUnavailable(f"{tool} at {self._url} failed: {error}") from error
+            if isinstance(error, MCPError) and error.code == REQUEST_TIMEOUT:
+                raise StateUnavailable(f"{failed}: {error}", code="TIMEOUT") from error
+            self._retire(connection)
+            raise StateUnavailable(f"{failed}: {error}") from error
+        finally:
+            await self._release(connection)
         if result.is_error:
             raise _tool_error("".join(getattr(part, "text", "") for part in result.content))
         return result.structured_content

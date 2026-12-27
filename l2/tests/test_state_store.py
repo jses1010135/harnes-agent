@@ -421,3 +421,123 @@ async def test_answers_larger_than_the_request_limit_are_read(fake_server):
         assert [e["data"] for e in await store.events_read(rid, 0)] == [data, data]
     finally:
         await store.aclose()
+
+
+def _slow_session_list(server, seconds=0.6):
+    """Make session_list take a while; the returned event is set once it is running."""
+    real, running = server.store.session_list, asyncio.Event()
+
+    async def slow():
+        running.set()
+        await asyncio.sleep(seconds)
+        return await real()
+
+    server.store.session_list = slow
+    return running
+
+
+async def test_timeout_and_too_large_do_not_break_calls_in_flight(fake_server):
+    store = L3StateStore(fake_server.url)
+    try:
+        sid, rid = await _run(store)
+        client = store._client
+
+        async def stuck(id):
+            await asyncio.sleep(0.6)
+
+        fake_server.store.session_get = stuck
+        running = _slow_session_list(fake_server)
+        listing = asyncio.create_task(store.session_list())
+        await running.wait()
+
+        with pytest.raises(StateUnavailable) as caught:
+            await store._call("state_session_get", {"session_id": sid}, 0.1)
+        assert caught.value.code == "TIMEOUT"
+        with pytest.raises(StateError) as caught:
+            await store.commit("c", rid, checkpoint=_checkpoint("1", payload=b"x" * 4 * 1024 * 1024))
+        assert caught.value.code == "TOO_LARGE"
+        with pytest.raises(StateNotFound):
+            await store.events_read("nope", 0)
+
+        assert [s["session_id"] for s in await listing] == [sid]
+        assert store._client is client
+    finally:
+        await store.aclose()
+
+
+async def test_reconnect_lets_calls_on_the_old_connection_finish(fake_server):
+    store = L3StateStore(fake_server.url)
+    try:
+        sid = await store.session_create({})
+        old = store._client
+        running = _slow_session_list(fake_server)
+        listing = asyncio.create_task(store.session_list())
+        await running.wait()
+
+        async def broken(*args, **kwargs):
+            raise ConnectionError("reset")
+
+        real, old.call_tool = old.call_tool, broken
+        with pytest.raises(StateUnavailable):
+            await store.session_get(sid)
+        old.call_tool = real
+        assert (await store.session_get(sid))["session_id"] == sid
+        assert store._client is not old and old.is_connected()
+
+        assert [s["session_id"] for s in await listing] == [sid]
+        assert not old.is_connected()  # closed once its last call finished
+    finally:
+        await store.aclose()
+
+
+async def test_no_calls_after_aclose(fake_server):
+    store = L3StateStore(fake_server.url)
+    await store.session_create({})
+    await store.aclose()
+    with pytest.raises(StateUnavailable):
+        await store.session_list()
+    assert await store.available() is False
+    assert store._client is None
+
+
+async def test_aclose_ends_calls_in_flight(fake_server):
+    store = L3StateStore(fake_server.url)
+    running = _slow_session_list(fake_server)
+    listing = asyncio.create_task(store.session_list())
+    await running.wait()
+    await store.aclose()
+    with pytest.raises(StateUnavailable):
+        await listing
+
+
+@pytest.mark.parametrize("tagged", [{"$b64": "eA=="}, {"a": [{"$f32": ""}]}])
+async def test_tag_objects_are_invalid(store, tagged):
+    """L4 would read these back as bytes or vectors, so L3 refuses them."""
+    sid, rid = await _run(store)
+    refused = [
+        store.session_create(tagged),
+        store.session_update(sid, tagged),
+        store.run_create({"session_id": sid, "status": "running", "x": tagged}),
+        store.commit("a", rid, run_fields={"x": tagged}),
+        store.commit("b", rid, events=[{"type": "progress", "ts": "t", "data": tagged}]),
+        store.commit("c", rid, checkpoint=_checkpoint("1", metadata=tagged)),
+        store.memory_write("session:s", "x", metadata=tagged),
+    ]
+    for call in refused:
+        with pytest.raises(StateError) as caught:
+            await call
+        assert caught.value.code == "INVALID_ARGUMENT"
+    assert await store.events_read(rid, 0) == []
+
+
+async def test_tag_keys_that_are_not_tags_are_stored(store):
+    data = {"$b64": 1}, {"$b64": "x", "other": 1}
+    await store.session_create({"x": list(data)})
+
+
+async def test_checkpoint_metadata_none_is_invalid(store):
+    _, rid = await _run(store)
+    with pytest.raises(StateError) as caught:
+        await store.commit("c", rid, checkpoint=_checkpoint("1", metadata=None))
+    assert caught.value.code == "INVALID_ARGUMENT"
+    assert await store.checkpoint_get("t") is None

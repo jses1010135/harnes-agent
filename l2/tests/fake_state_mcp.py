@@ -36,7 +36,8 @@ class CheckpointIn(_Strict):
     parent_checkpoint_id: str | None = None
     type: str | None = None
     checkpoint: str
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    # None is let through for the store to refuse, so that the refusal reads as L3's.
+    metadata: dict[str, Any] | None = Field(default_factory=dict)
 
 
 class WriteIn(_Strict):
