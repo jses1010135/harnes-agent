@@ -14,6 +14,7 @@ from agentknow.config import DatabaseConfig
 from agentknow.modules.db.adapters import PostgresAdapter, SqliteAdapter, make_adapters
 from agentknow.modules.db.index import handle_introspect_db
 from agentknow.modules.db.tools import check_readonly_sql
+from agentknow.tools import build_registry
 from agentknow.worker import HANDLERS
 
 
@@ -107,6 +108,28 @@ def test_check_readonly_allows(q, dialect):
     check_readonly_sql(q, dialect)
 
 
+@pytest.mark.parametrize("q", [
+    "select 編號, 'a;b' from 訂單", 'select "訂;單" from 訂單 -- ; delete',
+    "with 近期 as (select * from 訂單) select 金額€ from 近期; -- 完",
+    "select delete訂單, 訂單delete from 訂單",
+])
+@pytest.mark.parametrize("dialect", ["sqlite", "postgres"])
+def test_check_readonly_allows_non_ascii_names(q, dialect):
+    check_readonly_sql(q, dialect)
+
+
+@pytest.mark.parametrize("q", [
+    "select E'a' -- one\n  -- two\r\n  '\\'; delete' from orders",
+    "select $標籤$ ; delete $標籤$",
+])
+def test_check_readonly_reads_postgres_text(q):
+    check_readonly_sql(q, "postgres")
+
+
+def test_check_readonly_does_not_backtrack_over_dashes():
+    check_readonly_sql("select E'a' " + "-" * 5000 + " x", "postgres")
+
+
 @pytest.mark.parametrize("dialect, q", [
     ("sqlite", "select id as `drop` from orders"),
     ("sqlite", "select 1 as [x;delete], 2 from orders"),
@@ -129,6 +152,13 @@ def test_check_readonly_reads_each_dialect(dialect, q):
     ("postgres", "select 1 --x\r; delete from orders"),
     ("postgres", "select 1 /* /* */ ' */ ; delete from orders --'"),
     ("postgres", "select E'x'\n'\\' ' ; delete from orders --'"),
+    ("sqlite", "select $a(\xa0'), 1; delete from orders --'"),
+    ("sqlite", "select €$a(')'); delete from orders --'"),
+    # SQLite takes a byte order mark that starts a token for a blank.
+    ("sqlite", "with x as (select 1)\ufeffdelete from orders"),
+    ("postgres", "select E'x' --c\n'\\' ' ; delete from orders --'"),
+    ("postgres", "select 1 as €$$ ; delete from orders --$$"),
+    ("postgres", "select $€$ ' $€$; delete from orders --'"),
 ])
 def test_check_readonly_is_not_fooled(dialect, q):
     with pytest.raises(ToolError) as e:
@@ -151,6 +181,35 @@ async def test_db_query_refuses_text_hidden_from_another_dialect(sqlite_source, 
 async def test_huge_value_is_refused(sqlite_source, query, q):
     error = await error_of(query(q))
     assert error.code == "INVALID_ARGUMENT" and "substr" in error.hint
+
+
+@pytest.mark.parametrize("q", [
+    "select substr(name, 1, 10) from orders where id = 3",
+    "select length(name) from orders where id = 3",
+    "select id from orders where name like 'a%'",
+])
+async def test_stored_value_over_the_limit_cannot_be_read(sqlite_source, query, q):
+    sql(sqlite_source, "insert into orders values (3, printf('%.*c', 2000000, 'a'))")
+    error = await error_of(query(q))
+    assert error.code == "INVALID_ARGUMENT"
+    assert "無法透過 db_query 讀取" in error.hint and "substr" in error.hint
+
+
+def test_db_query_describes_the_value_limit(cfg):
+    description = build_registry(cfg).get("db_query").description
+    assert "substr()" in description and "cannot be read through db_query" in description
+
+
+@pytest.mark.parametrize("cell", [
+    "replace(printf('%.*c', 5000, 'a'), 'a', char(10))",
+    "replace(printf('%.*c', 5000, 'a'), 'a', char(1))",
+])
+async def test_cut_cells_are_measured_as_json(sqlite_source, query, cfg, cell):
+    cfg.budget.max_tokens = 200
+    r = await query(f"select {cell}, {cell}, 'id-7'")
+    [row] = r["rows"]
+    assert r["truncated"] and row[0] and row[1] and row[2] == "id-7"
+    assert len(json.dumps(r["rows"], ensure_ascii=False)) <= 400
 
 
 async def test_rows_are_read_only_up_to_the_budget(sqlite_source):

@@ -172,7 +172,9 @@ class SqliteAdapter(_Adapter):
             return _timed_out()
         if code == "SQLITE_TOOBIG":
             return ToolError("INVALID_ARGUMENT", "a value is too large to return",
-                             "請用 substr() 只取需要的部分")
+                             "超過長度上限的儲存值連讀取都會失敗（substr()、length()、LIKE 也一樣），"
+                             "這個欄位無法透過 db_query 讀取，請改查其他欄位；"
+                             "若是算出來的值，請縮短它")
         if code.startswith(("SQLITE_AUTH", "SQLITE_READONLY")):
             return ToolError("READONLY_VIOLATION", "the database is read only")
         if code.startswith(_SQLITE_DOWN):
@@ -229,7 +231,7 @@ ORDER BY table_schema, table_name, ordinal_position
 # Connection, resources, operator intervention, system errors.
 _PG_DOWN_CLASSES = ("08", "53", "57", "58")
 _PLAIN_CURSOR = re.compile(r"[\s(]*(?:(?:--[^\n]*\n|/\*.*?\*/)[\s(]*)*(?:explain|show)\b",
-                           re.IGNORECASE | re.DOTALL)
+                           re.ASCII | re.IGNORECASE | re.DOTALL)
 
 
 class PostgresAdapter(_Adapter):

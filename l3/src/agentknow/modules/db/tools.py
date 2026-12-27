@@ -1,6 +1,7 @@
 """db_query, the check that a statement only reads (D11), and l2 of a table."""
 
 import json
+import math
 import re
 
 from pydantic import BaseModel, Field
@@ -14,24 +15,34 @@ from agentknow.modules import generic
 # Comments and quoted text, whose content says nothing about what a statement does; then
 # words and, one at a time, everything else. The two dialects differ in what hides text, so
 # each has its own tokenizer. An unterminated quote or comment runs to the end.
+# As both databases read it, every character outside ASCII belongs to a name, and only
+# ASCII ones are blank: the patterns are re.ASCII, so \s, \w and \b are ASCII too.
+_NAME_START = r"(?:[A-Za-z_]|[^\x00-\x7f])"
+_TAG = r"(?:" + _NAME_START + r"(?:\w|[^\x00-\x7f])*)?"  # of a dollar quote: no $ in it
 _QUOTES = r""" '[^']*(?:'|\Z) | "[^"]*(?:"|\Z) """
-_WORD_AND_OTHER = r"| (?P<word> [^\W\d][\w$]* ) | (?P<other> . )"
+_WORD_AND_OTHER = (r"| (?P<word> " + _NAME_START + r"(?:[\w$]|[^\x00-\x7f])* )"
+                   r" | (?P<other> . )")
 _E_BODY = r"(?:\\.|''|[^'\\])*(?:'|\Z)"
+# Between the parts of a continued E'' string: blanks and -- comments, with a newline
+# among them. Possessive, or a run of dashes could be split in exponentially many ways.
+_E_NEXT = (r"(?:[\ \t\f\v]|--[^\n\r]*+)*+[\n\r]"
+           r"(?:[\ \t\n\r\f\v]|--[^\n\r]*+[\n\r])*+'")
+_FLAGS = re.ASCII | re.VERBOSE | re.DOTALL
 _TOKENS = {
     # [name] and `name` are quoted. A parameter such as $a$ or $a(') is one token, so the
-    # quote in it opens nothing.
+    # quote in it opens nothing. A byte order mark that starts a token is a blank.
     "sqlite": re.compile(
-        r"(?P<skip> \s+ | --[^\n]* | /\*.*?(?:\*/|\Z) )"
+        r"(?P<skip> [\s\ufeff]+ | --[^\n]* | /\*.*?(?:\*/|\Z) )"
         r"| (?P<quoted> " + _QUOTES + r" | `[^`]*(?:`|\Z) | \[[^\]]*(?:\]|\Z) )"
         r"| (?P<parameter> [$@:\#] (?:[\w$]|[^\x00-\x7f]|::)+ (?:\([^\s)]*\))? )"
-        + _WORD_AND_OTHER, re.VERBOSE | re.DOTALL),
+        + _WORD_AND_OTHER, _FLAGS),
     # A -- comment also ends at \r, block comments nest (see _tokens), and there are E''
     # strings, continued on a later line or not, and dollar quotes.
     "postgres": re.compile(
         r"(?P<skip> \s+ | --[^\n\r]* | (?P<comment> /\* ) )"
-        r"| (?P<quoted> [eE]'" + _E_BODY + r"(?:\s*[\n\r]\s*'" + _E_BODY + r")* | "
-        + _QUOTES + r" | \$(?P<tag>(?:[^\W\d]\w*)?)\$.*?(?:\$(?P=tag)\$|\Z) )"
-        + _WORD_AND_OTHER, re.VERBOSE | re.DOTALL),
+        r"| (?P<quoted> [eE]'" + _E_BODY + r"(?:" + _E_NEXT + _E_BODY + r")* | "
+        + _QUOTES + r" | \$(?P<tag>" + _TAG + r")\$.*?(?:\$(?P=tag)\$|\Z) )"
+        + _WORD_AND_OTHER, _FLAGS),
 }
 _COMMENT_MARK = re.compile(r"/\*|\*/")
 _READS = frozenset({"select", "with", "explain", "show"})
@@ -111,6 +122,19 @@ async def db_query(ctx: Ctx, params: DbQueryParams) -> dict:
     return _within_budget(result, max_tokens)
 
 
+def _encoded(text: str) -> int:
+    """How long text is inside a JSON string, escapes counted."""
+    return len(json.dumps(text, ensure_ascii=False)) - 2
+
+
+def _cut_text(text: str, limit: int) -> str:
+    """A leading part of text whose JSON form fits limit characters."""
+    text = text[:limit]
+    while (over := _encoded(text) - limit) > 0:
+        text = text[:-math.ceil(over / 6)]  # a character takes 6 at most
+    return text
+
+
 def _cut_row(row: list, limit: int) -> tuple[list, bool]:
     """(the row with its long values cut so that its JSON fits limit characters, whether
     any was). Short values stay whole; the long ones share what room is left."""
@@ -118,16 +142,15 @@ def _cut_row(row: list, limit: int) -> tuple[list, bool]:
         return row, False
     cells = [json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
              for v in row]
-    texts = sorted((i for i, v in enumerate(cells) if isinstance(v, str)),
-                   key=lambda i: len(cells[i]))
+    lengths = {i: _encoded(v) for i, v in enumerate(cells) if isinstance(v, str)}
     bare = ["" if isinstance(v, str) else v for v in cells]
     room = limit - len(json.dumps([bare], ensure_ascii=False))
     cut = False
-    for done, i in enumerate(texts):
-        share = max(room // (len(texts) - done), 0)
-        if len(cells[i]) > share:
-            cells[i], cut = cells[i][:share], True
-        room -= len(json.dumps(cells[i], ensure_ascii=False)) - 2
+    for done, i in enumerate(sorted(lengths, key=lengths.get)):
+        share = max(room // (len(lengths) - done), 0)
+        if lengths[i] > share:
+            cells[i], cut = _cut_text(cells[i], share), True
+        room -= _encoded(cells[i])
     return cells, cut
 
 
@@ -177,6 +200,8 @@ def register(registry: ToolRegistry) -> None:
         "db_query",
         "Run one read-only SELECT (or WITH, EXPLAIN, SHOW) on a configured database; find "
         "tables with search or browse(\"db://\"). max_rows is at most 1000; long results are cut. "
+        "On SQLite a stored value longer than the length limit (1,000,000 bytes or more) cannot "
+        "be read through db_query at all: substr(), length() and LIKE on it fail too. "
         "Select only what you need: the size of a single PostgreSQL value is bounded only by "
         "the server (its read-only account and limits).",
         DbQueryParams, db_query, frozenset({"agent"}), "db"))
