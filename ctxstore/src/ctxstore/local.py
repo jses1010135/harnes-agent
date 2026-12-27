@@ -12,13 +12,8 @@ from pathlib import Path
 from filelock import FileLock, Timeout
 
 from ctxstore.config import StorageConfig
-from ctxstore.errors import (
-    StorageError,
-    StorageInitError,
-    StorageInternalError,
-    StorageInvalidArgument,
-    StorageUnavailableError,
-)
+from ctxstore.errors import StorageInitError, StorageInternalError, StorageUnavailableError
+from ctxstore.errors_map import to_storage_error
 from ctxstore.manager import StorageManager
 from ctxstore.registry import MethodRegistry
 from ctxstore_client.client import BatchBuilder
@@ -75,6 +70,7 @@ class LocalStorageClient:
                 self.root,
                 embedding_dim=config.embedding_dim if embedding_dim is None else embedding_dim,
                 dictionary=config.dictionary if dictionary is None else dictionary,
+                backup_timeout_seconds=config.backup_timeout_seconds,
             )
         except BaseException:
             self._file_lock.release()
@@ -104,10 +100,8 @@ class LocalStorageClient:
             else:
                 with self._write_lock:
                     result = self._registry.dispatch(self._manager, name, arguments)
-        except StorageError:
-            raise
-        except ValueError as error:
-            raise StorageInvalidArgument(str(error)) from error
+        except Exception as error:
+            raise to_storage_error(error) from error
         return _result_through_wire(name, result)
 
     def batch(self) -> BatchBuilder:
@@ -116,23 +110,19 @@ class LocalStorageClient:
     def _run_batch(self, ops: list[dict]) -> list:
         """Run write methods in one transaction; any failure rolls all of them back."""
         self._check_open()
-        if len(ops) > self._batch_max_ops:
-            raise StorageInvalidArgument(f"a batch may have at most {self._batch_max_ops} ops")
+        checked = self._registry.check_batch(ops, self._batch_max_ops)
         results = []
-        with self._write_lock, self._manager._write():
-            for index, op in enumerate(ops):
-                try:
-                    spec = self._registry.get(op["method"])
-                    if spec.kind == "read" or not spec.batchable:
-                        raise StorageInvalidArgument(f"{spec.name} cannot be used in a batch")
-                    arguments = _through_wire(encode_args, spec.name, op["args"])
-                    results.append(self._registry.dispatch(self._manager, spec.name, arguments))
-                except StorageError as error:
-                    error.op_index = index
-                    raise
-                except ValueError as error:
-                    raise StorageInvalidArgument(str(error), op_index=index) from error
-        return [_result_through_wire(op["method"], r) for op, r in zip(ops, results)]
+        try:
+            with self._write_lock, self._manager._write():
+                for index, (spec, args) in enumerate(checked):
+                    try:
+                        arguments = _through_wire(encode_args, spec.name, args)
+                        results.append(self._registry.dispatch(self._manager, spec.name, arguments))
+                    except Exception as error:
+                        raise to_storage_error(error, op_index=index) from error
+        except Exception as error:
+            raise to_storage_error(error) from error  # e.g. the COMMIT itself failed
+        return [_result_through_wire(spec.name, r) for (spec, _), r in zip(checked, results)]
 
     def close(self) -> None:
         """Close the database and give up the lock; calling it again does nothing."""

@@ -128,6 +128,30 @@ class MethodRegistry:
             for s in self._specs.values()
         ]
 
+    def check_batch(self, ops, max_ops: int) -> list[tuple[MethodSpec, dict]]:
+        """Check a batch's shape and methods before any op runs; returns (spec, args) pairs.
+
+        Only write and idempotent methods with batchable=True may be batched (R7: the
+        others touch files, which a rollback cannot undo). Arguments are checked when each
+        op runs, by dispatch.
+        """
+        if not isinstance(ops, list):
+            raise StorageInvalidArgument(f"a batch is a list of ops, not {type(ops).__name__}")
+        if len(ops) > max_ops:
+            raise StorageInvalidArgument(f"a batch may have at most {max_ops} ops, got {len(ops)}")
+        checked = []
+        for index, op in enumerate(ops):
+            if (not isinstance(op, dict) or set(op) != {"method", "args"}
+                    or not isinstance(op["method"], str) or not isinstance(op["args"], dict)):
+                raise StorageInvalidArgument(
+                    f"op {index}: must be {{\"method\": str, \"args\": object}}", op_index=index)
+            spec = self._specs.get(op["method"])
+            if spec is None or spec.kind == "read" or not spec.batchable:
+                raise StorageInvalidArgument(
+                    f"op {index}: {op['method']} cannot be used in a batch", op_index=index)
+            checked.append((spec, op["args"]))
+        return checked
+
     def dispatch(self, manager, name: str, args: dict):
         """Validate args and call the method, looked up on the manager at call time."""
         args = self.get(name).validate(args)

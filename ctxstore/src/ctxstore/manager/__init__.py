@@ -36,6 +36,7 @@ class StorageManager(
         embedding_dim: int = 1024,
         migrations_dir: Path | None = None,
         dictionary: Path | None = None,
+        backup_timeout_seconds: float = 300,
     ):
         if dictionary is not None and not Path(dictionary).is_file():
             raise StorageInitError(f"tokenizer dictionary not found: {dictionary}")
@@ -54,6 +55,7 @@ class StorageManager(
                 ) from error
         self.root = Path(root)
         self.embedding_dim = embedding_dim
+        self.backup_timeout_seconds = backup_timeout_seconds
         for name in _DIRS:
             (self.root / name).mkdir(parents=True, exist_ok=True)
         self._db_path = self.root / "db" / "agent_system.db"

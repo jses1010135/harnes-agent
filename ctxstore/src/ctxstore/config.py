@@ -30,6 +30,7 @@ class StorageConfig(BaseModel):
     queue_max: int = 1000
     pool_size: int = 4
     call_timeout_seconds: float = 10
+    backup_timeout_seconds: float = 300
     batch_max_ops: int = 500
     max_body_mb: int = 32
     requeue_stale_seconds: int = 600

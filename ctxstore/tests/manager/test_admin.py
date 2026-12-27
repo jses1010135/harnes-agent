@@ -1,8 +1,13 @@
 import sqlite3
+import time
 from contextlib import closing
 
 import pytest
 from helpers import manager_only
+
+from ctxstore.config import StorageConfig, load_config
+from ctxstore.errors import StorageBusyError
+from ctxstore.local import LocalStorageClient
 
 
 def test_backup_location(store):
@@ -59,3 +64,30 @@ def test_backup_under_a_file_is_rejected(store, parts):                  # T4
     (store.root / "backups" / "file").write_text("x")
     with pytest.raises(ValueError):
         store.backup(str(store.root.joinpath("backups", *parts)))
+
+
+def test_backup_to_a_locked_destination_is_busy_by_the_deadline(store):  # R17
+    manager = getattr(store, "_manager", store)
+    manager.backup_timeout_seconds = 0.3
+    dest = store.root / "backups" / "locked.db"
+    with closing(sqlite3.connect(dest, isolation_level=None)) as holder:
+        holder.execute("CREATE TABLE t(x)")
+        holder.execute("BEGIN EXCLUSIVE")
+        started = time.monotonic()
+        with pytest.raises(StorageBusyError):
+            store.backup(str(dest))
+        assert time.monotonic() - started < 3
+        holder.execute("ROLLBACK")
+    store.backup(str(dest))  # once free, the same destination works
+
+
+def test_backup_timeout_comes_from_the_config(tmp_path):
+    (tmp_path / "storage.yaml").write_text("root: ./s\nbackup_timeout_seconds: 7\n")
+    config = load_config(tmp_path / "storage.yaml")
+    assert config.backup_timeout_seconds == 7
+    assert StorageConfig(root=tmp_path).backup_timeout_seconds == 300
+    client = LocalStorageClient(config, embedding_dim=4)
+    try:
+        assert client._manager.backup_timeout_seconds == 7
+    finally:
+        client.close()

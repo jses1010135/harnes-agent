@@ -9,6 +9,7 @@ writer:
 readers:
   pool_size: 4
 call_timeout_seconds: 10
+backup_timeout_seconds: 300  # backup is not bound by call_timeout_seconds
 batch_max_ops: 500
 max_body_mb: 32
 tokenizer:
