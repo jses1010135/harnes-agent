@@ -224,8 +224,15 @@ def _edited(data: bytes, op: str, new_code: str | None, symbol: Symbol,
         body = _definition(tree, symbol).child_by_field_name("body")
         if data[_line_start(data, body.start_byte):body.start_byte].strip():  # f(): return 1
             inner = indent + (b"\t" if b"\t" in indent else b"    ")
+            # A comment at the end of the line stays, after the colon.
+            comments = []
+            for child in reversed(body.named_children):
+                if child.type != "comment":
+                    break
+                comments.insert(0, child.text)
+            comment = b"  " + b" ".join(comments) if comments else b""
             return _splice(data, body.prev_sibling.end_byte, body.end_byte,
-                           nl + _code(new_code, inner, nl))
+                           comment + nl + _code(new_code, inner, nl))
         inner = _indent_of(data, body.start_byte)
         return _splice(data, body.start_byte, body.end_byte,
                        _code(new_code, inner, nl)[len(inner):])
@@ -261,9 +268,17 @@ def _renamed(data: bytes, tree: tree_sitter.Tree, old: str, new: str) -> bytes:
 
 
 def _check_syntax(file: _File) -> None:
+    """tree-sitter takes an empty block (class A: with nothing under it), so Python's own
+    compiler checks too."""
     parsed = parse_python(file.after)
-    if parsed["has_errors"]:
-        raise ToolError("SYNTAX_ERROR", f"the edit would leave a syntax error in {file.relative}",
+    problem = "a syntax error" if parsed["has_errors"] else None
+    if problem is None:
+        try:
+            compile(file.after.decode("utf-8-sig"), file.relative, "exec", dont_inherit=True)
+        except (SyntaxError, ValueError) as error:  # IndentationError is a SyntaxError
+            problem = f"{type(error).__name__}: {error}"
+    if problem is not None:
+        raise ToolError("SYNTAX_ERROR", f"the edit would leave {problem} in {file.relative}",
                         "檔案沒有修改；請檢查 new_code")
     file.parsed = parsed
 
@@ -385,7 +400,11 @@ def _write_all(files: list[_File], content: str) -> list[_File]:
 
 
 def _restore(files: list[_File], content: str) -> list[str]:
-    """Put content back in each file; returns the paths that could not be."""
+    """Put content back in each file; returns the paths that could not be.
+
+    Not checked against the file as it is now: a save made by someone else between our
+    write and this restore (a window of one L4 round trip) is overwritten.
+    """
     failed = []
     for file in files:
         try:
@@ -452,14 +471,18 @@ async def _commit(ctx: Ctx, files: list[_File], written: list[_File], content: s
             fill(batch)
         return "queued"
     except Exception as error:
+        applied = False
         if _outcome_unknown(error):
             try:
                 applied = await took_effect()
             except Exception:
                 log.exception("could not tell whether L4 took the batch; restoring the files")
-                applied = False
-            if applied:
-                return await _requeue(ctx, files, content)
+            except BaseException:  # cancelled while asking: not known to be applied
+                _restore(written, other)
+                raise
+        if applied:
+            # L4 has the edit, so the files stay even if this is cancelled.
+            return await _requeue(ctx, files, content)
         raise _l4_failed(written, other, error) from error
     except BaseException:  # cancelled (the tool's deadline): put the files back too
         _restore(written, other)

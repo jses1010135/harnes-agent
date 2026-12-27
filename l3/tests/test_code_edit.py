@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 import uuid
@@ -163,6 +164,51 @@ async def test_replace_body_on_the_signatures_line(indexed, call, source, expect
     await call("code_edit", uri=f"code://billing/a.py#{qualname}", op="replace_body",
                new_code="return 2")
     assert repo.read("a.py") == expected
+
+
+async def test_replace_body_on_one_line_keeps_its_comment(indexed, call):
+    repo = await indexed({"a.py": b"def f(): return 1  # why\n"})
+    await call("code_edit", uri="code://billing/a.py#f", op="replace_body", new_code="return 2")
+    assert repo.read("a.py") == b"def f():  # why\n    return 2\n"
+
+
+@pytest.mark.parametrize("source, qualname, op, new_code", [
+    (b"class A:\n    def f(self):\n        pass\n", "A.f", "delete", None),
+    (b"def f():\n    return 1\n", "f", "replace_body", "# nothing\n# here"),
+    (b"def f():\n    return 1\n", "f", "replace", "def f():\n    return 1\nreturn 2"),
+])
+async def test_what_python_would_not_compile_is_refused(indexed, call, source, qualname, op,
+                                                        new_code):
+    repo = await indexed({"a.py": source})
+    args = {} if new_code is None else {"new_code": new_code}
+    code = await error(call, "code_edit", uri=f"code://billing/a.py#{qualname}", op=op, **args)
+    assert code == "SYNTAX_ERROR" and repo.read("a.py") == source
+
+
+async def test_delete_the_last_symbol_without_a_final_newline(indexed, call):
+    repo = await indexed({"a.py": b"x = 1\n\ndef f():\n    pass"})
+    await call("code_edit", uri="code://billing/a.py#f", op="delete")
+    assert repo.read("a.py") == b"x = 1\n\n"
+
+
+@pytest.mark.parametrize("bom, nl", [(b"", b"\r\n"), (b"\xef\xbb\xbf", b"\n")])
+async def test_rename_keeps_line_ends_and_bom(indexed, call, bom, nl):
+    util = bom + b"def fmt(x):" + nl + b"    return x" + nl
+    use = bom + b"from util import fmt" + nl + nl + b"def g():" + nl + b"    return fmt(1)" + nl
+    repo = await indexed({"util.py": util, "use.py": use})
+    await call("code_edit", uri="code://billing/util.py#fmt", op="rename", new_name="money")
+    assert repo.read("util.py") == util.replace(b"fmt", b"money")
+    assert repo.read("use.py") == use.replace(b"fmt", b"money")
+
+
+async def test_a_link_out_of_the_repo_is_refused(indexed, call, tmp_path):
+    (tmp_path / "outside").mkdir()
+    secret = tmp_path / "outside" / "secret.py"
+    secret.write_bytes(b"def f():\n    pass\n")
+    repo = await indexed({"a.py": b"x = 1\n"})
+    (repo / "link.py").symlink_to(secret)
+    assert await error(call, "code_edit", uri="code://billing/link.py#f", op="delete") == "INVALID_ARGUMENT"
+    assert secret.read_bytes() == b"def f():\n    pass\n"
 
 
 async def test_a_decorated_symbol_goes_with_its_decorator(indexed, call):
@@ -371,6 +417,20 @@ async def test_an_undo_l4_did_not_take_is_restored(indexed_billing, ctx, call, m
     monkeypatch.undo()
     assert indexed_billing.read(INVOICE) == after
     assert (await ctx.storage.get_code_edit(r["edit_id"]))["status"] == "applied"
+
+
+async def test_a_cancel_while_checking_the_outcome_restores(indexed_billing, ctx, call,
+                                                           monkeypatch):
+    monkeypatch.setattr(AsyncBatchBuilder, "__aexit__",
+                        _lost_before_sending(StorageTimeoutError("no response in time")))
+
+    async def cancelled(edit_id):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(ctx.storage, "get_code_edit", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await call("code_edit", uri=U, op="delete")
+    assert indexed_billing.read(INVOICE) == SRC
 
 
 async def test_the_description_warns_about_rename(cfg):
