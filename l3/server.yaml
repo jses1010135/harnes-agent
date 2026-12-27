@@ -1,0 +1,36 @@
+# L3 Agent Knowledge Gateway. Relative paths are relative to this file's directory.
+host: 127.0.0.1
+port: 8600
+storage_url: http://127.0.0.1:8650/v1   # the L4 Storage Gateway
+
+embedding:
+  provider: ollama        # or "hash" (for tests)
+  model: bge-m3
+  dim: 1024               # must match L4's embedding_dim
+  url: http://127.0.0.1:11434
+
+modules: {code: true, docs: true, db: true, memory: true, state: true}
+
+repos: []
+#  - name: myapp
+#    path: ../myapp
+#    languages: [python]
+#    branch: main
+#    editable: false      # true lets code_edit change files
+
+docs: []
+#  - collection: handbook
+#    path: ../handbook
+
+# Use a read-only account. dsn_env names the environment variable holding the connection string.
+databases: []
+#  - name: erp
+#    type: postgres       # or sqlite
+#    dsn_env: ERP_DSN
+#    schemas: [public]
+
+# code_add_repo and docs_add only accept paths under these.
+allowed_roots: []
+
+budget: {max_tokens: 4000}
+tool_timeout_seconds: 30

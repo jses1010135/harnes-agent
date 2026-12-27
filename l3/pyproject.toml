@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentknow"
+version = "0.1.0"
+description = "L3 Agent Knowledge Gateway"
+requires-python = ">=3.11"
+dependencies = [
+    "ctxstore-client",
+    "fastmcp==4.2.*",
+    "tree-sitter==0.27.*",
+    "tree-sitter-python",
+    "pypdf",
+    "psycopg[binary]",
+    "httpx",
+    "pyyaml",
+    "pydantic>=2",
+]
+
+[project.optional-dependencies]
+test = ["pytest", "pytest-asyncio", "ctxstore"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+# An unclosed database or socket warns from a destructor, which pytest reports as
+# "unraisable"; the second filter turns that report into a test failure.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]

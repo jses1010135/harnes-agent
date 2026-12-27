@@ -1,0 +1,117 @@
+"""Fixtures: a real L4 Gateway on a thread, and what a tool call needs around it."""
+
+import socket
+import threading
+import time
+
+import pytest
+import uvicorn
+
+from agentknow.app.pipeline import Ctx, run_tool
+from agentknow.config import ServerConfig
+from agentknow.core.embed import make_embedder
+from agentknow.tools import build_registry
+from ctxstore.config import StorageConfig
+from ctxstore.executor import Executor
+from ctxstore.http import create_app
+from ctxstore.manager import StorageManager
+from ctxstore.registry import MethodRegistry
+from ctxstore_client import AsyncStorageClient
+
+WAIT = 10
+
+
+def _listen(port: int) -> socket.socket:
+    """A listening loopback socket; port 0 picks a free one."""
+    for attempt in range(20):
+        # proto must be named for asyncio to set TCP_NODELAY on accepted connections.
+        sock = socket.socket(proto=socket.IPPROTO_TCP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError:
+            sock.close()
+            if attempt == 19:
+                raise
+            time.sleep(0.1)
+            continue
+        sock.listen()  # so that a client may connect before the server is up
+        return sock
+
+
+class L4Server:
+    """A ctxstore Gateway on `root`; stop() and start() keep the root and the port."""
+
+    def __init__(self, root):
+        self.root = root
+        self.port = 0
+        self._running = None
+        self.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1"
+
+    def start(self) -> None:
+        assert self._running is None, "already started"
+        sock = _listen(self.port)
+        self.port = sock.getsockname()[1]
+        manager = StorageManager(self.root, embedding_dim=4)
+        executor = Executor(manager, MethodRegistry.from_manager())
+        executor.start()
+        config = StorageConfig(root=self.root, embedding_dim=4, port=self.port)
+        server = uvicorn.Server(uvicorn.Config(
+            create_app(executor, config), log_config=None, access_log=False,
+            lifespan="off", ws="none", timeout_graceful_shutdown=WAIT))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        self._running = (server, thread, sock, executor, manager)
+
+    def stop(self) -> None:
+        if self._running is None:
+            return
+        server, thread, sock, executor, manager = self._running
+        self._running = None
+        server.should_exit = True
+        thread.join(WAIT)
+        assert not thread.is_alive()
+        sock.close()
+        executor.stop()
+        manager.close()
+
+
+@pytest.fixture
+def l4(tmp_path):
+    server = L4Server(tmp_path / "storage")
+    yield server
+    server.stop()
+
+
+@pytest.fixture
+def cfg(l4, tmp_path):
+    return ServerConfig(
+        storage_url=l4.url,
+        embedding={"provider": "hash", "dim": 4},
+        allowed_roots=[tmp_path],
+    )
+
+
+@pytest.fixture
+async def ctx(cfg):
+    async with AsyncStorageClient(cfg.storage_url, embedding_dim=cfg.embedding.dim) as storage:
+        yield Ctx(request_id="", storage=storage, config=cfg, embedder=make_embedder(cfg))
+
+
+@pytest.fixture
+def make_ctx(ctx):
+    return lambda: ctx
+
+
+@pytest.fixture
+def call(cfg, make_ctx):
+    registry = build_registry(cfg)
+
+    async def call(name, /, **args):
+        return await run_tool(registry, make_ctx, name, args)
+
+    return call

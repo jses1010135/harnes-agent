@@ -1,0 +1,89 @@
+"""The one way every tool call goes: id, validate, call, map errors, log."""
+
+import asyncio
+import dataclasses
+import json
+import logging
+import time
+import uuid
+from collections.abc import Callable
+
+from pydantic import ValidationError
+
+from agentknow.app.errors import INTERNAL_MESSAGE, ToolError, from_storage_error
+from agentknow.app.registry import ToolRegistry, ToolSpec
+from agentknow.config import ServerConfig
+from agentknow.core.embed import Embedder
+from ctxstore_client import AsyncStorageClient, StorageError, request_id_var
+
+log = logging.getLogger("agentknow.tool")
+
+
+@dataclasses.dataclass
+class Ctx:
+    """What a handler works with."""
+
+    request_id: str  # set by run_tool for each call
+    storage: AsyncStorageClient
+    config: ServerConfig
+    embedder: Embedder
+    db: dict = dataclasses.field(default_factory=dict)  # database name -> DBAdapter
+
+
+CtxFactory = Callable[[], Ctx]
+
+
+async def run_tool(registry: ToolRegistry, make_ctx: CtxFactory, name: str, args: dict) -> dict:
+    """The handler's result; every failure is raised as a ToolError."""
+    request_id = uuid.uuid4().hex
+    token = request_id_var.set(request_id)  # so that L4's log has the same id
+    started = time.perf_counter()
+    code = "CANCELLED"  # what is logged if nothing below gets to set it
+    try:
+        ctx = dataclasses.replace(make_ctx(), request_id=request_id)
+        result = await _call(registry, ctx, name, args)
+        code = "OK"
+        return result
+    except ToolError as error:
+        code = error.code
+        raise
+    except StorageError as error:
+        mapped = from_storage_error(error)
+        code = mapped.code
+        if code == "INTERNAL":
+            log.exception("tool %s failed (request %s)", name, request_id)
+        raise mapped from error
+    except Exception as error:
+        code = "INTERNAL"
+        log.exception("tool %s failed (request %s)", name, request_id)
+        raise ToolError(code, INTERNAL_MESSAGE) from error
+    finally:
+        ms = round((time.perf_counter() - started) * 1000, 1)
+        log.info(json.dumps(
+            {"request_id": request_id, "tool": name, "ms": ms, "code": code}, ensure_ascii=False))
+        request_id_var.reset(token)
+
+
+async def _call(registry: ToolRegistry, ctx: Ctx, name: str, args: dict) -> dict:
+    spec = registry.get(name)
+    if spec is None:
+        raise ToolError("NOT_FOUND", f"no tool: {name}")
+    if not ctx.config.modules.enabled(spec.module):
+        raise ToolError("MODULE_DISABLED", f"module {spec.module} is disabled",
+                        f"請在 server.yaml 的 modules 啟用 {spec.module}")
+    params = _validate(spec, args)
+    deadline = ctx.config.tool_timeout_seconds
+    try:
+        return await asyncio.wait_for(spec.handler(ctx, params), deadline)
+    except TimeoutError:
+        raise ToolError("TIMEOUT", f"{name} did not finish within {deadline:g} s") from None
+
+
+def _validate(spec: ToolSpec, args: dict):
+    try:
+        return spec.params.model_validate(args)
+    except ValidationError as error:
+        fields = "; ".join(
+            f"{'.'.join(map(str, detail['loc'])) or 'arguments'}: {detail['msg']}"
+            for detail in error.errors())
+        raise ToolError("INVALID_ARGUMENT", fields) from None
