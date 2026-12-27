@@ -591,7 +591,7 @@ async def test_unknown_source(call):
 **Interfaces:**
 - Consumes: `HANDLERS`；L4 的 `claim_job`、`complete_job`、`fail_job`、`health`。
 - Produces:
-  - `async run_worker(make_ctx, *, worker_id: str, stop: asyncio.Event, idle_sleep=0.5, retry_sleep=5.0) -> None`：迴圈執行 `claim_job(worker_id, kinds=list(HANDLERS))`。有工作就執行 handler，成功時 `complete_job`，例外時 `fail_job(job_id, f"{type(e).__name__}: {e}")`。沒有工作時睡 `idle_sleep`。遇到 `StorageUnavailableError` 時睡 `retry_sleep` 再試，不結束。
+  - `async run_worker(make_ctx, *, worker_id: str, stop: asyncio.Event, idle_sleep=0.5, retry_sleep=5.0) -> None`：迴圈執行 `claim_job(worker_id, kinds=list(HANDLERS))`。有工作就執行 handler，成功時 `complete_job(job_id, worker_id=worker_id)`，例外時 `fail_job(job_id, f"{type(e).__name__}: {e}", worker_id=worker_id)`（帶 worker_id，工作被判定逾時、改由別的 worker 領走後，舊 worker 的回報會被 L4 忽略）。沒有工作時睡 `idle_sleep`。遇到 `StorageUnavailableError` 時睡 `retry_sleep` 再試，不結束。
   - `main(argv) -> int`：`python -m agentknow.worker --config server.yaml`；啟動時 `health()` 拋 `StorageVersionError` 就回傳 2（D19）；`worker_id = f"{hostname}-{pid}"`。
   - 測試用的 `run_jobs(ctx)`（conftest）改為呼叫 `run_worker`，直到佇列空了才停止。
 
