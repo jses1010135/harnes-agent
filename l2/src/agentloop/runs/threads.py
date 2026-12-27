@@ -102,9 +102,23 @@ class RunThreads(RunCommits):
             checked = self._stored_args(run, spec)
         else:
             checked = None if spec.args_model is None else spec.args_model.model_validate(args)
+        return self._compiled(run, spec, checked)
+
+    def _compiled(self, run: Run, spec: LoopSpec, args: BaseModel | None):
         deps = self._deps(run)
-        graph = spec.builder(deps) if checked is None else spec.builder(deps, checked)
+        graph = spec.builder(deps) if args is None else spec.builder(deps, args)
         return graph.compile(checkpointer=self.checkpointer)
+
+    async def _thread_values(self, run: Run) -> dict:
+        """The state of the run's thread. For that its graph need not be able to run, so
+        stored graph_args that no longer hold do not matter."""
+        spec = self._loop(run.loop)
+        try:
+            args = self._stored_args(run, spec)
+        except StoredArgsError:
+            args = spec.args_model.model_construct()
+        graph = self._compiled(run, spec, args)
+        return (await graph.aget_state(thread_config(run.thread_id))).values
 
     # -- input
 
@@ -152,8 +166,8 @@ class RunThreads(RunCommits):
     ) -> tuple[dict, dict]:
         """A new thread for another loop (D13): the run's fields, and what to commit."""
         args = self._graph_args(spec, None)
-        state = await self._graph(run).aget_state(thread_config(run.thread_id))
-        text = handover([run.record["prompt"], *edits], answer_so_far(state.values))
+        values = await self._thread_values(run)
+        text = handover([run.record["prompt"], *edits], answer_so_far(values))
         thread_id = f"{run.run_id}:{len(run.loop_history)}"
         cp = await self._add_input(
             self._graph(run, spec, args), thread_id, first_input(text), new=True)

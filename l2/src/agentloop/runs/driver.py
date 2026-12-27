@@ -27,7 +27,7 @@ from agentloop.models import Event
 from agentloop.runs import limits as run_limits
 from agentloop.runs.commits import error_detail, refusal
 from agentloop.runs.run import Run
-from agentloop.runs.threads import MeteredLLM, RunThreads, thread_config
+from agentloop.runs.threads import MeteredLLM, RunThreads, StoredArgsError, thread_config
 
 log = logging.getLogger(__name__)
 
@@ -164,7 +164,7 @@ class RunDriver(RunThreads):
         loops = [loop for loop in self._services.loops.describe() if loop["name"] in ROUTED]
         said = "\n\n".join([run.record["prompt"], *run.edits])
         choice = await route(MeteredLLM(self._services.llm, run.count), said, loops,
-                             current=run.record.get("loop"))
+                             current=self._loop_to_keep(run))
         async with self._lock(run.run_id):
             fields, cp = {}, None
             if run.record.get("loop") is None:
@@ -176,6 +176,16 @@ class RunDriver(RunThreads):
             await self._commit(
                 run, fields, cp, [self._event(run, *self._selected(**choice))])
         return True
+
+    def _loop_to_keep(self, run: Run) -> str | None:
+        """The loop the run stays in if the Router fails: its own, if that can go on."""
+        if run.record.get("loop") is None:
+            return None
+        try:
+            self._stored_args(run, self._loop(run.loop))
+        except StoredArgsError:
+            return None
+        return run.loop
 
     async def _stream(self, run: Run, graph) -> list[Any]:
         """Run the graph on from the thread's checkpoint until it stops, or until the run is

@@ -2,6 +2,7 @@
 request landing at each of their nodes."""
 
 import asyncio
+import contextlib
 import copy
 import json
 import random
@@ -12,6 +13,7 @@ from agentloop.config import L2Config
 from agentloop.llm.client import LLMResponse, Usage
 from agentloop.loop.state import OUTCOME_UNKNOWN, UNEXECUTED
 from agentloop.mcp.state_store import InMemoryStateStore
+from agentloop.mcp.tool_gateway import ToolGateway
 from agentloop.models import ApiError, CreateRun, EditIn, ResumeIn
 from agentloop.web.app import Services
 from conftest import (
@@ -43,8 +45,8 @@ async def test_graph_args_invalid_422(client):
     assert r.status_code == 422
 
 async def test_evaluator_optimizer_rounds(client, fake_llm):
-    fake_llm.load([{"text": "v1"}, {"json": {"scores": {"正確": 5}, "total": 5, "critique": "不夠"}},
-                   {"text": "v2"}, {"json": {"scores": {"正確": 9}, "total": 9, "critique": "好"}}, {"text": "t"}])
+    fake_llm.load([{"text": "v1"}, {"json": {"scores": {"c1": 5}, "total": 5, "critique": "不夠"}},
+                   {"text": "v2"}, {"json": {"scores": {"c1": 9}, "total": 9, "critique": "好"}}, {"text": "t"}])
     sid, rid = await start_run(client, "寫一段", loop="graph:evaluator_optimizer", graph_args={"rubric": ["正確"]})
     events = await wait_run_events(client, rid, until="run.result")
     assert [e["data"]["total"] for e in events if e["type"] == "evaluation"] == [5, 9] and events[-1]["data"]["text"] == "v2"
@@ -62,7 +64,7 @@ def _verdict(graph, passed, critique="意見"):
     if graph == REFLEXION:
         return {"passed": passed, "critique": critique}
     score = 9 if passed else 5
-    return {"scores": {"正確": score, "簡短": score}, "total": score, "critique": critique}
+    return {"scores": {"c1": score, "c2": score}, "total": score, "critique": critique}
 
 
 async def _post(client, rid, action, expect=200, **body):
@@ -175,6 +177,22 @@ def no_titles(monkeypatch):
                         lambda *args: None)
 
 
+@contextlib.asynccontextmanager
+async def _bare(cfg, store, llm, client_for):
+    services = Services.assemble(cfg, store=store, tools=ToolGateway({}), llm=llm)
+    try:
+        yield client_for(services)
+    finally:
+        await services.shutdown()
+
+
+@pytest.fixture
+async def bare_client(cfg, store, app_llm, client_for):
+    """client without an MCP server, which takes most of a short test's time."""
+    async with _bare(cfg, store, app_llm, client_for) as client:
+        yield client
+
+
 async def _start(client, graph, prompt="原始要求", limits=None, **args):
     _, rid = await start_run(client, prompt, loop=graph, limits=limits,
                              graph_args={**ARGS[graph], **args})
@@ -213,7 +231,11 @@ async def test_what_the_check_is_sent(client, rounds_llm, graph):
     assert "第1稿" not in _all_text(second)
     if graph == OPTIMIZER:
         scores = first["output_schema"]["properties"]["scores"]
-        assert list(scores["properties"]) == scores["required"] == ["正確", "簡短"]
+        assert list(scores["properties"]) == scores["required"] == ["c1", "c2"]
+        assert [p["description"] for p in scores["properties"].values()] == ["正確", "簡短"]
+        assert "c1. 正確\nc2. 簡短" in _all_text(first)
+        feedback = _text(rounds_llm.requests[3]["messages"][-1])
+        assert "正確：5" in feedback and "c1" not in feedback
 
 
 async def test_the_evaluation_of_reflexion(client, rounds_llm):
@@ -232,38 +254,38 @@ async def test_the_evaluation_of_the_optimizer(client, rounds_llm):
 
 
 @both
-async def test_passing_at_once(client, fake_llm, graph):
+async def test_passing_at_once(bare_client, fake_llm, graph):
     fake_llm.load([{"text": "a"}, {"json": _verdict(graph, True, "")}])
-    rid = await _start(client, graph)
-    assert (await wait_status(client, rid, "completed"))["result"] == "a"
-    assert await _rounds(client, rid) == [1]
+    rid = await _start(bare_client, graph)
+    assert (await wait_status(bare_client, rid, "completed"))["result"] == "a"
+    assert await _rounds(bare_client, rid) == [1]
 
 
 @both
-async def test_one_round_is_one_answer(client, fake_llm, graph):
+async def test_one_round_is_one_answer(bare_client, fake_llm, graph):
     fake_llm.load([{"text": "a"}, {"json": _verdict(graph, False)}])
-    rid = await _start(client, graph, max_rounds=1)
-    assert (await wait_status(client, rid, "completed"))["result"] == "a"
+    rid = await _start(bare_client, graph, max_rounds=1)
+    assert (await wait_status(bare_client, rid, "completed"))["result"] == "a"
 
 
 @pytest.mark.parametrize("total, threshold, passes", [
     (8, 8, True), (7.9, 8, False), (0, 0, True), (9.5, 10, False), (10, 10, True)])
 async def test_the_total_is_the_models_and_reaching_the_threshold_is_enough(
-        client, fake_llm, total, threshold, passes):
-    verdict = {"scores": {"正確": 1, "簡短": 1}, "total": total, "critique": "c"}
+        bare_client, fake_llm, total, threshold, passes):
+    verdict = {"scores": {"c1": 1, "c2": 1}, "total": total, "critique": "c"}
     fake_llm.load([{"text": "a"}, {"json": verdict}, {"text": "b"},
                    {"json": _verdict(OPTIMIZER, True) | {"total": 10}}])
-    rid = await _start(client, OPTIMIZER, threshold=threshold)
-    assert (await wait_status(client, rid, "completed"))["result"] == ("a" if passes else "b")
+    rid = await _start(bare_client, OPTIMIZER, threshold=threshold)
+    assert (await wait_status(bare_client, rid, "completed"))["result"] == ("a" if passes else "b")
 
 
 @both
-async def test_an_empty_answer_and_an_empty_critique(client, fake_llm, graph):
+async def test_an_empty_answer_and_an_empty_critique(bare_client, fake_llm, graph):
     """Neither may leave an empty text or two user messages in a row."""
     fake_llm.load([{}, {"json": _verdict(graph, False, "")}, {"text": "b"},
                    {"json": _verdict(graph, True)}])
-    rid = await _start(client, graph)
-    assert (await wait_status(client, rid, "completed"))["result"] == "b"
+    rid = await _start(bare_client, graph)
+    assert (await wait_status(bare_client, rid, "completed"))["result"] == "b"
     [message] = fake_llm.requests[2]["messages"]
     assert all(b["text"].strip() for b in message["content"])
 
@@ -274,10 +296,11 @@ BAD = {
     REFLEXION: [{}, {"passed": True}, {"critique": "x"}, {"passed": "yes", "critique": "x"}, [],
                 None, {"passed": True, "critique": "x", "more": 1}],
     OPTIMIZER: [
-        {}, None, {**_verdict(OPTIMIZER, True), "scores": {"正確": 9}},
+        {}, None, {**_verdict(OPTIMIZER, True), "scores": {"c1": 9}},
         {**_verdict(OPTIMIZER, True), "scores": {}},
-        {**_verdict(OPTIMIZER, True), "scores": {"正確": 9, "簡短": 9, "別的": 9}},
-        *[{**_verdict(OPTIMIZER, True), "scores": {"正確": 9, "簡短": bad}}
+        {**_verdict(OPTIMIZER, True), "scores": {"c1": 9, "c2": 9, "c3": 9}},
+        {**_verdict(OPTIMIZER, True), "scores": {"正確": 9, "簡短": 9}},
+        *[{**_verdict(OPTIMIZER, True), "scores": {"c1": 9, "c2": bad}}
           for bad in (float("nan"), float("inf"), -1, 10.5, "9", True, None, 10**400)],
         *[{**_verdict(OPTIMIZER, True), "total": bad}
           for bad in (float("nan"), float("-inf"), 18, -1, "9", None)]],
@@ -288,24 +311,24 @@ bad_verdicts = pytest.mark.parametrize(
 
 
 @bad_verdicts
-async def test_a_bad_verdict_is_asked_for_again(client, fake_llm, graph, bad):
+async def test_a_bad_verdict_is_asked_for_again(bare_client, fake_llm, graph, bad):
     fake_llm.load([{"text": "a"}, {"json": bad}, {"json": _verdict(graph, True)}])
-    rid = await _start(client, graph)
-    run = await wait_status(client, rid, "completed")
+    rid = await _start(bare_client, graph)
+    run = await wait_status(bare_client, rid, "completed")
     assert run["result"] == "a" and run["usage"]["tokens"] == 6  # the bad one was paid for
-    assert await _rounds(client, rid) == [1]
+    assert await _rounds(bare_client, rid) == [1]
 
 
 @both
-async def test_a_verdict_bad_every_time_pauses_the_run(client, fake_llm, graph):
+async def test_a_verdict_bad_every_time_pauses_the_run(bare_client, fake_llm, graph):
     fake_llm.load([{"text": "a"}, *[{"json": BAD[graph][2]}] * 3])
-    rid = await _start(client, graph)
-    run = await wait_status(client, rid, "paused", reason="llm_error")
+    rid = await _start(bare_client, graph)
+    run = await wait_status(bare_client, rid, "paused", reason="llm_error")
     assert run["detail"] and run["usage"]["tokens"] == 8 and run["usage"]["steps"] == 1
-    assert await _rounds(client, rid) == []
+    assert await _rounds(bare_client, rid) == []
     fake_llm.load([{"json": _verdict(graph, True)}])
-    await _post(client, rid, "resume")
-    assert (await wait_status(client, rid, "completed"))["result"] == "a"
+    await _post(bare_client, rid, "resume")
+    assert (await wait_status(bare_client, rid, "completed"))["result"] == "a"
 
 
 @pytest.mark.parametrize("failure", ["refusal", "schema_enforcement_failed"])
@@ -342,25 +365,25 @@ async def test_the_step_limit_is_checked_before_every_llm_node(client, rounds_ll
 
 
 @both
-async def test_checks_count_toward_the_token_limit(client, fake_llm, graph):
+async def test_checks_count_toward_the_token_limit(bare_client, fake_llm, graph):
     spent = {"usage": {"input_tokens": 40, "output_tokens": 10}}
     fake_llm.load([{"text": "a", **spent}, {"json": _verdict(graph, False), **spent}])
-    rid = await _start(client, graph, limits={"tokens": 100})
-    run = await wait_status(client, rid, "paused", reason="limit_tokens")  # before round 2
-    assert run["usage"]["tokens"] == 100 and await _rounds(client, rid) == [1]
+    rid = await _start(bare_client, graph, limits={"tokens": 100})
+    run = await wait_status(bare_client, rid, "paused", reason="limit_tokens")  # before round 2
+    assert run["usage"]["tokens"] == 100 and await _rounds(bare_client, rid) == [1]
     fake_llm.load([{"text": "b", **spent}, {"json": _verdict(graph, True), **spent}])
-    await _post(client, rid, "resume", limits={"tokens": 150})
-    await wait_status(client, rid, "paused", reason="limit_tokens")  # before the second check
-    await _post(client, rid, "resume", limits={"tokens": 1000})
-    assert (await wait_status(client, rid, "completed"))["usage"]["tokens"] == 200
+    await _post(bare_client, rid, "resume", limits={"tokens": 150})
+    await wait_status(bare_client, rid, "paused", reason="limit_tokens")  # before the second check
+    await _post(bare_client, rid, "resume", limits={"tokens": 1000})
+    assert (await wait_status(bare_client, rid, "completed"))["usage"]["tokens"] == 200
 
 
 @both
-async def test_a_limit_between_two_tries_at_a_verdict(client, fake_llm, graph):
+async def test_a_limit_between_two_tries_at_a_verdict(bare_client, fake_llm, graph):
     fake_llm.load([{"text": "a"}, {"json": {}}])
-    rid = await _start(client, graph, limits={"tokens": 4})
-    await wait_status(client, rid, "paused", reason="limit_tokens")
-    assert len(fake_llm.requests) == 2 and await _rounds(client, rid) == []
+    rid = await _start(bare_client, graph, limits={"tokens": 4})
+    await wait_status(bare_client, rid, "paused", reason="limit_tokens")
+    assert len(fake_llm.requests) == 2 and await _rounds(bare_client, rid) == []
 
 
 # -- stop, crash, outage and edit during each LLM call
@@ -480,35 +503,35 @@ async def test_an_edit_at_any_node(client, rounds_llm, restart, graph, at, how):
 
 
 @both
-async def test_an_edit_after_the_last_round_gets_rounds_of_its_own(client, gated_llm, graph):
-    rid = await _start(client, graph, max_rounds=2)
+async def test_an_edit_after_the_last_round_gets_rounds_of_its_own(bare_client, gated_llm, graph):
+    rid = await _start(bare_client, graph, max_rounds=2)
     for n in (1, 2):
         gated_llm.release(f"v{n}")
         if n == 1:
             gated_llm.release_turn({"json": _verdict(graph, False)})
     await gated_llm.wait_called(4)
-    await _post(client, rid, "edit", prompt="再短一點")
+    await _post(bare_client, rid, "edit", prompt="再短一點")
     gated_llm.release_turn({"json": _verdict(graph, False)})  # it would have ended the run
     for n in (3, 4):
         gated_llm.release(f"v{n}")
         gated_llm.release_turn({"json": _verdict(graph, False)})
-    assert (await wait_status(client, rid, "completed"))["result"] == "v4"
-    assert await _rounds(client, rid) == [1, 2, 1, 2]
-    assert len(await _of(client, rid, "run.result")) == 1
+    assert (await wait_status(bare_client, rid, "completed"))["result"] == "v4"
+    assert await _rounds(bare_client, rid) == [1, 2, 1, 2]
+    assert len(await _of(bare_client, rid, "run.result")) == 1
 
 
 @both
-async def test_an_edit_in_a_round_does_not_count_the_rounds_anew(client, gated_llm, graph):
-    rid = await _start(client, graph, max_rounds=2)
+async def test_an_edit_in_a_round_does_not_count_the_rounds_anew(bare_client, gated_llm, graph):
+    rid = await _start(bare_client, graph, max_rounds=2)
     gated_llm.release("v1")
     gated_llm.release_turn({"json": _verdict(graph, False)})
     await gated_llm.wait_called(3)
-    await _post(client, rid, "edit", prompt="再短一點")
+    await _post(bare_client, rid, "edit", prompt="再短一點")
     gated_llm.release("v2")
     gated_llm.release("v3")
     gated_llm.release_turn({"json": _verdict(graph, False)})
-    assert (await wait_status(client, rid, "completed"))["result"] == "v3"
-    assert await _rounds(client, rid) == [1, 2]
+    assert (await wait_status(bare_client, rid, "completed"))["result"] == "v3"
+    assert await _rounds(bare_client, rid) == [1, 2]
 
 
 @both
@@ -641,8 +664,8 @@ async def test_a_sub_agent_cannot_be_a_graph(client, fake_llm, graph):
 
 # -- /loops and graph_args
 
-async def test_every_loop_is_described(client):
-    loops = (await client.get("/loops")).json()
+async def test_every_loop_is_described(bare_client):
+    loops = (await bare_client.get("/loops")).json()
     assert [l["name"] for l in loops] == ["react", "plan_execute", REFLEXION, OPTIMIZER]
     for loop in loops:
         graph = loop["name"].startswith("graph:")
@@ -664,28 +687,28 @@ async def _create(client, body):
 
 @pytest.mark.parametrize("graph, args, field", [
     (REFLEXION, None, "success_criteria"), (REFLEXION, {}, "success_criteria"),
-    *[(REFLEXION, {"success_criteria": bad}, "success_criteria") for bad in ("", "  ", 1, None)],
+    *[(REFLEXION, {"success_criteria": bad}, "success_criteria") for bad in ("", "  ", 1, None, "x" * 2001)],
     *[(REFLEXION, {"success_criteria": "x", "max_rounds": bad}, "max_rounds")
-      for bad in (0, 11, -1, 1.5, "many", None, float("nan"))],
+      for bad in (0, 11, -1, 1.5, "many", "3", True, None, float("nan"))],
     (REFLEXION, {"success_criteria": "x", "rubric": ["y"]}, "rubric"),
     (OPTIMIZER, None, "rubric"),
     *[(OPTIMIZER, {"rubric": bad}, "rubric")
-      for bad in ([], "x", ["x"] * 21, ["x", ""], [" "], [1], None)],
+      for bad in ([], "x", ["x"] * 21, ["x", ""], [" "], [1], ["x" * 2001], None)],
     *[(OPTIMIZER, {"rubric": ["x"], "threshold": bad}, "threshold")
-      for bad in (-0.1, 10.1, "high", None, float("nan"), float("inf"))],
-    *[(OPTIMIZER, {"rubric": ["x"], "max_rounds": bad}, "max_rounds") for bad in (0, 11)],
+      for bad in (-0.1, 10.1, "high", "8", True, None, float("nan"), float("inf"))],
+    *[(OPTIMIZER, {"rubric": ["x"], "max_rounds": bad}, "max_rounds") for bad in (0, 11, True, "3")],
     (OPTIMIZER, {"rubric": ["x"], "max_round": 1}, "max_round"),
 ])
-async def test_bad_graph_args_are_refused(client, store, graph, args, field):
-    r = await _create(client, {"loop": graph, "graph_args": args})
+async def test_bad_graph_args_are_refused(bare_client, store, graph, args, field):
+    r = await _create(bare_client, {"loop": graph, "graph_args": args})
     assert r.status_code == 422
     assert field in {error["loc"][0] for error in r.json()["detail"]}
     assert await store.run_list() == []
 
 
 @pytest.mark.parametrize("loop", ["react", "plan_execute", "auto", None])
-async def test_graph_args_for_a_loop_that_takes_none(client, loop):
-    r = await _create(client, {"loop": loop, "graph_args": {"max_rounds": 1}})
+async def test_graph_args_for_a_loop_that_takes_none(bare_client, loop):
+    r = await _create(bare_client, {"loop": loop, "graph_args": {"max_rounds": 1}})
     assert r.status_code == 422
 
 
@@ -696,19 +719,40 @@ async def test_graph_args_for_a_loop_that_takes_none(client, loop):
     (OPTIMIZER, {"rubric": ["x"]}, {"rubric": ["x"], "threshold": 8.0, "max_rounds": 3}),
     (OPTIMIZER, {"rubric": [str(i) for i in range(20)], "threshold": 0, "max_rounds": 1},
      {"rubric": [str(i) for i in range(20)], "threshold": 0.0, "max_rounds": 1}),
+    (OPTIMIZER, {"rubric": [" " + "字" * 2000], "threshold": 8},
+     {"rubric": ["字" * 2000], "threshold": 8.0, "max_rounds": 3}),
 ])
 async def test_the_record_keeps_the_args_with_their_defaults(
-        client, full_semaphore, graph, given, kept):
-    _, rid = await start_run(client, "q", loop=graph, graph_args=given)
-    run = await _record(client, rid)
+        bare_client, full_semaphore, graph, given, kept):
+    _, rid = await start_run(bare_client, "q", loop=graph, graph_args=given)
+    run = await _record(bare_client, rid)
     assert (run["loop"], run["graph_args"]) == (graph, kept)
 
 
-async def test_a_criterion_named_twice_is_scored_once(client, fake_llm):
-    fake_llm.load([{"text": "a"}, {"json": {"scores": {"x": 9}, "total": 9, "critique": ""}}])
-    _, rid = await start_run(client, "q", loop=OPTIMIZER, graph_args={"rubric": ["x", "x"]})
-    await wait_status(client, rid, "completed")
-    assert fake_llm.requests[1]["output_schema"]["properties"]["scores"]["required"] == ["x"]
+async def test_a_criterion_named_twice_is_scored_once(bare_client, fake_llm):
+    fake_llm.load([{"text": "a"},
+                   {"json": {"scores": {"c1": 9, "c2": 8}, "total": 9, "critique": ""}}])
+    _, rid = await start_run(bare_client, "q", loop=OPTIMIZER,
+                             graph_args={"rubric": ["y", "x", " y ", "x"]})
+    run = await wait_status(bare_client, rid, "completed")
+    assert run["graph_args"]["rubric"] == ["y", "x"]
+    [evaluation] = await _of(bare_client, rid, "evaluation")
+    assert evaluation["rubric"] == ["y", "x"] and evaluation["scores"] == {"y": 9, "x": 8}
+
+
+async def test_a_newly_registered_graph_is_listed(cfg, store, fake_llm, client_for, monkeypatch):
+    from agentloop.loop.graphs import registry
+    from agentloop.loop.graphs.rounds import RoundsArgs
+    from agentloop.loop.registry import default_registry
+
+    monkeypatch.setattr(registry, "_graphs", dict(registry._graphs))
+    build = lambda deps, args: None  # noqa: E731
+    registry.register_graph("graph:mine", build, RoundsArgs, "我的")
+    assert default_registry().get("graph:mine").builder is build
+    async with _bare(cfg, store, fake_llm, client_for) as client:
+        [mine] = [l for l in (await client.get("/loops")).json() if l["name"] == "graph:mine"]
+    assert (mine["kind"], mine["description"]) == ("graph", "我的")
+    assert mine["args_defaults"] == {"max_rounds": 3}
 
 
 def test_register_graph():
@@ -725,14 +769,14 @@ def test_register_graph():
 
 @both
 @pytest.mark.parametrize("to", ["react", "auto", "plan_execute"])
-async def test_from_a_graph_to_a_loop(client, gated_llm, graph, to):
-    rid = await _start(client, graph)
+async def test_from_a_graph_to_a_loop(bare_client, gated_llm, graph, to):
+    rid = await _start(bare_client, graph)
     gated_llm.release("初稿")
     await gated_llm.wait_called(2)
-    await _post(client, rid, "stop")
+    await _post(bare_client, rid, "stop")
     gated_llm.release_turn({"json": _verdict(graph, False)})
-    await wait_status(client, rid, "paused")
-    await _post(client, rid, "resume", loop=to)
+    await wait_status(bare_client, rid, "paused")
+    await _post(bare_client, rid, "resume", loop=to)
     await gated_llm.wait_called(3)
     if to == "auto":
         offered = gated_llm.requests[2]["output_schema"]["properties"]["loop"]["enum"]
@@ -743,41 +787,41 @@ async def test_from_a_graph_to_a_loop(client, gated_llm, graph, to):
     assert "原始要求" in _text(message) and "初稿" in _text(message)
     if to != "plan_execute":
         gated_llm.release("done")
-        run = await wait_status(client, rid, "completed")
+        run = await wait_status(bare_client, rid, "completed")
         assert (run["loop"], run["graph_args"], run["result"]) == ("react", None, "done")
-        assert await _rounds(client, rid) == [1]
+        assert await _rounds(bare_client, rid) == [1]
 
 
 @both
-async def test_a_router_that_fails_leaves_the_run_in_its_graph(client, gated_llm, graph):
-    rid = await _start(client, graph)
+async def test_a_router_that_fails_leaves_the_run_in_its_graph(bare_client, gated_llm, graph):
+    rid = await _start(bare_client, graph)
     await gated_llm.wait_called(1)
-    await _post(client, rid, "stop")
+    await _post(bare_client, rid, "stop")
     gated_llm.release("初稿")
-    await wait_status(client, rid, "paused")
-    before = await _record(client, rid)
-    await _post(client, rid, "resume", loop="auto")
+    await wait_status(bare_client, rid, "paused")
+    before = await _record(bare_client, rid)
+    await _post(bare_client, rid, "resume", loop="auto")
     gated_llm.release_turn({"stop_reason": "refusal"})
     gated_llm.release_turn({"json": _verdict(graph, True)})
-    run = await wait_status(client, rid, "completed")
+    run = await wait_status(bare_client, rid, "completed")
     assert all(run[key] == before[key] for key in ("loop", "graph_args", "thread_id"))
 
 
 @both
 @pytest.mark.parametrize("more", [{}, {"edit_prompt": "更多"}])
-async def test_a_graph_cannot_be_switched_to_without_its_args(client, gated_llm, graph, more):
+async def test_a_graph_cannot_be_switched_to_without_its_args(bare_client, gated_llm, graph, more):
     """resume takes no graph_args, and both graphs need some: 422, and nothing has changed."""
-    _, rid = await start_run(client, "q")
+    _, rid = await start_run(bare_client, "q")
     await gated_llm.wait_called(1)
-    await _post(client, rid, "stop")
+    await _post(bare_client, rid, "stop")
     gated_llm.release("一半")
-    await wait_status(client, rid, "paused")
-    before = await _record(client, rid)
-    reply = await _post(client, rid, "resume", 422, loop=graph, **more)
+    await wait_status(bare_client, rid, "paused")
+    before = await _record(bare_client, rid)
+    reply = await _post(bare_client, rid, "resume", 422, loop=graph, **more)
     assert reply["detail"][0]["loc"] == [next(iter(ARGS[graph]))]
-    assert await _record(client, rid) == before
-    await _post(client, rid, "resume")
-    assert (await wait_status(client, rid, "completed"))["result"] == "一半"
+    assert await _record(bare_client, rid) == before
+    await _post(bare_client, rid, "resume")
+    assert (await wait_status(bare_client, rid, "completed"))["result"] == "一半"
 
 
 @both
@@ -793,21 +837,74 @@ async def test_naming_the_graph_the_run_has_changes_nothing(client, rounds_llm, 
 
 # -- stored args that are no longer valid
 
-@pytest.mark.parametrize("more", [{}, {"edit_prompt": "x"}, {"loop": "react"}, {"loop": "auto"}])
+async def _args_spoilt(client, llm, store, fake_mcp, restart, graph, crashed):
+    """A run stopped with an answer, or cut off in its tools, whose stored args then turn out
+    not to hold: (a client of the next process, its id)."""
+    rid = await _start(client, graph)
+    await llm.wait_called(1)
+    if crashed:
+        reached = asyncio.Event()
+
+        async def stall():
+            reached.set()
+            await asyncio.Event().wait()
+
+        fake_mcp.stall = stall
+        llm.release_turn({"text": "初稿", "tool_calls": [SEARCH]})
+        async with asyncio.timeout(5):
+            await reached.wait()
+    else:
+        await _post(client, rid, "stop")
+        llm.release("初稿")
+        await wait_status(client, rid, "paused")
+    await client.services.shutdown()
+    fake_mcp.stall = None
+    store._runs[rid]["graph_args"] = {"max_rounds": 99}
+    return await restart(client), rid
+
+
+@pytest.mark.parametrize("edit", [{}, {"edit_prompt": "更多"}])
+@pytest.mark.parametrize("to", ["react", "plan_execute", "auto", "failed router"])
+@pytest.mark.parametrize("crashed", [False, True])
+@both
+async def test_another_loop_can_take_over_from_args_that_no_longer_hold(
+        client, gated_llm, store, fake_mcp, restart, graph, crashed, to, edit):
+    client, rid = await _args_spoilt(
+        client, gated_llm, store, fake_mcp, restart, graph, crashed)
+    await _post(client, rid, "resume", loop="auto" if to == "failed router" else to, **edit)
+    await gated_llm.wait_called(2)
+    if to in ("auto", "failed router"):
+        assert _asks_for(gated_llm.requests[1]) == "router"
+        gated_llm.release_turn({"json": {"loop": "react", "reason": "r"}} if to == "auto"
+                               else {"stop_reason": "refusal"})
+        await gated_llm.wait_called(3)
+    if to == "plan_execute":
+        assert "steps" in gated_llm.requests[-1]["output_schema"]["properties"]
+    [message] = gated_llm.requests[-1]["messages"]
+    assert "原始要求" in _text(message) and "初稿" in _text(message)
+    assert _text(message).count("更多") == len(edit)
+    if to == "plan_execute":
+        gated_llm.release_turn({"json": {"steps": ["a"]}})
+    gated_llm.release("done")
+    if to == "plan_execute":
+        gated_llm.release_turn({"json": {"done": True}})
+    run = await wait_status(client, rid, "completed")
+    loop = to if to == "plan_execute" else "react"
+    assert (run["loop"], run["graph_args"], run["result"]) == (loop, None, "done")
+    selected = (await _of(client, rid, "loop.selected"))[-1]
+    assert selected["loop"] == loop
+    if to == "failed router":
+        assert selected["reason"] == "Router 失敗，預設 ReAct"
+
+
+@pytest.mark.parametrize("more", [{}, {"edit_prompt": "x"}, {"loop": "same"}])
 @pytest.mark.parametrize("crashed", [False, True])
 @both
 async def test_stored_args_that_no_longer_hold_fail_the_run(
-        client, gated_llm, store, restart, graph, crashed, more):
-    rid = await _start(client, graph)
-    await gated_llm.wait_called(1)
-    if not crashed:
-        await _post(client, rid, "stop")
-        gated_llm.release("初稿")
-        await wait_status(client, rid, "paused")
-    await client.services.shutdown()
-    store._runs[rid]["graph_args"] = {"max_rounds": 99}
-    client = await restart(client)
-    await _post(client, rid, "resume", **more)
+        client, gated_llm, store, fake_mcp, restart, graph, crashed, more):
+    client, rid = await _args_spoilt(
+        client, gated_llm, store, fake_mcp, restart, graph, crashed)
+    await _post(client, rid, "resume", **{k: graph if k == "loop" else v for k, v in more.items()})
     run = await wait_status(client, rid, "failed")
     assert all(part in run["detail"] for part in ("graph_args", graph, "max_rounds"))
     assert (await _of(client, rid, "run.status"))[-1]["detail"] == run["detail"]

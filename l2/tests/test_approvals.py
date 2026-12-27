@@ -1005,7 +1005,7 @@ class _Editing:
                 usage=Usage(input_tokens=1, output_tokens=1),
                 json={"steps": ["a", "b"]} if "steps" in asked
                 else {"passed": self.tired, "critique": "c"} if "passed" in asked
-                else {"scores": {"r": 5}, "total": 9 if self.tired else 5, "critique": "c"}
+                else {"scores": {"c1": 5}, "total": 9 if self.tired else 5, "critique": "c"}
                 if "scores" in asked
                 else {"done": True} if self.tired else {"done": False, "plan": ["c"]})
         content = []

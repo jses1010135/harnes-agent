@@ -6,7 +6,7 @@ from pydantic import Field
 from agentloop.loop.deps import LoopDeps
 from agentloop.loop.graphs.registry import register_graph
 from agentloop.loop.graphs.rounds import (
-    NonBlank, RoundsArgs, Verdict, build_rounds, further_rounds_input, work_to_check)
+    Criterion, RoundsArgs, Verdict, build_rounds, further_rounds_input, work_to_check)
 from agentloop.loop.structured import structured
 
 CHECK_SCHEMA = {
@@ -21,7 +21,7 @@ CHECK_SCHEMA = {
 
 
 class ReflexionArgs(RoundsArgs):
-    success_criteria: NonBlank = Field(description="回答要符合的成功條件")
+    success_criteria: Criterion = Field(description="回答要符合的成功條件")
 
 
 def build_reflexion(deps: LoopDeps, args: ReflexionArgs) -> StateGraph:

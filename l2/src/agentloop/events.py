@@ -10,6 +10,7 @@ import contextlib
 import logging
 from collections import deque
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 
 from agentloop.mcp.state_store import StateNotFound, StateStore
 from agentloop.models import ACTIVE_STATUSES, Event
@@ -37,6 +38,13 @@ def _from_stored(root_run_id: str, record: dict) -> Event:
 
 def _says_over(ev: Event) -> bool:
     return ev["type"] == "run.status" and ev["data"].get("status") not in ACTIVE_STATUSES
+
+
+@dataclass(frozen=True)
+class _NoMoreOf:
+    """In a root run's listeners' queues: the child's last event will not come."""
+
+    run_id: str
 
 
 class _Listener:
@@ -96,14 +104,15 @@ class EventHub:
                 del cache[min(cache)]  # not the first put: publishing can be out of order
             self._latest[root_run_id] = max(ev["seq"], self._latest.get(root_run_id, 0))
             if _says_over(ev):
-                self.child_ended(ev["run_id"])
+                self._children.pop(ev["run_id"], None)
         self._send(root_run_id, ev)
 
     def finish(self, root_run_id: str) -> None:
         """The run has ended: its cache is dropped once nobody is listening. Its events
         are read from the store from then on."""
         self._finished.add(root_run_id)
-        self._children = {c: root for c, root in self._children.items() if root != root_run_id}
+        for child in [c for c, root in self._children.items() if root == root_run_id]:
+            self.child_ended(child)
         if not self._listeners.get(root_run_id):
             self._forget(root_run_id)
 
@@ -116,9 +125,11 @@ class EventHub:
         self._children[run_id] = root_run_id
 
     def child_ended(self, run_id: str) -> None:
-        """No event of the child is still to come. Known without this once the one that says
-        it is over is published."""
-        self._children.pop(run_id, None)
+        """No event of the child is still to come: its subscribers' streams end. Known without
+        this once the one that says it is over is published."""
+        root = self._children.pop(run_id, None)
+        if root is not None:
+            self._send(root, _NoMoreOf(run_id))
 
     async def stored(self, root_run_id: str) -> list[Event]:
         """The whole log."""
@@ -230,6 +241,10 @@ class EventHub:
             if over:  # and the event that says so was seen, or was never stored
                 return
             while (ev := await listener.get()) is not None:
+                if isinstance(ev, _NoMoreOf):
+                    if ev.run_id == run_id:
+                        return
+                    continue
                 seq = ev["seq"]
                 if seq is not None:
                     if seq <= last:

@@ -953,6 +953,88 @@ async def test_a_stream_ends_if_the_end_of_a_left_over_child_is_refused(
     assert await _all_of(services.events, cid)  # it does not wait for what may never come
 
 
+async def test_an_open_stream_ends_if_the_end_of_the_child_is_refused(
+        client, gated_llm, store):
+    rid = await _with_child_at_work(client, gated_llm, _spawn())
+    cid = (await _children(client, rid))[0]["run_id"]
+    commit = store.commit
+
+    async def commits(commit_id, run_id, **kwargs):
+        if any(ev["data"].get("_run_id") == cid for ev in kwargs["events"]):
+            raise StateError("TOO_LARGE", "too large")
+        return await commit(commit_id, run_id, **kwargs)
+
+    stream = asyncio.create_task(_all_of(client.services.events, cid))
+    of_root = asyncio.create_task(_all_of(client.services.events, rid))
+    await asyncio.sleep(.05)
+    store.commit = commits
+    gated_llm.release(text="A=1")
+    gated_llm.release(text="p")
+    events = await stream
+    assert events and all(ev["run_id"] == cid for ev in events)
+    await wait_status(client, rid, "completed")
+    assert not of_root.done()
+    of_root.cancel()
+
+
+async def test_an_open_stream_ends_if_the_end_of_a_left_over_child_is_refused(
+        client, gated_llm, store, services_factory):
+    rid = await _with_child_at_work(client, gated_llm, _spawn())
+    cid = (await _children(client, rid))[0]["run_id"]
+    await client.services.shutdown()
+    commit = store.commit
+
+    async def commits(commit_id, run_id, **kwargs):
+        if any(ev["data"].get("_run_id") == cid for ev in kwargs["events"]):
+            raise StateError("TOO_LARGE", "too large")
+        return await commit(commit_id, run_id, **kwargs)
+
+    store.commit = commits
+    services = services_factory(store)
+    stream = asyncio.create_task(_all_of(services.events, cid))
+    await asyncio.sleep(.05)
+    await services.runs.recover()
+    assert await stream
+
+
+async def test_an_open_stream_of_a_child_ends_with_the_root(app_services, store):
+    """The end of the child was kept, and refused later: the root has failed with it."""
+    sid = await store.session_create({})
+    rid = await store.run_create({"session_id": sid, "status": "running"})
+    cid = await store.run_create({"session_id": sid, "status": "running", "parent_run_id": rid})
+    hub = app_services.events
+    hub.child_started(rid, cid)
+    stream = asyncio.create_task(_all_of(hub, cid))
+    await asyncio.sleep(.02)
+    hub.finish(rid)
+    assert await stream == []
+
+
+async def test_a_left_over_child_is_not_said_to_run(
+        client, gated_llm, store, services_factory, client_for):
+    """In an outage before its end could be stored."""
+    rid = await _with_child_at_work(client, gated_llm, _spawn())
+    await client.services.shutdown()
+    services = services_factory(store)
+    client = client_for(services)
+    get, read = store.run_get, store.events_read
+
+    async def down(*args):
+        raise StateUnavailable("down")
+
+    store.events_read = down
+    await services.runs.recover()
+    store.run_get = down
+    reply = await client.get(f"/runs/{rid}")
+    store.run_get, store.events_read = get, read
+    assert reply.status_code == 503
+    await services.runs.recover()
+    store.run_get = down
+    reply = await client.get(f"/runs/{rid}")
+    store.run_get = get
+    assert [c["status"] for c in reply.json()["children"]] == ["aborted"]
+
+
 @pytest.mark.parametrize("known", [True, False])
 async def test_the_children_of_an_earlier_process_during_an_outage(
         client, gated_llm, store, services_factory, client_for, known):

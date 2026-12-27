@@ -21,13 +21,14 @@ from agentloop.loop.deps import LoopDeps
 from agentloop.loop.react import add_react
 from agentloop.loop.state import AgentState, further_input
 
-NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Criterion = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 
 
 class RoundsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    max_rounds: int = Field(3, ge=1, le=10, description="最多幾輪")
+    max_rounds: int = Field(3, strict=True, ge=1, le=10, description="最多幾輪")
 
 
 @dataclass

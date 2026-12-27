@@ -175,6 +175,14 @@ def build_fake_state_mcp(store: InMemoryStateStore) -> FastMCP:
 L3_MAX_REQUEST = 24 * 1024 * 1024  # agentknow.adapters.mcp.MAX_REQUEST_BODY
 
 
+class _Server(uvicorn.Server):
+    """Sees at once that it is to stop, not at the next tenth of a second."""
+
+    async def main_loop(self) -> None:
+        while not self.should_exit:
+            await asyncio.sleep(0.005)
+
+
 class LoopbackMcpServer:
     """A FastMCP server over Streamable HTTP on a loopback port; stop() and start() keep it."""
 
@@ -199,7 +207,7 @@ class LoopbackMcpServer:
         sock.listen()
         self.port = sock.getsockname()[1]
         app = self.build().http_app(path=self.path, **self._app_args)
-        server = uvicorn.Server(uvicorn.Config(
+        server = _Server(uvicorn.Config(
             app, log_config=None, access_log=False, lifespan="on", ws="none",
             timeout_graceful_shutdown=1))
         task = asyncio.create_task(server.serve(sockets=[sock]))

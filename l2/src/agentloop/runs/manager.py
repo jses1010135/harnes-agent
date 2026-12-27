@@ -28,7 +28,7 @@ from agentloop.runs.children import RunChildren
 from agentloop.runs.committer import PROBE_SECONDS
 from agentloop.runs.limits import Limits, Usage
 from agentloop.runs.run import Run
-from agentloop.runs.threads import StoredArgsError, thread_config
+from agentloop.runs.threads import StoredArgsError
 
 log = logging.getLogger(__name__)
 
@@ -213,10 +213,10 @@ class RunManager(RunChildren):
             # Without a loop in the request, a routing not done yet is still to be done.
             routed = body.loop == AUTO or (body.loop is None and run.to_route)
             spec = self._loop(run.loop if routed else body.loop or run.loop)
-            if run.record.get("loop") is not None:
+            if not routed and spec.name == run.record.get("loop"):
                 try:
-                    self._stored_args(run, self._loop(run.loop))
-                except StoredArgsError as error:  # nor could its thread be read
+                    self._stored_args(run, spec)
+                except StoredArgsError as error:  # another loop could still take over
                     await self._failed(run, str(error))
                     return run.summary
             edits = run.edits if body.edit_prompt is None else [*run.edits, body.edit_prompt]
@@ -226,7 +226,7 @@ class RunManager(RunChildren):
                 fields["edits_applied"] = len(edits)
             cp = None
             if run.record.get("cut_off"):
-                values = (await self._graph(run).aget_state(thread_config(run.thread_id))).values
+                values = await self._thread_values(run)
                 fields["cut_off"] = False
                 found = perhaps_run(values, self._services.tools.needs_approval)
                 fields["perhaps_run"] = [*(run.record.get("perhaps_run") or []), *found]
@@ -358,7 +358,8 @@ class RunManager(RunChildren):
             children = [self._as_known(r) for r in await self._store.run_list(record["session_id"])
                         if r.get("parent_run_id") == run_id]
         except StateUnavailable as error:
-            if run is None or run.left_over is None:
+            if run is None or run.left_over is None or any(
+                    child.status in ACTIVE_STATUSES for child in run.left_over):  # not at work
                 raise ApiError(503, error.message) from None
             return {"run": dict(run.record), "children": [
                 dict(child.record) for child in [*run.left_over, *run.children]]}
