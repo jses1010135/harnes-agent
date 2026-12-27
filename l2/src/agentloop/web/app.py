@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from agentloop.config import L2Config
+from agentloop.web import sse
 
 
 @dataclass
@@ -31,4 +32,5 @@ def create_app(services: Services) -> FastAPI:
         status = "ok" if state and all(mcp.values()) else "degraded"
         return {"status": status, "mcp": mcp, "state": state}
 
+    sse.mount(app, services)
     return app
