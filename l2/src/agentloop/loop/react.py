@@ -13,7 +13,7 @@ from langgraph.types import interrupt
 
 from agentloop.llm.client import validate_tool_input
 from agentloop.loop.deps import LoopDeps
-from agentloop.loop.state import AgentState
+from agentloop.loop.state import AgentState, tool_calls, tool_result
 from agentloop.mcp.tool_gateway import ToolInfo
 
 TRUNCATED_CALL = "工具呼叫未完成（輸出被截斷）"
@@ -40,12 +40,6 @@ def sendable(content: list[dict]) -> list[dict]:
     return kept + content[boundary:]
 
 
-def _calls(message: dict) -> list[dict]:
-    if message.get("role") != "assistant" or not isinstance(message.get("content"), list):
-        return []
-    return [b for b in message["content"] if b["type"] == "tool_use"]
-
-
 def _text(blocks: list[dict], kind: str) -> str:
     return "".join(b.get(kind) or "" for b in blocks if b["type"] == kind)
 
@@ -53,11 +47,6 @@ def _text(blocks: list[dict], kind: str) -> str:
 def _summary(value) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return text if len(text) <= _SUMMARY else text[:_SUMMARY] + "…"
-
-
-def _result(call: dict, text: str, is_error: bool) -> dict:
-    return {"type": "tool_result", "tool_use_id": call["id"], "content": text,
-            "is_error": is_error}
 
 
 def build_react(deps: LoopDeps) -> StateGraph:
@@ -94,12 +83,12 @@ def build_react(deps: LoopDeps) -> StateGraph:
         if response["stop_reason"] != "tool_use":
             # Cut off (max_tokens or the like): the calls are not run, but each needs a
             # result for the history to be valid, and the model goes on from there.
-            results = [_result(call, TRUNCATED_CALL, True) for call in calls]
+            results = [tool_result(call, TRUNCATED_CALL, True) for call in calls]
             return {"messages": [*added, {"role": "user", "content": results}]}
         return {"messages": added}
 
     def after_agent(state: AgentState) -> str:
-        calls = _calls(state["messages"][-1]) if state["messages"] else []
+        calls = tool_calls(state["messages"][-1]) if state["messages"] else []
         if not calls:
             return "agent" if state["messages"] and state["final"] is None else END
         if any(deps.tools.needs_approval(c["name"], c["input"]) for c in calls):
@@ -110,7 +99,7 @@ def build_react(deps: LoopDeps) -> StateGraph:
         """No side effects: asks for each call that needs it, one interrupt per call."""
         infos = listed()
         decisions = dict(state["decisions"])
-        for call in _calls(state["messages"][-1]):
+        for call in tool_calls(state["messages"][-1]):
             if call["id"] in decisions:
                 continue
             if not deps.tools.needs_approval(call["name"], call["input"]):
@@ -128,16 +117,16 @@ def build_react(deps: LoopDeps) -> StateGraph:
         name, args = call["name"], call["input"]
         if deps.tools.needs_approval(name, args):
             if decision is None:
-                return _result(call, "錯誤：這個工具呼叫沒有經過核准", True)
+                return tool_result(call, "錯誤：這個工具呼叫沒有經過核准", True)
             if decision.get("decision") != "approve":
-                return _result(call, f"使用者拒絕：{decision.get('reason') or ''}", True)
+                return tool_result(call, f"使用者拒絕：{decision.get('reason') or ''}", True)
         info = infos.get(name)
         problem = None if info is None else validate_tool_input(info["input_schema"], args)
         if problem is not None:
             await deps.emit("tool.error", {"tool": name, "args": _summary(args),
                                            "code": "INVALID_ARGUMENT", "message": problem})
             text = f"錯誤 INVALID_ARGUMENT: 參數不符合工具的 schema：{problem}"
-            return _result(call, text, True)
+            return tool_result(call, text, True)
         await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
         result = await deps.tools.call(name, args)
         if result["is_error"]:
@@ -148,12 +137,12 @@ def build_react(deps: LoopDeps) -> StateGraph:
         else:
             await deps.emit("tool.finished", {
                 "tool": name, "args": _summary(args), "result": _summary(result["text"])})
-        return _result(call, result["text"], result["is_error"])
+        return tool_result(call, result["text"], result["is_error"])
 
     async def tools(state: AgentState) -> dict:
         """Every call of the last turn, in order; their results are one user message."""
         infos = listed()
-        calls = _calls(state["messages"][-1])
+        calls = tool_calls(state["messages"][-1])
         results = [await run_call(call, infos, state["decisions"].get(call["id"]))
                    for call in calls]
         names = "、".join(dict.fromkeys(call["name"] for call in calls))

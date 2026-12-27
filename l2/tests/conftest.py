@@ -79,7 +79,11 @@ class GatedLLM:
                 await self._called.wait_for(lambda: len(self.requests) >= n)
 
     def release(self, text: str | None = None, tool_call: tuple[str, dict] | None = None):
-        self._released.put_nowait(_turn(text, tool_call))
+        self.release_turn(_turn(text, tool_call))
+
+    def release_turn(self, turn: dict) -> None:
+        """turn as in FakeLLM's script."""
+        self._released.put_nowait(turn)
 
 
 @pytest.fixture
@@ -236,6 +240,30 @@ async def wait_status(client, rid: str, wanted: str, reason: str | None = None,
         return run["status"] == wanted and (reason is None or run["pause_reason"] == reason)
 
     return await wait_until(get, reached, timeout)
+
+
+def assert_valid_history(messages: list[dict]) -> None:
+    """As the API takes it: user and assistant take turns, starting and ending with user,
+    and the results of a turn's calls, one each, open the next message."""
+    assert [m["role"] for m in messages] == [
+        "user" if i % 2 == 0 else "assistant" for i in range(len(messages))]
+    assert messages[-1]["role"] == "user"
+    calls: list[str] = []
+    for message in messages:
+        blocks = message["content"] if isinstance(message["content"], list) else []
+        if message["role"] == "assistant":
+            calls = [b["id"] for b in blocks if b["type"] == "tool_use"]
+            continue
+        results = [b["tool_use_id"] for b in blocks if b["type"] == "tool_result"]
+        assert sorted(results) == sorted(calls)
+        assert all(b["type"] == "tool_result" for b in blocks[:len(results)])
+
+
+def assert_valid_requests(llm) -> None:
+    """Every history the LLM double was sent."""
+    assert llm.requests
+    for request in llm.requests:
+        assert_valid_history(request["messages"])
 
 
 async def run_to_end(client, prompt: str, **kwargs) -> tuple[str, str]:

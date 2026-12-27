@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 
 from agentloop.config import L2Config
 from agentloop.mcp.state_store import StateUnavailable
-from agentloop.models import ApiError, CreateRun, PatchSession
+from agentloop.models import ApiError, CreateRun, EditIn, PatchSession, ResumeIn
 from agentloop.web import sse
 
 
@@ -76,6 +76,22 @@ def _mount_rest(app: FastAPI, services: Services) -> None:
     @app.get("/runs/{run_id}")
     async def get_run(run_id: str) -> dict:
         return await services.runs.get(run_id)
+
+    @app.post("/runs/{run_id}/stop")
+    async def stop_run(run_id: str) -> dict:
+        return await services.runs.stop(run_id)
+
+    @app.post("/runs/{run_id}/resume")
+    async def resume_run(run_id: str, body: ResumeIn) -> dict:
+        return await services.runs.resume(run_id, body)
+
+    @app.post("/runs/{run_id}/edit")
+    async def edit_run(run_id: str, body: EditIn) -> dict:
+        return await services.runs.edit(run_id, body)
+
+    @app.post("/runs/{run_id}/abort")
+    async def abort_run(run_id: str) -> dict:
+        return await services.runs.abort(run_id)
 
 
 def create_app(services: Services) -> FastAPI:

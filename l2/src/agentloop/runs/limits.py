@@ -1,7 +1,7 @@
 """A run's limits and what it has used of them (D11)."""
 
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from agentloop.config import LimitsConfig
 from agentloop.llm.client import Usage as LLMUsage
@@ -20,6 +20,10 @@ class Limits:
         if isinstance(given, LimitsIn):
             given = given.model_dump(exclude_none=True)
         return cls(**{**defaults.model_dump(), **(given or {})})
+
+    def replaced(self, given: LimitsIn) -> "Limits":
+        """These limits, with the ones given in their place."""
+        return replace(self, **given.model_dump(exclude_none=True))
 
     def to_dict(self) -> dict:
         return asdict(self)

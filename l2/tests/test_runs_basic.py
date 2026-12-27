@@ -370,7 +370,7 @@ async def _drive_again(client, rid):
     runs = client.services.runs
     run = _Run(await client.services.store.run_get(rid))
     runs._runs[rid] = run
-    runs._start(run, None)
+    runs._start(run)
     await runs.wait_idle()
 
 
