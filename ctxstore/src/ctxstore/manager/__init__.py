@@ -17,6 +17,7 @@ from ctxstore.manager.jsonstore import JsonStoreMixin
 from ctxstore.manager.memory import MemoryMixin
 from ctxstore.manager.messages import MessagesMixin
 from ctxstore.manager.search import SearchMixin
+from ctxstore.manager.state import StateMixin
 from ctxstore.tokenize import make_tokenizer
 
 _DIRS = ("db", "files/doc", "files/code", "json", "backups")
@@ -24,7 +25,7 @@ _DIRS = ("db", "files/doc", "files/code", "json", "backups")
 
 class StorageManager(
     MessagesMixin, MemoryMixin, FilesMixin, IndexMixin, SearchMixin, GraphMixin, JobsMixin,
-    JsonStoreMixin, CheckpointsMixin,
+    JsonStoreMixin, CheckpointsMixin, StateMixin,
 ):
     def __init__(
         self,
