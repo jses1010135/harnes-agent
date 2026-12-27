@@ -3,7 +3,8 @@ decisions on approvals, and recovers runs after a restart (D6, D10, D11, D13, D1
 
 It is built in layers, each a class in a module that knows only those below it:
 run.py (Run, one run's record) < commits.py (events, commits, statuses) < threads.py (graphs
-and their input) < driver.py (the run's task, steps, the Router) < this one (the requests).
+and their input) < driver.py (the run's task, steps, the Router) < children.py (sub-agents) <
+this one (the requests).
 
 A turn's approvals (runs/approvals.py) are collected here, and the graph is given them all
 in one resume when the last is decided: LangGraph keeps every resume value with the
@@ -23,8 +24,8 @@ from agentloop.models import (
     ACTIVE_STATUSES, ApiError, ApprovalIn, CreateRun, EditIn, Event, ResumeIn)
 from agentloop.runs.approvals import PENDING
 from agentloop.runs.commits import UNDER_WAY, error_detail
+from agentloop.runs.children import RunChildren
 from agentloop.runs.committer import PROBE_SECONDS
-from agentloop.runs.driver import RunDriver
 from agentloop.runs.limits import Limits, Usage
 from agentloop.runs.run import Run
 from agentloop.runs.threads import thread_config
@@ -54,7 +55,7 @@ def _to_the_end(request):
     return run
 
 
-class RunManager(RunDriver):
+class RunManager(RunChildren):
     def __init__(self, services):
         super().__init__(services)
         self._requests: set[asyncio.Task] = set()  # requests being served
@@ -146,17 +147,16 @@ class RunManager(RunDriver):
         return run
 
     async def _restarted(self, run: Run) -> None:
-        fields: dict = {}
-        if run.status in ("running", "pausing"):
-            fields["cut_off"] = True  # maybe in the middle of a tool
         if run.record.get("parent_run_id") is not None:
-            # Its events belong in the root's log, whose own pause says what happened.
-            run.approvals.void()
-            fields = {**fields, **run.approvals.fields(),
-                      "status": "paused", "pause_reason": "server_restart"}
+            # Its root starts another if it goes on. No event: its events belong in the root's
+            # log, whose own pause says what happened.
+            fields = {"status": "aborted", "pause_reason": None}
             await self.committer.commit(run.run_id, run_fields=fields)
             run.record.update(fields)
             return
+        fields = {}
+        if run.status in ("running", "pausing"):
+            fields["cut_off"] = True  # maybe in the middle of a tool
         self._runs[run.run_id] = run
         try:
             await self._set_status(run, "paused", "server_restart", fields=fields, events=[])
@@ -338,15 +338,19 @@ class RunManager(RunDriver):
             record = await self._store.run_get(run_id)
             if record is None:
                 raise ApiError(404, f"no run: {run_id}")
-            children = [r for r in await self._store.run_list(record["session_id"])
+            children = [self._as_known(r) for r in await self._store.run_list(record["session_id"])
                         if r.get("parent_run_id") == run_id]
         except StateUnavailable as error:
             if run is None:
                 raise ApiError(503, error.message) from None
-            return {"run": dict(run.record), "children": []}
-        if run is not None and run.unsaved:
-            record = {**record, **run.unsaved}
-        return {"run": record, "children": children}
+            return {"run": dict(run.record), "children": [
+                dict(r.record) for r in self._runs.values() if r.parent is run]}
+        return {"run": self._as_known(record), "children": children}
+
+    def _as_known(self, record: dict) -> dict:
+        """A stored record, with what the committer still has to send."""
+        run = self._runs.get(record["run_id"])
+        return record if run is None else {**record, **run.unsaved}
 
     # -- the end
 

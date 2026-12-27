@@ -846,7 +846,7 @@ async def test_a_child_run_is_recovered_but_takes_no_request(services_factory, s
     client = client_for(services_factory(store))
     await client.services.runs.recover()
     run = await store.run_get(child)
-    assert (run["status"], run["pause_reason"]) == ("paused", "server_restart")
+    assert (run["status"], run["pause_reason"]) == ("aborted", None)
     await _post(client, child, "resume", 409)
 
 

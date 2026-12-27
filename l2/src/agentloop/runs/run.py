@@ -14,11 +14,13 @@ DEFAULT_LOOP = "react"
 class Run:
     """A run L2 is working on, as it stands in memory."""
 
-    def __init__(self, record: dict):
+    def __init__(self, record: dict, parent: "Run | None" = None):
+        """parent: the run whose tools node this one, a child, is run in."""
         self.record = record  # its fields, as last committed or kept
         self.run_id: str = record["run_id"]
         self.session_id: str = record["session_id"]
-        self.root_id: str = self.run_id
+        self.parent = parent
+        self.root_id: str = self.run_id if parent is None else parent.run_id
         self.usage = Usage.from_dict(record.get("usage"))
         self.approvals = Approvals(record.get("approvals"))
         self.pending: list[Event] = []  # events of the step under way
@@ -30,10 +32,17 @@ class Run:
 
     def count(self, usage: LLMUsage) -> None:
         self.usage.add(usage)
+        if self.parent is not None:
+            self.parent.count(usage)
 
     @property
     def status(self) -> str:
         return self.record["status"]
+
+    @property
+    def halting(self) -> bool:
+        """Whether it is to go no further than the step under way."""
+        return (self.parent or self).status == "pausing"
 
     @property
     def limits(self) -> Limits:

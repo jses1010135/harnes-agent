@@ -202,7 +202,7 @@ class RunDriver(RunThreads):
                     # A cached chunk repeats a step done before the run was resumed.
                     async with self._lock(run.run_id):
                         await self._step(run)
-                        if run.status == "pausing":
+                        if run.halting:
                             break
         return interrupts
 

@@ -69,7 +69,7 @@ class CallWithdrawn(Exception):
     """Raised by a claim: the call is not to be sent after all."""
 
 
-def _truncate(text: str) -> str:
+def truncated(text: str) -> str:
     if len(text) <= _MAX_TEXT:
         return text
     return f"{text[:_MAX_TEXT]}…（已截斷，共 {len(text)} 字元）"
@@ -78,7 +78,7 @@ def _truncate(text: str) -> str:
 def _failure(code: str, message: str, hint: str = "") -> ToolResult:
     text = f"錯誤 {code}: {message}" + (f"（{hint}）" if hint else "")
     error = ToolErrorInfo(code=code, message=message[:_MAX_TEXT], hint=hint[:_MAX_TEXT])
-    return ToolResult(text=_truncate(text), is_error=True, error=error)
+    return ToolResult(text=truncated(text), is_error=True, error=error)
 
 
 def _text(result: Any) -> str:
@@ -303,7 +303,7 @@ class ToolGateway:
         result, failure = await self._invoke(info["server"], info["tool"], args, claim)
         if failure is not None:
             return failure
-        return ToolResult(text=_truncate(_text(result)), is_error=False, error=None)
+        return ToolResult(text=truncated(_text(result)), is_error=False, error=None)
 
     async def call_raw(self, server: str, tool: str, args: dict) -> dict:
         """For L2's own calls, hidden tools included: the whole structured result, uncut.

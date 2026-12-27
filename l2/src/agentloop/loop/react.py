@@ -3,6 +3,7 @@
 The approve node asks for every approval of the turn at once, in one interrupt, which is
 answered once, with every decision. The tools node runs nothing while a call lacks an
 approval that still counts (LoopDeps.approvals): it goes back to approve, which asks again.
+A sub-agent never gets to approve: a call that needs an approval is refused to it.
 
 The history is only added to (D3). A turn is appended as the model gave it, except that
 before a turn's last fallback block the blocks the API says not to send back are left
@@ -23,7 +24,9 @@ from agentloop.llm.client import validate_tool_input
 from agentloop.loop.deps import LoopDeps
 from agentloop.loop.state import AgentState, conversation, tool_calls, tool_result, turn_added
 from agentloop.loop.structured import stop_at_limit
-from agentloop.mcp.tool_gateway import CallWithdrawn, ToolCallError, ToolInfo, ToolResult
+from agentloop.loop.subagent import SPAWN, SubagentError, spawn_tool
+from agentloop.mcp.tool_gateway import (
+    CallWithdrawn, ToolCallError, ToolErrorInfo, ToolInfo, ToolResult, truncated)
 
 TRUNCATED_CALL = "工具呼叫未完成（輸出被截斷）"
 REPEATED_ID = "工具呼叫的 id 重複，這一輪的工具都沒有執行，請重新呼叫"
@@ -123,7 +126,20 @@ def add_react(
             await deps.emit("progress", {"mode": "activity", "label": label})
 
     def listed() -> dict[str, ToolInfo]:
-        return {t["name"]: t for t in deps.tools.tools(for_subagent=deps.for_subagent)}
+        infos = {t["name"]: t for t in deps.tools.tools(for_subagent=deps.for_subagent)}
+        if deps.spawn is not None:
+            infos[SPAWN] = spawn_tool()
+        return infos
+
+    def barred(name: str) -> bool:
+        """Whether this is a sub-agent and may not use the tool, whatever the arguments: a dry
+        run of code_edit is refused as well."""
+        return deps.for_subagent and (name == SPAWN or deps.tools.needs_approval(name, {}))
+
+    def needs_approval(call: dict) -> bool:
+        if deps.for_subagent or call["name"] == SPAWN:
+            return False  # the one is barred, the other is L2's own
+        return deps.tools.needs_approval(call["name"], call["input"])
 
     async def agent(state: AgentState) -> dict:
         await stop_at_limit(deps)
@@ -166,7 +182,7 @@ def add_react(
         calls = tool_calls(state["messages"][-1]) if state["messages"] else []
         if not calls:
             return "agent" if state["messages"] and state["final"] is None else then
-        if any(deps.tools.needs_approval(c["name"], c["input"]) for c in calls):
+        if any(needs_approval(call) for call in calls):
             return "approve"
         return "tools"
 
@@ -205,7 +221,7 @@ def add_react(
         approvals, failed = [], {}
         for call in calls:
             name, args = call["name"], call["input"]
-            if not deps.tools.needs_approval(name, args):
+            if not needs_approval(call):
                 continue
             info = infos.get(name)
             if info is None:
@@ -243,7 +259,7 @@ def add_react(
         return {"decisions": decisions}
 
     def lacks_approval(call: dict, decision: dict) -> bool:
-        return ("failed" not in decision and deps.tools.needs_approval(call["name"], call["input"])
+        return ("failed" not in decision and needs_approval(call)
                 and not deps.approvals.holds(decision.get("approval_id"), call))
 
     def sendable_edit(name: str, used: dict) -> bool:
@@ -256,10 +272,22 @@ def add_react(
         return info is not None and used["previewed"] and (
             send.get("op") == "undo" or send.get("expected_hash") is not None)
 
+    async def spawned(args: dict) -> ToolResult:
+        try:
+            text = await deps.spawn(args["task"], args.get("loop", "react"))
+        except SubagentError as error:
+            text = truncated(str(error))
+            return ToolResult(text=text, is_error=True, error=ToolErrorInfo(
+                code=error.code, message=text, hint=""))
+        return ToolResult(text=truncated(text), is_error=False, error=None)
+
     async def run_call(call: dict, infos: dict[str, ToolInfo], decision: dict) -> dict:
         name, args = call["name"], call["input"]
         info = infos.get(name)
         failed = decision.get("failed")
+        if barred(name):
+            message = f"沒有這個工具：{name[:_SUMMARY]}"
+            failed = _failed("NOT_FOUND", message, f"錯誤 NOT_FOUND: {message}")["failed"]
         if failed is None and info is not None:
             problem = validate_tool_input(info["input_schema"], args)
             failed = None if problem is None else _invalid(problem)["failed"]
@@ -269,7 +297,7 @@ def add_react(
                 "message": _summary(failed["message"])})
             return tool_result(call, failed["text"], True)
         approval_id, claim = decision.get("approval_id"), None
-        if decision or deps.tools.needs_approval(name, args):
+        if decision or needs_approval(call):
             if deps.approvals.state(approval_id) == "reject" and (
                     used := deps.approvals.use(approval_id, call)):
                 return tool_result(call, f"使用者拒絕：{used['reason'] or ''}", True)
@@ -286,7 +314,10 @@ def add_react(
         else:
             await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
         try:
-            result = await deps.tools.call(name, args, claim=claim)
+            if name == SPAWN and deps.spawn is not None:
+                result = await spawned(args)
+            else:
+                result = await deps.tools.call(name, args, claim=claim)
         except CallWithdrawn as withdrawn:
             return tool_result(call, str(withdrawn), True)
         if result["is_error"]:

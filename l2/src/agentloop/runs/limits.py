@@ -68,6 +68,11 @@ def check(usage: Usage, limits: Limits) -> str | None:
     """The pause_reason of the first limit reached, or None."""
     if usage.steps >= limits.steps:
         return "limit_steps"
+    return check_shared(usage, limits)
+
+
+def check_shared(usage: Usage, limits: Limits) -> str | None:
+    """check for the limits a run shares with its children: all but the steps."""
     if usage.tokens >= limits.tokens:
         return "limit_tokens"
     if usage.time_seconds >= limits.time_seconds:

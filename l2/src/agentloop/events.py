@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import AsyncIterator
 
 from agentloop.mcp.state_store import StateNotFound, StateStore
-from agentloop.models import Event
+from agentloop.models import ACTIVE_STATUSES, Event
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +76,7 @@ class EventHub:
         # Keyed by root run id; None holds the subscribers of the session stream.
         self._listeners: dict[str | None, set[_Listener]] = {}
         self._finished: set[str] = set()  # terminal runs whose cache goes with their listeners
+        self._children: set[str] = set()  # child runs whose last event is still to come
 
     def listener_count(self, root_run_id: str | None = None) -> int:
         """Live subscribers of a root run, or of the session stream."""
@@ -101,6 +102,20 @@ class EventHub:
     def reopen(self, root_run_id: str) -> None:
         """The run goes on after all (resumed): keep its cache again."""
         self._finished.discard(root_run_id)
+
+    def child_started(self, run_id: str) -> None:
+        """Before the child's first event."""
+        self._children.add(run_id)
+
+    def child_ended(self, run_id: str) -> None:
+        self._children.discard(run_id)
+
+    async def _is_over(self, child_run_id: str) -> bool:
+        """Whether the child will have no more events."""
+        if child_run_id in self._children:
+            return False
+        run = await self._store.run_get(child_run_id)
+        return run is None or run["status"] not in ACTIVE_STATUSES
 
     def _forget(self, root_run_id: str) -> None:
         self._finished.discard(root_run_id)
@@ -171,20 +186,31 @@ class EventHub:
         """The run's events after after_seq, then the live ones, without repeats or gaps.
 
         Transient events are only passed on live. A child run gets its own events out of the
-        root's log. Ends only if this subscriber falls behind; close it to unsubscribe.
+        root's log, and ends with its run.status that says it is over. Otherwise it ends only
+        if this subscriber falls behind; close it to unsubscribe.
         """
         root = await self._root_of(run_id)
+        child = run_id != root
 
         def wanted(ev: Event) -> bool:
-            return run_id == root or ev["run_id"] == run_id
+            return not child or ev["run_id"] == run_id
+
+        def ends(ev: Event) -> bool:
+            return (child and ev["type"] == "run.status"
+                    and ev["data"].get("status") not in ACTIVE_STATUSES)
 
         last = after_seq
         # Listening starts before the log is read, so nothing falls between the two.
         with self._listen(root) as listener:
+            over = child and await self._is_over(run_id)  # before the log is read
             async for ev in self._stored_after(root, last):
                 last = ev["seq"]
                 if wanted(ev):
                     yield ev
+                    if ends(ev):
+                        return
+            if over:  # and the event that says so was seen, or was never stored
+                return
             while (ev := await listener.get()) is not None:
                 seq = ev["seq"]
                 if seq is not None:
@@ -197,11 +223,15 @@ class EventHub:
                             last = missed["seq"]
                             if wanted(missed):
                                 yield missed
+                                if ends(missed):
+                                    return
                         if seq <= last:
                             continue
                     last = seq
                 if wanted(ev):
                     yield ev
+                    if ends(ev):
+                        return
 
     async def subscribe_sessions(self) -> AsyncIterator[dict]:
         """A summary of every session, then each one published."""

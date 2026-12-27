@@ -19,5 +19,6 @@ class LoopDeps:
     system: str
     limits_check: Callable[[], Awaitable[str | None]]  # a pause_reason, or None
     approvals: Approvals = field(default_factory=Approvals)  # the run's; none are given here
-    spawn: Callable | None = None  # spawn_subagent (Task 10)
-    for_subagent: bool = False
+    # (task, loop) -> a sub-agent's answer, or SubagentError. None where none may be started.
+    spawn: Callable[[str, str], Awaitable[str]] | None = None
+    for_subagent: bool = False  # whether this run is one: it can ask for no approval

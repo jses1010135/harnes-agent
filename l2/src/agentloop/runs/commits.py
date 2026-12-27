@@ -9,6 +9,9 @@ In an outage the committer keeps the commits. One that gives the run a status it
 the run is paused as state_unavailable, by a commit kept behind it. Recovery only sends
 the queue: no status is added to it afterwards, except failed when a commit is refused.
 
+A child run (runs/children.py) commits under two ids: its fields and checkpoints under its
+own, its events in its root's log (D9).
+
 Whatever reads a run's status and then changes it holds the run's lock. Any status in which a
 run rests or is about to, other than awaiting_approval, voids the approvals not used.
 """
@@ -34,11 +37,14 @@ UNDER_WAY = ("queued", "running", "pausing")  # statuses a run does not rest in
 _KEEPS_APPROVALS = ("queued", "running", "awaiting_approval")
 # Events that announce what a commit would have made true: void if it is refused.
 _ANNOUNCEMENTS = ("run.status", "run.result", "approval.requested")
+_OF_A_CHILD = ("run.status", "subagent.finished")  # the same, of a child's commit
 
 
-def _still_true(events: list[Event]) -> list[Event]:
-    """The events of a refused commit that belong in the commit marking the failure."""
-    return [ev for ev in events if ev["type"] not in _ANNOUNCEMENTS]
+def _still_true(run: Run, events: list[Event]) -> list[Event]:
+    """The events of a refused commit that belong in the commit marking the failure. What a
+    child announced is stored under the child's id, not refused."""
+    return [ev for ev in events
+            if ev["type"] not in _ANNOUNCEMENTS or ev["run_id"] != run.run_id]
 
 
 def refusal(error: StateError) -> str:
@@ -92,24 +98,59 @@ class RunCommits:
     ) -> None:
         """The fields and events in one commit, then the events published. Without events,
         those of the step."""
+        if run.parent is not None:
+            await self._commit_child(run, fields or {}, cp)
+            return
         of_step = events is None
         if of_step:
             events, run.pending = run.pending, []
         try:
-            seqs = await self.committer.commit(run.root_id, run_fields=fields, events=events, cp=cp)
+            seqs = await self._send(run, fields, cp, events)
+        except StateUnavailable:
+            raise  # kept
+        except Exception:
+            if of_step:
+                run.pending = self._left_of(run, events) + run.pending
+            raise
+        for ev, seq in zip(events, seqs):
+            self._hub.publish(run.root_id, {**ev, "seq": seq})
+
+    async def _send(
+        self, run: Run, fields: dict | None, cp: dict | None, events: Sequence[Event] = ()
+    ) -> list[int]:
+        """One commit under the run's own id."""
+        try:
+            seqs = await self.committer.commit(run.run_id, run_fields=fields, events=events, cp=cp)
         except StateUnavailable:  # kept: _on_recovered or _on_refused hears of it
             run.kept += 1
             run.unsaved.update(fields or {})
             run.record.update(fields or {})
             raise
+        run.record.update(fields or {})
+        return seqs
+
+    async def _commit_child(self, run: Run, fields: dict, cp: dict | None) -> None:
+        """What the child is now, under its id; then its step's events in the root's log, with
+        the root's usage, which has the child's in it. If one of the two is refused, the events
+        that are true all the same are left for the commit marking the failure."""
+        events, run.pending = run.pending, []
+        kept = None
+        try:
+            try:
+                await self._send(run, fields, cp)
+            except StateUnavailable as error:
+                kept = error  # the events have to be kept behind it
+            if events:
+                async with self._lock(run.root_id):  # as the root's requests commit too
+                    await self._commit(
+                        run.parent, {"usage": run.parent.usage.to_dict()}, events=events)
+        except StateUnavailable:
+            raise  # kept
         except Exception:
-            if of_step:
-                run.pending = self._left_of(run, events) + run.pending
+            run.pending = [ev for ev in events if ev["type"] not in _OF_A_CHILD] + run.pending
             raise
-        if fields:
-            run.record.update(fields)
-        for ev, seq in zip(events, seqs):
-            self._hub.publish(run.root_id, {**ev, "seq": seq})
+        if kept is not None:
+            raise kept
 
     @staticmethod
     def _left_of(run: Run, events: list[Event]) -> list[Event]:
@@ -117,7 +158,7 @@ class RunCommits:
         that commit are not asked for."""
         run.approvals.withdraw([ev["data"]["approval_id"] for ev in events
                                 if ev["type"] == "approval.requested"])
-        return _still_true(events)
+        return _still_true(run, events)
 
     def _void(self, run: Run) -> list[Event]:
         """Void the approvals not used: approval.resolved for each (D10)."""
@@ -155,7 +196,8 @@ class RunCommits:
             if of_request:  # it has not happened
                 run.approvals.restore(approvals)
             raise
-        await self._services.sessions.publish(run.session_id)
+        if run.parent is None:
+            await self._services.sessions.publish(run.session_id)
 
     # -- what the committer reports
 
@@ -180,9 +222,11 @@ class RunCommits:
         run = self._runs.get(root_run_id)
         if run is None:
             return
-        await self._cancel(run)  # it only waited to go on
+        await self._cancel(run)  # it only waited to go on, or a child of it was at work
         async with self._lock(run.run_id):
             run.kept, run.unsaved = 0, {}
+        await self._end_children(run)
+        async with self._lock(run.run_id):
             if run.status != "failed":
                 run.pending = self._left_of(run, events) + run.pending
                 await self._failed(run, refusal(error))
@@ -192,6 +236,9 @@ class RunCommits:
             else:
                 run.bare_failure, run.pending = True, []
                 await self._failed(run, run.record["detail"])
+
+    async def _end_children(self, run: Run) -> None:
+        """End those a cancelled task has left (runs/children.py)."""
 
     @staticmethod
     async def _cancel(run: Run) -> None:
@@ -251,19 +298,30 @@ class RunCommits:
         """The run is over and stored as such. Does its work once."""
         if self._runs.pop(run.run_id, None) is None:
             return
+        if run.parent is not None:  # its thread goes with the root's, if that is aborted
+            self._hub.child_ended(run.run_id)
+            return
         self._hub.finish(run.root_id)
         if run.status == "aborted":
             await self._delete_threads(run.record)
-        if run.status == "completed" and run.record.get("parent_run_id") is None:
+        if run.status == "completed":
             self._services.sessions.start_auto_title(run.session_id, run.record["prompt"])
 
     async def _delete_threads(self, record: dict) -> None:
-        """Those of an aborted run. What cannot be deleted now is left to recover()."""
+        """Those of an aborted run and of its children. What cannot be deleted now is left
+        to recover()."""
         run, left = Run(record), False
-        for thread in run.loop_history:
+        runs = [run]
+        try:
+            runs += [Run(r) for r in await self._store.run_list(run.session_id)
+                     if r.get("parent_run_id") == run.run_id]
+        except Exception as error:  # the run is over all the same
+            log.warning("run %s: its children are not known: %s", run.run_id, error)
+            left = True
+        for thread in [thread for r in runs for thread in r.loop_history]:
             try:
                 await self.checkpointer.adelete_thread(thread["thread_id"])
-            except Exception as error:  # the run is over all the same
+            except Exception as error:
                 log.warning("thread %s is not deleted: %s", thread["thread_id"], error)
                 left = True
         if not left:
