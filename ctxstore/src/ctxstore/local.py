@@ -15,22 +15,32 @@ from ctxstore.config import StorageConfig
 from ctxstore.errors import (
     StorageError,
     StorageInitError,
+    StorageInternalError,
     StorageInvalidArgument,
     StorageUnavailableError,
 )
 from ctxstore.manager import StorageManager
 from ctxstore.registry import MethodRegistry
 from ctxstore_client.client import BatchBuilder
-from ctxstore_client.codec import decode, encode
+from ctxstore_client.codec import decode, encode_args, encode_result
 
 
-def _through_wire(value):
+def _through_wire(encode, method: str, value):
     """value as the other side of an HTTP call would receive it."""
     try:
-        text = json.dumps(encode(value), ensure_ascii=False, allow_nan=False)
+        text = json.dumps(encode(method, value), ensure_ascii=False, allow_nan=False)
         return decode(json.loads(text))
     except (TypeError, RecursionError) as error:
         raise ValueError(f"not JSON serialisable: {error}") from None
+
+
+def _result_through_wire(method: str, result):
+    try:
+        return _through_wire(encode_result, method, result)
+    except Exception as error:
+        # A write has committed by now, so this is not the caller's bad argument: the call
+        # succeeded and the Gateway failed to send its answer.
+        raise StorageInternalError(f"cannot send the result of {method}: {error}") from error
 
 
 class LocalStorageClient:
@@ -88,17 +98,17 @@ class LocalStorageClient:
         self._check_open()
         arguments = self._bind(name, args, kwargs)
         try:
-            arguments = _through_wire(arguments)
+            arguments = _through_wire(encode_args, name, arguments)
             if self._registry.get(name).kind == "read":
                 result = self._registry.dispatch(self._manager, name, arguments)
             else:
                 with self._write_lock:
                     result = self._registry.dispatch(self._manager, name, arguments)
-            return _through_wire(result)
         except StorageError:
             raise
         except ValueError as error:
             raise StorageInvalidArgument(str(error)) from error
+        return _result_through_wire(name, result)
 
     def batch(self) -> BatchBuilder:
         return BatchBuilder(self._run_batch, self._bind)
@@ -115,14 +125,14 @@ class LocalStorageClient:
                     spec = self._registry.get(op["method"])
                     if spec.kind == "read" or not spec.batchable:
                         raise StorageInvalidArgument(f"{spec.name} cannot be used in a batch")
-                    arguments = _through_wire(op["args"])
+                    arguments = _through_wire(encode_args, spec.name, op["args"])
                     results.append(self._registry.dispatch(self._manager, spec.name, arguments))
                 except StorageError as error:
                     error.op_index = index
                     raise
                 except ValueError as error:
                     raise StorageInvalidArgument(str(error), op_index=index) from error
-        return _through_wire(results)
+        return [_result_through_wire(op["method"], r) for op, r in zip(ops, results)]
 
     def close(self) -> None:
         """Close the database and give up the lock; calling it again does nothing."""

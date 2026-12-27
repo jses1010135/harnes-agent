@@ -77,8 +77,7 @@ def test_get_facts_newest_first_by_scope_and_limit(store):
         store.get_facts("user:u1", limit=0)
 
 
-@manager_only
-@pytest.mark.parametrize("fact", [
+_BAD_FACTS = [
     None,
     {"scope": "s"},
     {"statement": "x"},
@@ -97,12 +96,24 @@ def test_get_facts_newest_first_by_scope_and_limit(store):
     {"scope": "s", "statement": "x", "source_message_ids": [b"1"]},
     {"scope": "s", "statement": "x", "valid_from": 1},
     {"scope": "s", "statement": "x", "embedding": [1.0]},
-])
+]
+
+
+@manager_only
+@pytest.mark.parametrize("fact", _BAD_FACTS)
 def test_bad_fact_writes_nothing(store, fact):
     with pytest.raises(ValueError):
         store.save_fact(fact)
     for table in ("memory_facts", "items", "chunks"):
         assert store._conn().execute(f"select count(*) from {table}").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("fact", _BAD_FACTS)
+def test_bad_fact_leaves_nothing_to_read(store, fact):
+    with pytest.raises(ValueError):
+        store.save_fact(fact)
+    assert store.get_facts("s", include_invalid=True) == []
+    assert store.search_fts("x", module="memory") == []
 
 
 def test_invalidate_time_supersedes_and_retry(store):

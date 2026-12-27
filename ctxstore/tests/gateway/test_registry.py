@@ -5,6 +5,7 @@ import pytest
 from ctxstore.config import StorageConfig
 from ctxstore.errors import (
     StorageInitError,
+    StorageInternalError,
     StorageInvalidArgument,
     StorageNotFoundError,
     StorageUnavailableError,
@@ -214,3 +215,29 @@ def test_local_client_uses_the_configured_dictionary(tmp_path):          # T3
         assert client.search_fts("假") == []
     finally:
         client.close()
+
+
+def test_local_client_keeps_embedding_keys_in_data(local):             # R18
+    local.save_json("n", {"embedding": [123456789]})
+    assert local.load_json("n") == {"embedding": [123456789]}
+    local.save_message("s1", "user", "x", metadata={"embedding": [0.1]})
+    assert local.get_messages("s1")[0]["metadata"] == {"embedding": [0.1]}
+
+
+def test_local_client_still_sends_vectors(local):
+    local.upsert_item({"uri": "u", "module": "docs", "kind": "doc"})
+    local.replace_chunks("u", [{"text": "a", "embedding": [1.0, 0.0, 0.0, 0.0]}])
+    assert [h["item_uri"] for h in local.search_vector([1.0, 0.0, 0.0, 0.0])] == ["u"]
+
+
+def test_result_that_cannot_be_sent_after_a_write_is_internal(local, monkeypatch):
+    save_json = local._manager.save_json
+
+    def saves_then_returns_junk(name, data):
+        save_json(name, data)
+        return object()
+
+    monkeypatch.setattr(local._manager, "save_json", saves_then_returns_junk)
+    with pytest.raises(StorageInternalError):
+        local.save_json("n", {"a": 1})
+    assert local.load_json("n") == {"a": 1}
