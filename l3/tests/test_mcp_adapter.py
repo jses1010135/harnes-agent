@@ -184,7 +184,8 @@ async def test_input_schema_has_no_titles_or_docstrings(l3_server):
     assert set(schema["properties"]) == {"title", "inner", "inners"}
     assert schema["properties"]["inner"]["description"] == "nested"
     assert "docstring" not in json.dumps(schema)
-    assert schema["$defs"]["Inner"]["properties"]["title"] == {
+    # fastmcp inlines $defs into the places that refer to them.
+    assert schema["properties"]["inners"]["items"]["properties"]["title"] == {
         "type": "string", "description": "a field called title"}
 
 
