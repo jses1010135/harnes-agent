@@ -111,9 +111,18 @@ class SessionService:
         self._titles.add(task)
         task.add_done_callback(self._titles.discard)
 
+    async def _untitled(self, session_id: str) -> dict | None:
+        """The session's meta while neither the user nor L2 has given it a title."""
+        meta = (await self._session(session_id))["meta"]
+        untitled = meta.get("title_source") == "auto" and meta.get("title") == NEW_TITLE
+        return meta if untitled else None
+
     async def auto_title(self, session_id: str, prompt: str) -> None:
-        """A short title for the session, unless the user has named it. Never raises."""
+        """A short title for a session that has none yet. Never raises: a title that could
+        not be made is left to the session's next completed run."""
         try:
+            if await self._untitled(session_id) is None:
+                return
             response = await self._llm.complete(
                 system=_TITLE_SYSTEM, messages=[{"role": "user", "content": prompt}],
                 tools=[], effort="low")
@@ -121,10 +130,10 @@ class SessionService:
             title = title.strip().strip("「」\"'").strip()[:TITLE_LENGTH]
             if not title:
                 return
-            session = await self._session(session_id)
-            if session["meta"].get("title_source") != "auto":
-                return  # named by the user meanwhile
-            await self._store.session_update(session_id, {**session["meta"], "title": title})
+            meta = await self._untitled(session_id)
+            if meta is None:
+                return  # named meanwhile
+            await self._store.session_update(session_id, {**meta, "title": title})
             await self.publish(session_id)
         except asyncio.CancelledError:
             raise

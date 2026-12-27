@@ -52,6 +52,10 @@ def _refusal(error: StateError) -> str:
     return TOO_LARGE_DETAIL if error.code == "TOO_LARGE" else f"state error: {error}"
 
 
+def _error_detail(error: Exception) -> str:
+    return f"{type(error).__name__}: {error}"[:500]
+
+
 class _MeteredLLM:
     """The LLM as a run sees it: every response's usage is counted."""
 
@@ -151,6 +155,9 @@ class RunManager:
             await self._set_status(run, "queued")
         except StateError as error:  # the run is there: it is paused if this stays so
             log.warning("run %s: its queued status is not stored yet: %s", run_id, error)
+        except Exception as error:  # nothing will drive the run: it must not stay active
+            await self._failed(run, _error_detail(error))
+            raise
         self._start(run, self._first_input(body.prompt))
         return {"run_id": run_id, "status": "queued"}
 
@@ -319,7 +326,7 @@ class RunManager:
         except Exception as error:
             log.exception("run %s failed", run.run_id)
             self.checkpointer.take(thread_id)
-            await self._failed(run, f"{type(error).__name__}: {error}"[:500])
+            await self._failed(run, _error_detail(error))
         finally:
             run.usage.stop()
 
@@ -386,19 +393,8 @@ class RunManager:
         if self._runs.pop(run.run_id, None) is None:
             return
         self._hub.finish(run.root_id)
-        if run.record["status"] == "completed" and await self._first_completed(run):
+        if run.record["status"] == "completed" and run.record.get("parent_run_id") is None:
             self._services.sessions.start_auto_title(run.session_id, run.record["prompt"])
-
-    async def _first_completed(self, run: _Run) -> bool:
-        """Whether this is the session's first root run to complete (P5)."""
-        if run.record.get("parent_run_id") is not None:
-            return False
-        try:
-            completed = await self._store.run_list(run.session_id, "completed")
-        except StateError:
-            return False
-        return not any(r.get("parent_run_id") is None and r["run_id"] != run.run_id
-                       for r in completed)
 
     # -- reading
 

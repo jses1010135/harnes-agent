@@ -1,5 +1,6 @@
 """Sessions over REST: titles and the user's instructions."""
 
+from agentloop.mcp.state_store import StateUnavailable
 from conftest import run_to_end, start_run, wait_status
 
 
@@ -96,3 +97,41 @@ async def test_a_failed_first_run_leaves_the_title_to_the_next(client, fake_llm)
     await client.services.runs.wait_idle()
     await client.services.sessions.wait_idle()
     assert (await client.get(f"/sessions/{sid}")).json()["session"]["meta"]["title"] == "第二"
+
+
+async def _next_run(client, sid, prompt="again"):
+    r = await client.post(f"/sessions/{sid}/runs", json={"prompt": prompt})
+    assert r.status_code == 201, r.text
+    await wait_status(client, r.json()["run_id"], "completed")
+    await client.services.runs.wait_idle()
+    await client.services.sessions.wait_idle()
+
+
+async def test_a_title_missed_in_an_outage_is_made_by_the_next_run(client, fake_llm, store):
+    fake_llm.load([{"text": "ok"}, {"text": "ok"}, {"text": "第二"}])
+    real_get, real_list = store.session_get, store.run_list
+
+    async def session_get(id):
+        if await real_list(id, "completed"):
+            raise StateUnavailable("down")
+        return await real_get(id)
+
+    async def run_list(session_id=None, status=None):
+        if status == "completed":
+            raise StateUnavailable("down")
+        return await real_list(session_id, status)
+
+    store.session_get, store.run_list = session_get, run_list
+    sid, _ = await run_to_end(client, "q")
+    store.session_get, store.run_list = real_get, real_list
+    assert (await store.session_get(sid))["meta"]["title"] == "新對話"
+    await _next_run(client, sid)
+    assert (await store.session_get(sid))["meta"]["title"] == "第二"
+
+
+async def test_a_failed_title_is_made_by_the_next_run(client, fake_llm, store):
+    fake_llm.load([{"text": "ok"}])  # nothing left for the title
+    sid, _ = await run_to_end(client, "q")
+    fake_llm.load([{"text": "ok"}, {"text": "第二"}])
+    await _next_run(client, sid)
+    assert (await store.session_get(sid))["meta"]["title"] == "第二"

@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 from agentloop.loop.react import TRUNCATED_CALL, sendable
 from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.runs.manager import _Run
@@ -411,3 +413,18 @@ async def test_each_steps_commit_holds_its_nodes_writes(client, fake_llm, store)
     _break_commits(store, record)
     await run_to_end(client, "q")
     assert len(steps) == 3 and all("messages" in channels for channels in steps)
+
+
+async def test_an_unexpected_error_while_creating_leaves_no_active_run(client, fake_llm, store):
+    fake_llm.load([{"text": "ok"}, {"text": "t"}])
+    sid = (await client.post("/sessions")).json()["session_id"]
+    _break_commits(store, _with_status("queued"), RuntimeError("odd"))
+    with pytest.raises(RuntimeError):
+        await client.post(f"/sessions/{sid}/runs", json={"prompt": "x"})
+    assert client.services.runs._runs == {}
+    [run] = await store.run_list(sid)
+    assert run["status"] == "failed" and "odd" in run["detail"]
+    del store.commit
+    again = await client.post(f"/sessions/{sid}/runs", json={"prompt": "x"})
+    assert again.status_code == 201
+    await wait_status(client, again.json()["run_id"], "completed")
