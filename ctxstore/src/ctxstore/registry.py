@@ -124,7 +124,9 @@ class MethodRegistry:
 
     def describe(self) -> list[dict]:
         return [
-            {"name": s.name, "kind": s.kind, "batchable": s.batchable, "schema": s.schema()}
+            # positional: how many of the schema's properties, in order, may be passed so.
+            {"name": s.name, "kind": s.kind, "batchable": s.batchable, "schema": s.schema(),
+             "positional": sum(p.kind != p.KEYWORD_ONLY for p in s.parameters())}
             for s in self._specs.values()
         ]
 

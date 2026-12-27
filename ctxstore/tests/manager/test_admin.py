@@ -109,7 +109,7 @@ def _fail_mid_backup(monkeypatch):
 def test_failed_backup_leaves_no_new_file(store, monkeypatch):           # Y1
     _fail_mid_backup(monkeypatch)
     dest = store.root / "backups" / "new.db"
-    with pytest.raises(Exception, match="disk I/O error"):
+    with pytest.raises(Exception, match="disk I/O error|internal error"):  # hidden over HTTP
         store.backup(str(dest))
     assert not dest.exists()
 
@@ -118,7 +118,7 @@ def test_failed_backup_keeps_an_existing_destination(store, monkeypatch):  # Y1
     dest = store.root / "backups" / "old.db"
     store.backup(str(dest))
     _fail_mid_backup(monkeypatch)
-    with pytest.raises(Exception, match="disk I/O error"):
+    with pytest.raises(Exception, match="disk I/O error|internal error"):  # hidden over HTTP
         store.backup(str(dest))
     assert dest.exists()
 
