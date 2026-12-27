@@ -12,6 +12,7 @@ from agentknow.adapters.mcp import build_app
 from agentknow.app.pipeline import Ctx, run_tool
 from agentknow.config import DocsConfig, ServerConfig
 from agentknow.core.embed import make_embedder
+from agentknow.modules.db.adapters import make_adapters
 from agentknow.tools import build_registry
 from agentknow.worker import HANDLERS
 from ctxstore.config import StorageConfig
@@ -103,7 +104,8 @@ def cfg(l4, tmp_path):
 @pytest.fixture
 async def ctx(cfg):
     async with AsyncStorageClient(cfg.storage_url, embedding_dim=cfg.embedding.dim) as storage:
-        yield Ctx(request_id="", storage=storage, config=cfg, embedder=make_embedder(cfg))
+        yield Ctx(request_id="", storage=storage, config=cfg, embedder=make_embedder(cfg),
+                  db=make_adapters(cfg))
 
 
 @pytest.fixture
@@ -126,7 +128,8 @@ class L3Server:
 
     def __init__(self, registry, config):
         storage = AsyncStorageClient(config.storage_url, embedding_dim=config.embedding.dim)
-        ctx = Ctx(request_id="", storage=storage, config=config, embedder=make_embedder(config))
+        ctx = Ctx(request_id="", storage=storage, config=config, embedder=make_embedder(config),
+                  db=make_adapters(config))
         self._sock = _listen(0)
         self.port = self._sock.getsockname()[1]
         self._server = uvicorn.Server(uvicorn.Config(

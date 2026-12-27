@@ -113,6 +113,7 @@ async def test_read_memory_fact(call):
 
 async def test_read_l2_db_uses_the_registered_reader(ctx, call, monkeypatch):
     await seed_item(ctx, "db://erp/main/orders", "db", kind="table", l0="orders", l1="id, name")
+    monkeypatch.delitem(generic.L2_READERS, "db")
     assert await error_code(call("read", uri="db://erp/main/orders", level="l2")) == "NOT_FOUND"
     assert (await call("read", uri="db://erp/main/orders"))["content"] == "id, name"
 

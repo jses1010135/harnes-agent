@@ -120,7 +120,7 @@ async def _memory_l2(ctx: Ctx, item: dict) -> str:
     return item["l0"] or ""  # a fact's statement
 
 
-# The db module adds its own.
+# The db module adds its own (modules/db/tools.py).
 L2_READERS: dict[str, L2Reader] = {"code": _code_l2, "docs": _docs_l2, "memory": _memory_l2}
 
 

@@ -1,5 +1,6 @@
 """Settings shared by the server, the worker and the CLI, read from server.yaml."""
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -51,6 +52,13 @@ class DatabaseConfig(_Section):
     type: str
     dsn_env: str  # the environment variable that holds the connection string
     schemas: list[str] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _fits_a_uri(cls, value: str) -> str:
+        if not re.fullmatch(r"[\w.\-]+", value):
+            raise ValueError("database name: letters, digits, '_', '-' and '.' only")
+        return value
 
     @field_validator("type")
     @classmethod
