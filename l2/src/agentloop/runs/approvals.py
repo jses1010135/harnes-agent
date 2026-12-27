@@ -25,6 +25,7 @@ class _Round:
     ask: dict
     calls: dict[str, str]  # approval_id → the _identity of the call it is for
     send: dict[str, dict]  # approval_id → the arguments to run that call with
+    previewed: set[str]  # the approval_ids asked for with a preview
     reasons: dict[str, str | None] = field(default_factory=dict)
     answered: bool = False  # the graph has been given the decisions
     taken: bool = False  # the approve node has gone on with them
@@ -61,7 +62,8 @@ class Approvals:
             ask=ask,
             calls={r["approval_id"]: _identity(r["tool_use_id"], r["tool"], r["args"])
                    for r in requests},
-            send={r["approval_id"]: r["send"] for r in requests})
+            send={r["approval_id"]: r["send"] for r in requests},
+            previewed={r["approval_id"] for r in requests if "preview" in r})
         self._states.update({r["approval_id"]: PENDING for r in requests})
 
     def asked(self, calls: list[str]) -> dict | None:
@@ -105,12 +107,14 @@ class Approvals:
                 == _identity(call["id"], call["name"], call["input"]))
 
     def use(self, approval_id: str | None, call: dict) -> dict | None:
-        """{decision, reason, send}, the first time; None if holds() does not. To be called
-        right before the call is run, with nothing awaited in between."""
+        """{decision, reason, send, previewed}, the first time; None if holds() does not. To
+        be called when the call is about to be sent, with nothing awaited in between that
+        waits for anything else (ToolGateway.call's claim)."""
         if not self.holds(approval_id, call):
             return None
         decision, self._states[approval_id] = self._states[approval_id], USED
         return {"decision": decision, "reason": self._round.reasons[approval_id],
+                "previewed": approval_id in self._round.previewed,
                 "send": copy.deepcopy(self._round.send[approval_id])}
 
     # -- ending them

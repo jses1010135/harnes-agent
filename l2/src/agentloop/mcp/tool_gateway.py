@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from fnmatch import fnmatchcase
 from typing import Any, Literal, TypedDict
 
@@ -30,6 +31,9 @@ _MAX_TEXT = 20000
 _CALL_TIMEOUT = 60.0  # above L3's own tool timeout, so that its TIMEOUT arrives first
 _LIST_TIMEOUT = 15.0
 _RETRY_INTERVAL = 10.0
+
+
+Claim = Callable[[], Awaitable[dict]]  # see ToolGateway.call
 
 
 class ToolInfo(TypedDict):
@@ -59,6 +63,10 @@ class ToolCallError(Exception):
     def __init__(self, result: ToolResult):
         super().__init__(result["text"])
         self.result = result
+
+
+class CallWithdrawn(Exception):
+    """Raised by a claim: the call is not to be sent after all."""
 
 
 def _truncate(text: str) -> str:
@@ -248,34 +256,51 @@ class ToolGateway:
         dry_run = args.get("dry_run") is True
         return not (dry_run and info is not None and info["approval"] == "unless_dry_run")
 
-    async def _request(self, server: str, tool: str, args: dict) -> Any:
+    async def _request(self, server: str, tool: str, args: dict, claim: Claim | None) -> Any:
+        async def send(client):
+            sent = args if claim is None else await claim()
+            return await client.call_tool_mcp(tool, sent, timeout=self._call_timeout)
+
         result = await self._connections[server].run(
-            lambda client: client.call_tool_mcp(tool, args, timeout=self._call_timeout))
+            send, keeps=lambda error: isinstance(error, CallWithdrawn))
         self._up[server] = server in self._known  # an answer is not a listing
         return result
 
-    async def _invoke(self, server: str, tool: str, args: dict) -> tuple[Any, ToolResult | None]:
+    async def _invoke(
+        self, server: str, tool: str, args: dict, claim: Claim | None = None
+    ) -> tuple[Any, ToolResult | None]:
         """(the MCP result, None), or (None or the result, why it failed)."""
         try:
-            result = await self._request(server, tool, args)
+            result = await self._request(server, tool, args, claim)
+        except CallWithdrawn:
+            raise
         except Exception as error:
             if not (is_timeout(error) or is_error_reply(error)):
                 self._down(server)
             return None, _call_failure(server, error)
         return result, _tool_failure(_text(result)) if result.is_error else None
 
-    async def call(self, name: str, args: dict) -> ToolResult:
-        """Call a listed tool. Failures of any kind are error results, never exceptions."""
+    def missing(self, name: str) -> ToolResult:
+        """The result of a call to a tool that is not listed."""
+        server = self._server_of(name)
+        if (server is not None and not self._up[server]
+                and not self._hidden(server, name.removeprefix(f"{server}__"))):
+            return _failure("SOURCE_UNAVAILABLE", f"無法呼叫 {server}（尚未連線）")
+        return _failure("NOT_FOUND", f"沒有這個工具：{name[:200]}")
+
+    async def call(self, name: str, args: dict, *, claim: Claim | None = None) -> ToolResult:
+        """Call a listed tool. Failures of any kind are error results, never exceptions.
+
+        claim is awaited once the server is listed and connected, with only the sending
+        after it. It gives the arguments to send in place of args, or raises CallWithdrawn,
+        which is passed on and nothing is sent. Without a connection it is not called."""
         server = self._server_of(name)
         if server is not None and (task := self._rediscovery(server)):
             await asyncio.wait([task])
         info = self._find(name)
         if info is None:
-            if (server is not None and not self._up[server]
-                    and not self._hidden(server, name.removeprefix(f"{server}__"))):
-                return _failure("SOURCE_UNAVAILABLE", f"無法呼叫 {server}（尚未連線）")
-            return _failure("NOT_FOUND", f"沒有這個工具：{name[:200]}")
-        result, failure = await self._invoke(info["server"], info["tool"], args)
+            return self.missing(name)
+        result, failure = await self._invoke(info["server"], info["tool"], args, claim)
         if failure is not None:
             return failure
         return ToolResult(text=_truncate(_text(result)), is_error=False, error=None)

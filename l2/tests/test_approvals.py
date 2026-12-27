@@ -629,6 +629,162 @@ async def test_a_call_that_comes_to_need_an_approval_starts_a_new_round(
     assert fake_mcp.edits == ["a.py"] and len(fake_mcp.calls("search")) == 1
 
 
+# -- a server that is not there, or not at once
+
+async def _after_a_restart_without_l3(client, llm, cfg, services_factory, store, client_for,
+                                      retry_interval):
+    """An approval was asked for, then the process ended; the new one could not list l3."""
+    rid, _ = await _started(client, llm, [_edit("a.py")])
+    await client.services.shutdown()
+    tools = ToolGateway(cfg.mcp_servers, retry_interval=retry_interval)
+    connection = tools._connections["l3"]
+    real = connection.run
+
+    async def down(*args, **kwargs):
+        raise ConnectionError("down")
+
+    connection.run = down
+    await tools.connect()
+    connection.run = real
+    services = services_factory(store)
+    services.tools = tools
+    await services.runs.recover()
+    client = client_for(services)
+    await _post(client, rid, "resume")
+    return client, rid, tools
+
+
+async def test_tools_not_listed_yet_are_listed_before_asking(
+        client, fake_llm, fake_mcp, cfg, services_factory, store, client_for):
+    client, rid, tools = await _after_a_restart_without_l3(
+        client, fake_llm, cfg, services_factory, store, client_for, 0)
+    try:
+        [_, asked] = await _asked(client, rid, 2)
+        assert "+new a.py" in asked["preview"]["diff"]
+        fake_mcp.files["a.py"] = "changed"
+        await _decide(client, rid, asked)
+        await wait_status(client, rid, "completed")
+        assert "CONFLICT" in _results(fake_llm, 1)[0]["content"] and fake_mcp.edits == []
+    finally:
+        await tools.aclose()
+
+
+async def test_a_tool_that_is_not_listed_is_not_asked_about(
+        client, fake_llm, fake_mcp, cfg, services_factory, store, client_for):
+    client, rid, tools = await _after_a_restart_without_l3(
+        client, fake_llm, cfg, services_factory, store, client_for, 60)
+    try:
+        await wait_status(client, rid, "completed")
+        [result] = _results(fake_llm, 1)
+        assert result["is_error"] and "SOURCE_UNAVAILABLE" in result["content"]
+        assert len(await _of(client, rid, "approval.requested")) == 1
+        assert fake_mcp.calls("code_edit", dry_run=False) == []
+    finally:
+        await tools.aclose()
+
+
+@pytest.mark.parametrize("what", ["relisting", "connecting"])
+async def test_a_stop_while_the_server_is_awaited(client, fake_llm, fake_mcp, gateway, what):
+    """Approved, but the request is not sent yet: the stop still prevents the edit."""
+    rid, [asked] = await _started(client, fake_llm, [_edit("a.py")])
+    connection = gateway._connections["l3"]
+    reached, go = asyncio.Event(), asyncio.Event()
+    if what == "relisting":
+        gateway._down("l3")
+        gateway._tried["l3"] = float("-inf")
+    real = connection._acquire
+
+    async def slow():
+        reached.set()
+        await go.wait()
+        return await real()
+
+    connection._acquire = slow
+    await _decide(client, rid, asked)
+    await reached.wait()
+    await _post(client, rid, "stop")
+    go.set()
+    await wait_status(client, rid, "paused", reason="user_stop")
+    assert fake_mcp.edits == [] and fake_mcp.calls("code_edit", dry_run=False) == []
+    assert [d["decision"] for d in await _of(client, rid, "approval.resolved")] == [
+        "approve", "void"]
+    assert await _of(client, rid, "tool.started") == []
+    assert connection._current is not None  # nothing is wrong with the connection
+
+
+async def test_an_approval_is_not_used_by_a_call_that_was_not_sent(
+        client, fake_llm, fake_mcp, gateway):
+    rid, [asked] = await _started(client, fake_llm, [_edit("a.py")])
+
+    async def refused():
+        raise ConnectionError("down")
+
+    gateway._connections["l3"]._acquire = refused
+    await _decide(client, rid, asked)
+    run = await wait_status(client, rid, "completed")
+    assert "SOURCE_UNAVAILABLE" in _results(fake_llm, 1)[0]["content"]
+    assert run["approvals"] == {asked["approval_id"]: "void"} and fake_mcp.edits == []
+
+
+async def test_a_dry_run_out_of_time_has_changed_nothing(client, fake_llm, fake_mcp, gateway):
+    fake_llm.load([{"tool_calls": [_edit("a.py")]}, *END])
+    gateway._call_timeout = 0.1
+
+    async def stall():
+        await asyncio.sleep(0.5)
+
+    fake_mcp.stall = stall
+    _, rid = await start_run(client, "q")
+    await wait_status(client, rid, "completed")
+    [result] = _results(fake_llm, 1)
+    assert result["is_error"] and result["content"].startswith("錯誤 TIMEOUT")
+    assert "可能已經執行" not in result["content"] and "沒有修改" in result["content"]
+    assert await _of(client, rid, "approval.requested") == []
+
+
+# -- odd turns and requests
+
+async def test_calls_with_the_same_id_are_not_run(client, fake_llm, fake_mcp):
+    calls = [{**_edit("a.py"), "id": "x"}, {**SEARCH, "id": "y"}, {**_edit("b.py"), "id": "x"}]
+    fake_llm.load([{"tool_calls": calls}, *END])
+    _, rid = await start_run(client, "q")
+    await wait_status(client, rid, "completed")
+    results = _results(fake_llm, 1)
+    assert [r["tool_use_id"] for r in results] == ["x", "y"]
+    assert all(r["is_error"] for r in results)
+    assert await _of(client, rid, "approval.requested") == []
+    assert fake_mcp.calls("code_edit") == fake_mcp.calls("search") == []
+    said = fake_llm.requests[1]["messages"][1]["content"]
+    assert [b["id"] for b in said if b["type"] == "tool_use"] == ["x", "y"]  # the API wants that
+    assert_valid_requests(fake_llm)
+
+
+@pytest.mark.parametrize("request_", ["approve", "stop"])
+async def test_a_cancelled_request_is_finished(client, fake_llm, fake_mcp, store, request_):
+    """As when the HTTP client goes away while its request is being stored."""
+    rid, [asked] = await _started(client, fake_llm, [_edit("a.py")])
+    held = _Held(store, lambda kwargs: True)
+    runs = client.services.runs
+    task = asyncio.create_task(
+        runs.stop(rid) if request_ == "stop" else
+        runs.approve(rid, asked["approval_id"], ApprovalIn(decision="approve")))
+    await held.reached.wait()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    held.release()
+    if request_ == "stop":
+        await wait_status(client, rid, "paused", reason="user_stop")
+        assert (await _of(client, rid, "approval.resolved"))[-1]["decision"] == "void"
+        await _post(client, rid, "resume")
+        await _asked(client, rid, 2)
+        assert fake_mcp.edits == []
+    else:
+        await wait_status(client, rid, "completed")
+        await _decide(client, rid, asked, expect=409)
+        assert fake_mcp.edits == ["a.py"]
+
+
 # -- the graph by itself: what is in a thread approves nothing
 
 async def _driven(gateway, llm, decisions, approvals=None):
@@ -660,6 +816,26 @@ async def test_a_stale_decision_in_the_state_runs_nothing(gateway, fake_llm, fak
     [asked] = await _driven(gateway, fake_llm, {"toolu_1": decision})
     assert [a["tool"] for a in asked.value["approvals"]] == ["l3__code_edit"]
     assert fake_mcp.edits == fake_mcp.calls("search") == [] and fake_llm.requests == []
+
+
+@pytest.mark.parametrize("send,more", [
+    ({"expected_hash": None}, {"preview": {}}), ({}, {"preview": {}}),
+    ({"expected_hash": "h"}, {})])
+async def test_an_edit_without_a_preview_or_a_hash_is_not_sent(
+        gateway, fake_llm, fake_mcp, send, more):
+    """Even if it was asked for and approved so."""
+    from agentloop.runs.approvals import Approvals
+
+    call = _edit("a.py")
+    approvals = Approvals()
+    approvals.ask({"calls": ["toolu_0", "toolu_1"], "failed": {}, "approvals": [
+        {"approval_id": "a", "tool_use_id": "toolu_1", "tool": call["name"], "server": "l3",
+         "args": call["input"], "send": {**call["input"], **send}, **more}]})
+    approvals.decide("a", "approve", None)
+    fake_llm.load([{"text": "ok"}])
+    await _driven(gateway, fake_llm, {"toolu_1": {"approval_id": "a"}}, approvals)
+    assert fake_mcp.calls("code_edit") == []
+    assert _results(fake_llm, 0)[1]["is_error"]
 
 
 async def test_an_approval_is_for_one_call_and_one_use():
@@ -750,7 +926,10 @@ class _Editor:
             raise ToolCallError({"text": "錯誤 X: no", "is_error": True, "error": None})
         return {"diff": "d", "files": ["p"], "base_hashes": {"p": "hash"}, "truncated": False}
 
-    async def call(self, name, args):
+    async def call(self, name, args, *, claim=None):
+        await asyncio.sleep(self._rnd.random() * .003)  # as if listing or connecting
+        if claim is not None:
+            args = await claim()
         if name == "l3__code_edit":
             self._check(args)
         await asyncio.sleep(self._rnd.random() * .003)

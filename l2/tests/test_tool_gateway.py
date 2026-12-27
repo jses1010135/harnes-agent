@@ -7,7 +7,7 @@ import pytest
 from fastmcp import Client
 
 from agentloop.config import L2Config, McpServerConfig
-from agentloop.mcp.tool_gateway import ToolCallError, ToolGateway
+from agentloop.mcp.tool_gateway import CallWithdrawn, ToolCallError, ToolGateway
 from fake_mcp_server import WIDE
 from fake_state_mcp import free_port
 
@@ -208,6 +208,32 @@ async def test_the_fake_applies_an_edit_and_checks_its_hash(fake_mcp, gateway):
     again = await gateway.call("l3__code_edit", apply)
     assert again["error"]["code"] == "CONFLICT"
     assert len(fake_mcp.calls("code_edit", dry_run=False)) == 2
+
+
+async def test_a_claim_gives_the_arguments_or_withdraws_the_call(fake_mcp, gateway):
+    claimed = []
+
+    async def claim():
+        claimed.append(1)
+        return {"query": "claimed"}
+
+    async def withdraw():
+        raise CallWithdrawn("no")
+
+    connection = gateway._connections["l3"]
+    client = connection.client
+    assert not (await gateway.call("l3__search", {"query": "x"}, claim=claim))["is_error"]
+    with pytest.raises(CallWithdrawn):
+        await gateway.call("l3__search", {"query": "y"}, claim=withdraw)
+    assert [c["query"] for c in fake_mcp.calls("search")] == ["claimed"]
+    assert connection.client is client and gateway.status()["l3"]
+
+    async def refused():
+        raise ConnectionError("down")
+
+    connection._acquire = refused
+    assert (await gateway.call("l3__search", {}, claim=claim))["is_error"]
+    assert claimed == [1]
 
 
 # -- servers that fail

@@ -18,10 +18,12 @@ from langgraph.types import interrupt
 from agentloop.llm.client import validate_tool_input
 from agentloop.loop.deps import LoopDeps
 from agentloop.loop.state import AgentState, tool_calls, tool_result
-from agentloop.mcp.tool_gateway import ToolCallError, ToolInfo
+from agentloop.mcp.tool_gateway import CallWithdrawn, ToolCallError, ToolInfo, ToolResult
 
 TRUNCATED_CALL = "工具呼叫未完成（輸出被截斷）"
+REPEATED_ID = "工具呼叫的 id 重複，這一輪的工具都沒有執行，請重新呼叫"
 VOIDED_CALL = "核准已作廢，工具未執行"
+UNSEEN_EDIT = "修改沒有預覽或 expected_hash，工具未執行"
 _SUMMARY = 200  # characters of arguments or results in a tool event
 
 
@@ -64,6 +66,24 @@ def _invalid(problem: str) -> dict:
                    f"錯誤 INVALID_ARGUMENT: 參數不符合工具的 schema：{problem}")
 
 
+def _failure_of(result: ToolResult) -> dict:
+    detail = result["error"] or {}
+    return _failed(detail.get("code"), detail.get("message") or result["text"], result["text"])
+
+
+def _unique(content: list[dict]) -> list[dict]:
+    """Without the calls that repeat an earlier one's id: the API takes no such history."""
+    seen: set[str] = set()
+    kept = []
+    for block in content:
+        if block["type"] == "tool_use":
+            if block["id"] in seen:
+                continue
+            seen.add(block["id"])
+        kept.append(block)
+    return kept
+
+
 def _file_of(uri: str) -> str:
     """The path in code://repo/PATH#symbol, as L3 names the file in base_hashes."""
     return uri.partition("://")[2].partition("#")[0].partition("/")[2]
@@ -88,7 +108,8 @@ def build_react(deps: LoopDeps) -> StateGraph:
 
         response = await deps.llm.complete(
             system=deps.system, messages=state["messages"], tools=tools, on_delta=on_delta)
-        content = sendable(response["content"])
+        answered = sendable(response["content"])
+        content = _unique(answered)
         if thinking := _text(content, "thinking"):
             await deps.emit("llm.thinking", {"step_id": step_id, "text": thinking, "final": True})
         text = _text(content, "text")
@@ -100,10 +121,13 @@ def build_react(deps: LoopDeps) -> StateGraph:
         calls = [b for b in content if b["type"] == "tool_use"]
         if not calls:
             return {"messages": added, "final": text}
-        if response["stop_reason"] != "tool_use":
-            # Cut off (max_tokens or the like): the calls are not run, but each needs a
-            # result for the history to be valid, and the model goes on from there.
-            results = [tool_result(call, TRUNCATED_CALL, True) for call in calls]
+        cut_off = response["stop_reason"] != "tool_use"
+        if cut_off or len(content) < len(answered):
+            # Cut off (max_tokens or the like), or ids that do not tell the calls apart: they
+            # are not run, but each needs a result for the history to be valid, and the model
+            # goes on from there.
+            text = TRUNCATED_CALL if cut_off else REPEATED_ID
+            results = [tool_result(call, text, True) for call in calls]
             return {"messages": [*added, {"role": "user", "content": results}]}
         return {"messages": added}
 
@@ -122,8 +146,11 @@ def build_react(deps: LoopDeps) -> StateGraph:
             result = await deps.tools.call_raw(
                 info["server"], info["tool"], {**args, "dry_run": True})
         except ToolCallError as error:
-            text, detail = error.result["text"], error.result["error"] or {}
-            return _failed(detail.get("code"), detail.get("message") or text, text)
+            failure = _failure_of(error.result)
+            if failure["failed"]["code"] == "TIMEOUT":  # which speaks of a call that acts
+                message = "預演沒有及時完成，檔案沒有修改"
+                return _failed("TIMEOUT", message, f"錯誤 TIMEOUT: {message}（可以重試）")
+            return failure
         hashes = result.get("base_hashes") or {}
         preview = {"diff": result.get("diff"), "files": result.get("files"),
                    "base_hashes": hashes}
@@ -140,7 +167,9 @@ def build_react(deps: LoopDeps) -> StateGraph:
 
     async def to_ask(calls: list[dict]) -> dict:
         """What the turn needs approvals for (see Approvals). Changes nothing: a call of
-        code_edit is only tried out."""
+        code_edit is only tried out. A tool not listed is not asked about: how to ask, and
+        what to send, is not known."""
+        await deps.tools.refresh()
         infos = listed()
         approvals, failed = [], {}
         for call in calls:
@@ -148,10 +177,11 @@ def build_react(deps: LoopDeps) -> StateGraph:
             if not deps.tools.needs_approval(name, args):
                 continue
             info = infos.get(name)
-            problem = None if info is None else validate_tool_input(info["input_schema"], args)
-            if problem is not None:
+            if info is None:
+                found = _failure_of(deps.tools.missing(name))
+            elif (problem := validate_tool_input(info["input_schema"], args)) is not None:
                 found = _invalid(problem)
-            elif info is not None and info["approval"] == "unless_dry_run":
+            elif info["approval"] == "unless_dry_run":
                 found = await previewed(info, args)
             else:
                 found = {"send": args}
@@ -160,8 +190,7 @@ def build_react(deps: LoopDeps) -> StateGraph:
                 continue
             approvals.append({
                 "approval_id": str(uuid.uuid4()), "tool_use_id": call["id"], "tool": name,
-                "server": info["server"] if info else name.partition("__")[0],
-                "args": args, **found})
+                "server": info["server"], "args": args, **found})
         return {"calls": [call["id"] for call in calls], "approvals": approvals,
                 "failed": failed}
 
@@ -186,9 +215,18 @@ def build_react(deps: LoopDeps) -> StateGraph:
         return ("failed" not in decision and deps.tools.needs_approval(call["name"], call["input"])
                 and not deps.approvals.holds(decision.get("approval_id"), call))
 
+    def sendable_edit(name: str, used: dict) -> bool:
+        """An edit that can be previewed is sent only if the user saw one, bound to the file
+        as it was then. to_ask sees to that; this is for the case that it did not."""
+        info = listed().get(name)
+        if info is not None and info["approval"] != "unless_dry_run":
+            return True
+        send = used["send"]
+        return info is not None and used["previewed"] and (
+            send.get("op") == "undo" or send.get("expected_hash") is not None)
+
     async def run_call(call: dict, infos: dict[str, ToolInfo], decision: dict) -> dict:
-        name = call["name"]
-        args = send = call["input"]
+        name, args = call["name"], call["input"]
         info = infos.get(name)
         failed = decision.get("failed")
         if failed is None and info is not None:
@@ -199,15 +237,27 @@ def build_react(deps: LoopDeps) -> StateGraph:
                 "tool": name, "args": _summary(args), "code": failed["code"],
                 "message": _summary(failed["message"])})
             return tool_result(call, failed["text"], True)
+        approval_id, claim = decision.get("approval_id"), None
         if decision or deps.tools.needs_approval(name, args):
-            used = deps.approvals.use(decision.get("approval_id"), call)
-            if used is None:  # void since the node began
-                return tool_result(call, VOIDED_CALL, True)
-            if used["decision"] != "approve":
+            if deps.approvals.state(approval_id) == "reject" and (
+                    used := deps.approvals.use(approval_id, call)):
                 return tool_result(call, f"使用者拒絕：{used['reason'] or ''}", True)
-            send = used["send"]
-        await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
-        result = await deps.tools.call(name, send)
+
+            async def claim() -> dict:
+                """Uses the approval, unless it is void by now."""
+                used = deps.approvals.use(approval_id, call)
+                if used is None or used["decision"] != "approve":
+                    raise CallWithdrawn(VOIDED_CALL)
+                if not sendable_edit(name, used):
+                    raise CallWithdrawn(UNSEEN_EDIT)
+                await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
+                return used["send"]
+        else:
+            await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
+        try:
+            result = await deps.tools.call(name, args, claim=claim)
+        except CallWithdrawn as withdrawn:
+            return tool_result(call, str(withdrawn), True)
         if result["is_error"]:
             error = result["error"] or {}
             await deps.emit("tool.error", {

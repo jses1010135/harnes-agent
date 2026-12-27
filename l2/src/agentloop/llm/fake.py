@@ -10,7 +10,7 @@ from agentloop.llm.client import LLMError, LLMRefusal, LLMResponse, OnDelta, Usa
 class FakeTurn(TypedDict, total=False):
     text: str
     thinking: str
-    tool_calls: list[dict]  # [{name, input}]
+    tool_calls: list[dict]  # [{name, input, id?}]
     json: Any
     stop_reason: str
     usage: Usage
@@ -65,7 +65,7 @@ class FakeLLM:
         calls = turn.get("tool_calls", [])
         for call in calls:
             self._tool_calls += 1
-            content.append({"type": "tool_use", "id": f"toolu_{self._tool_calls}",
+            content.append({"type": "tool_use", "id": call.get("id") or f"toolu_{self._tool_calls}",
                             "name": call["name"], "input": copy.deepcopy(call["input"])})
 
         response = LLMResponse(

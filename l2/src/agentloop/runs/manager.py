@@ -26,6 +26,7 @@ is about to, other than awaiting_approval, voids those not used.
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -90,6 +91,19 @@ def _error_detail(error: Exception) -> str:
 def _lost(message_kind: str) -> dict:
     """memory.error's data for a text of the user's that L3 would not keep (D15)."""
     return {"user_message_lost": True, "message_kind": message_kind}
+
+
+def _to_the_end(request):
+    """A request that is finished even if the one who waits for it is cancelled: given up in
+    the middle of its commit, the run in memory and in the store would not agree."""
+    @functools.wraps(request)
+    async def run(self, *args, **kwargs):
+        task = asyncio.create_task(request(self, *args, **kwargs))
+        self._requests.add(task)
+        task.add_done_callback(self._requests.discard)
+        return await asyncio.shield(task)
+
+    return run
 
 
 class _MeteredLLM:
@@ -175,6 +189,7 @@ class RunManager:
         self._semaphore = asyncio.Semaphore(self._config.max_concurrent_runs)
         self._runs: dict[str, _Run] = {}  # the runs not ended
         self._tasks: set[asyncio.Task] = set()  # what drives them, until it is done
+        self._requests: set[asyncio.Task] = set()  # requests being served
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.recover_seconds = PROBE_SECONDS  # between tries, while the state store is down
         self._recovery: asyncio.Task | None = None
@@ -204,6 +219,7 @@ class RunManager:
         except ValidationError as error:
             raise ApiError(422, json.loads(error.json(include_url=False))) from None
 
+    @_to_the_end
     async def create(self, session_id: str, body: CreateRun) -> dict:
         if self.committer.unavailable:
             raise ApiError(503, "the state store is unavailable")
@@ -696,6 +712,7 @@ class RunManager:
         except Exception as error:  # kept, or not: the request is done either way
             log.warning("run %s: its memory.error is not stored yet: %s", run.run_id, error)
 
+    @_to_the_end
     async def stop(self, run_id: str) -> dict:
         async with self._requested(
                 run_id, "queued", "running", "pausing", "awaiting_approval") as run:
@@ -712,6 +729,7 @@ class RunManager:
                 await self._cancel(run)
             return run.summary
 
+    @_to_the_end
     async def edit(self, run_id: str, body: EditIn) -> dict:
         async with self._requested(run_id, "running", "pausing", "awaiting_approval") as run:
             edits = [*run.edits, body.prompt]
@@ -728,6 +746,7 @@ class RunManager:
             await self._remember(run, body.prompt, "edit")
             return run.summary
 
+    @_to_the_end
     async def resume(self, run_id: str, body: ResumeIn) -> dict:
         async with self._requested(run_id, "paused") as run:
             spec = self._loop(body.loop or run.loop)
@@ -788,6 +807,7 @@ class RunManager:
             if has_slot and not started:
                 self._semaphore.release()
 
+    @_to_the_end
     async def approve(self, run_id: str, approval_id: str, body: ApprovalIn) -> dict:
         """The user's decision on one approval. The run goes on with the last of them."""
         async with self._requested(run_id) as run:
@@ -815,6 +835,7 @@ class RunManager:
                 raise
             return run.summary
 
+    @_to_the_end
     async def abort(self, run_id: str) -> dict:
         async with self._requested(run_id, "paused") as run:
             try:
@@ -896,7 +917,7 @@ class RunManager:
 
     async def shutdown(self) -> None:
         """Stop every run where it is, committing nothing more: as the process ending."""
-        tasks = list(self._tasks)
+        tasks = [*self._tasks, *self._requests]
         if self._recovery is not None:
             tasks.append(self._recovery)
         for task in tasks:
