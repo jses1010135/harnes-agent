@@ -19,6 +19,7 @@ dependencies = [
     "fastmcp>=4.2,<5",
     "mcp>=2,<3",
     "jsonschema",
+    "referencing",
 ]
 
 [project.optional-dependencies]

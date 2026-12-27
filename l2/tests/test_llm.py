@@ -1,0 +1,356 @@
+"""The LLM client over a faked SDK (nothing here touches the network), and FakeLLM."""
+
+import inspect
+import json
+from types import SimpleNamespace
+
+import anthropic
+import httpx2
+import pytest
+from anthropic import AsyncAnthropic
+from anthropic.resources.beta.messages.messages import AsyncMessages
+from anthropic.types.beta import BetaMessage
+
+from agentloop.config import L2Config, LLMConfig
+from agentloop.llm.client import (
+    AnthropicLLM,
+    LLMError,
+    LLMRefusal,
+    validate_tool_input,
+)
+from agentloop.llm.fake import FakeLLM
+
+TOOL = {"name": "l3__search", "description": "", "input_schema": {"type": "object"}}
+SCHEMA = {"type": "object", "properties": {"loop": {"type": "string"}}, "required": ["loop"],
+          "additionalProperties": False}
+
+
+def _message(content=({"type": "text", "text": "ok"},), stop_reason="end_turn", **extra):
+    return BetaMessage.model_validate({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6",
+        "content": list(content), "stop_reason": stop_reason,
+        "usage": {"input_tokens": 7, "output_tokens": 3}, **extra})
+
+
+class _Stream:
+    """Stands in for the SDK's stream manager: its events, then its final message."""
+
+    def __init__(self, events, final, error):
+        self.events, self.final, self.error = events, final, error
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def __aiter__(self):
+        for event in self.events:
+            yield event
+        if self.error is not None:
+            raise self.error
+
+    async def get_final_message(self):
+        return self.final
+
+
+@pytest.fixture
+def sdk(monkeypatch):
+    """Replace beta.messages.stream. Each call takes the next of sdk.replies."""
+    real = inspect.signature(AsyncMessages.stream)
+    fake = SimpleNamespace(calls=[], replies=[])
+
+    def stream(self, **kwargs):
+        real.bind(self, **kwargs)  # only what the installed SDK accepts
+        fake.calls.append(kwargs)
+        reply = fake.replies.pop(0) if fake.replies else {}
+        return _Stream(reply.get("events", []), reply.get("final") or _message(),
+                       reply.get("error"))
+
+    monkeypatch.setattr(AsyncMessages, "stream", stream)
+    return fake
+
+
+@pytest.fixture
+async def llm():
+    llm = AnthropicLLM(L2Config().llm, client=AsyncAnthropic(api_key="sk-test-secret"))
+    yield llm
+    await llm.aclose()
+
+
+async def _complete(llm, **kwargs):
+    return await llm.complete(**{"system": "s", "messages": [], "tools": [], **kwargs})
+
+
+def _collector():
+    deltas = []
+
+    async def on_delta(kind, text):
+        deltas.append((kind, text))
+
+    return deltas, on_delta
+
+
+# -- the request (D3)
+
+async def test_anthropic_request_shape(sdk, llm):
+    messages = [{"role": "user", "content": "hi"}]
+    await _complete(llm, messages=messages, tools=[TOOL])
+    [k] = sdk.calls
+    assert k == {
+        "model": "claude-opus-5-6",
+        "max_tokens": 64000,
+        "system": "s",
+        "messages": messages,
+        "tools": [{**TOOL, "eager_input_streaming": True}],
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "output_config": {"effort": "medium"},
+        "betas": ["server-side-fallback-2026-07-01", "compact-2026-01-12"],
+        "fallbacks": "default",
+        "context_management": {"edits": [{"type": "compact_20260112"}]},
+    }
+    assert "eager_input_streaming" not in TOOL  # the caller's dict is left alone
+
+
+async def test_effort_and_compaction_and_fallbacks_follow_the_settings(sdk):
+    llm = AnthropicLLM(LLMConfig(compaction=False, fallbacks=None, effort="high"),
+                       client=AsyncAnthropic(api_key="k"))
+    await _complete(llm, effort="low")
+    await _complete(llm)
+    await llm.aclose()
+    first, second = sdk.calls
+    assert first["output_config"] == {"effort": "low"}
+    assert second["output_config"] == {"effort": "high"}
+    assert not {"context_management", "fallbacks", "tools"} & first.keys()
+
+
+async def test_output_schema_sends_a_format_and_no_tools(sdk, llm):
+    sdk.replies = [{"final": _message([{"type": "text", "text": '{"loop": "react"}'}])}]
+    r = await _complete(llm, tools=[TOOL], output_schema=SCHEMA, effort="low")
+    [k] = sdk.calls
+    assert k["output_config"] == {
+        "effort": "low", "format": {"type": "json_schema", "schema": SCHEMA}}
+    assert "tools" not in k and "tool_choice" not in k
+    assert r["json"] == {"loop": "react"}
+
+
+async def test_the_request_on_the_wire():
+    """The real SDK over a transport that records: body, beta header and stream parsing."""
+    seen = []
+    events = [
+        {"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6",
+            "content": [], "stop_reason": None, "usage": {"input_tokens": 7, "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {
+            "type": "thinking", "thinking": "", "signature": ""}},
+        {"type": "content_block_delta", "index": 0,
+         "delta": {"type": "thinking_delta", "thinking": "hm"}},
+        {"type": "content_block_delta", "index": 0,
+         "delta": {"type": "signature_delta", "signature": "sig"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {
+            "type": "tool_use", "id": "toolu_1", "name": "l3__search", "input": {}}},
+        {"type": "content_block_delta", "index": 1,
+         "delta": {"type": "input_json_delta", "partial_json": '{"q": "x"}'}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+         "usage": {"output_tokens": 9}},
+        {"type": "message_stop"},
+    ]
+    body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+
+    def handle(request):
+        seen.append(request)
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    client = AsyncAnthropic(
+        api_key="k", base_url="http://anthropic.test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)))
+    llm = AnthropicLLM(L2Config().llm, client=client)
+    deltas, on_delta = _collector()
+    r = await _complete(llm, tools=[TOOL], on_delta=on_delta)
+    await llm.aclose()
+
+    [request] = seen
+    sent = json.loads(request.content)
+    assert request.headers["anthropic-beta"] == (
+        "server-side-fallback-2026-07-01,compact-2026-01-12")
+    assert sent["fallbacks"] == "default" and sent["stream"] is True
+    assert sent["context_management"] == {"edits": [{"type": "compact_20260112"}]}
+    assert sent["output_config"] == {"effort": "medium"}
+    assert not {"tool_choice", "temperature", "top_p", "top_k"} & sent.keys()
+    assert deltas == [("thinking", "hm")]
+    assert r["content"] == [
+        {"type": "thinking", "thinking": "hm", "signature": "sig"},
+        {"type": "tool_use", "id": "toolu_1", "name": "l3__search", "input": {"q": "x"}}]
+    assert r["stop_reason"] == "tool_use"
+    assert r["usage"] == {"input_tokens": 7, "output_tokens": 9}
+
+
+# -- the response
+
+async def test_deltas_content_and_compaction(sdk, llm):
+    content = [
+        {"type": "compaction", "content": "summary", "encrypted_content": "enc"},
+        {"type": "thinking", "thinking": "t", "signature": "sig"},
+        {"type": "text", "text": "ab"},
+    ]
+    sdk.replies = [{"final": _message(content), "events": [
+        SimpleNamespace(type="thinking", thinking="t"),
+        SimpleNamespace(type="content_block_delta"),
+        SimpleNamespace(type="text", text="a"),
+        SimpleNamespace(type="text", text="b")]}]
+    deltas, on_delta = _collector()
+    r = await _complete(llm, on_delta=on_delta)
+    assert deltas == [("thinking", "t"), ("text", "a"), ("text", "b")]
+    assert r == {"content": content, "stop_reason": "end_turn", "compacted": True,
+                 "usage": {"input_tokens": 7, "output_tokens": 3}, "model": "claude-opus-5-6"}
+
+
+async def test_not_compacted_without_a_compaction_block(sdk, llm):
+    assert (await _complete(llm))["compacted"] is False
+
+
+async def test_an_error_from_on_delta_is_the_callers(sdk, llm):
+    sdk.replies = [{"events": [SimpleNamespace(type="text", text="a")]}]
+
+    async def on_delta(kind, text):
+        raise ValueError("mine")
+
+    with pytest.raises(ValueError, match="mine"):
+        await _complete(llm, on_delta=on_delta)
+    assert len(sdk.calls) == 1
+
+
+# -- stop reasons and failures (D4)
+
+DISCARDED = {
+    "stop_reason": {"final": _message(stop_reason="schema_enforcement_failed")},
+    "tool json": {"error": ValueError("Unable to parse tool parameter JSON from model.")},
+}
+
+
+@pytest.mark.parametrize("bad", DISCARDED.values(), ids=DISCARDED.keys())
+async def test_a_discarded_response_is_sent_again_twice_at_most(sdk, llm, bad):
+    sdk.replies = [bad, bad]
+    assert (await _complete(llm))["content"] == [{"type": "text", "text": "ok"}]
+    assert len(sdk.calls) == 3
+    sdk.calls.clear()
+    sdk.replies = [bad, bad, bad, {}]
+    with pytest.raises(LLMError):
+        await _complete(llm)
+    assert len(sdk.calls) == 3
+
+
+async def test_json_that_does_not_parse_is_sent_again(sdk, llm):
+    bad = {"final": _message([{"type": "text", "text": '{"loop": '}])}
+    good = {"final": _message([{"type": "text", "text": '{"loop": "react"}'}])}
+    sdk.replies = [bad, good]
+    assert (await _complete(llm, output_schema=SCHEMA))["json"] == {"loop": "react"}
+    sdk.replies = [bad, bad, bad]
+    with pytest.raises(LLMError):
+        await _complete(llm, output_schema=SCHEMA)
+
+
+@pytest.mark.parametrize("details", [
+    None, {"type": "refusal", "category": "cyber", "explanation": "no"}])
+async def test_a_refusal_raises_with_its_details(sdk, llm, details):
+    sdk.replies = [{"final": _message([], "refusal", stop_details=details)}]
+    with pytest.raises(LLMRefusal) as caught:
+        await _complete(llm, output_schema=SCHEMA)
+    assert caught.value.stop_details == details
+    assert len(sdk.calls) == 1
+
+
+_REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages",
+                          headers={"x-api-key": "sk-test-secret"})
+
+
+def _status_error(message):
+    body = {"type": "error", "error": {"type": "overloaded_error", "message": message}}
+    return anthropic.APIStatusError(
+        f"Error code: 529 - {body}", response=httpx2.Response(529, request=_REQUEST), body=body)
+
+
+@pytest.mark.parametrize("error,says", [
+    (_status_error("Overloaded"), "529"),
+    (_status_error("bad key sk-test-secret"), "529"),
+    (anthropic.APIConnectionError(request=_REQUEST), "APIConnectionError"),
+    (httpx2.ReadError("Illegal header value b'sk-test-secret'"), "ReadError"),
+    (TypeError("Could not resolve authentication method."), "ANTHROPIC_API_KEY"),
+])
+async def test_sdk_errors_become_llm_errors_without_secrets(sdk, llm, error, says):
+    sdk.replies = [{"error": error}]
+    with pytest.raises(LLMError) as caught:
+        await _complete(llm)
+    assert says in str(caught.value) and "sk-test-secret" not in str(caught.value)
+    assert caught.value.__suppress_context__  # a traceback does not show the original either
+    assert len(sdk.calls) == 1  # the SDK has done its own retries
+
+
+# -- tool input
+
+def test_validate_tool_input():
+    schema = {"type": "object", "required": ["q"], "properties": {"q": {"type": "string"}}}
+    assert validate_tool_input(schema, {"q": "x"}) is None
+    assert "'q' is a required property" in validate_tool_input(schema, {})
+    assert validate_tool_input(schema, {"q": 1}).startswith("q: ")
+    assert len(validate_tool_input(schema, {"q": ["x" * 10_000]})) <= 500
+
+
+def test_validate_tool_input_is_draft_2020_12():
+    schema = {"type": "object", "properties": {"p": {"prefixItems": [{"type": "integer"}]}}}
+    assert validate_tool_input(schema, {"p": ["x"]}) is not None
+
+
+def test_validate_tool_input_fetches_no_remote_schema():
+    schema = {"$ref": "http://schema.invalid/s.json"}
+    assert "invalid tool schema" in validate_tool_input(schema, {})
+
+
+# -- FakeLLM
+
+async def test_fake_llm_streams_and_records():
+    deltas, on_delta = _collector()
+    llm = FakeLLM([{"text": "你好世界"}])
+    messages = [{"role": "user", "content": "hi"}]
+    r = await llm.complete(system="s", messages=messages, tools=[TOOL], on_delta=on_delta,
+                           effort="low")
+    assert deltas == [("text", "你好"), ("text", "世界")]
+    assert r["stop_reason"] == "end_turn" and r["compacted"] is False
+    assert r["content"] == [{"type": "text", "text": "你好世界"}]
+    messages[0]["content"] = "changed"
+    assert llm.requests == [{
+        "system": "s", "messages": [{"role": "user", "content": "hi"}], "tools": [TOOL],
+        "effort": "low", "output_schema": None}]
+
+
+async def test_fake_llm_turn_fields():
+    deltas, on_delta = _collector()
+    usage = {"input_tokens": 100, "output_tokens": 20}
+    llm = FakeLLM([
+        {"thinking": "hm", "tool_calls": [{"name": "a", "input": {"x": 1}},
+                                          {"name": "b", "input": {}}], "usage": usage},
+        {"json": {"loop": "react"}, "compacted": True},
+    ])
+    r = await llm.complete(system="", messages=[], tools=[], on_delta=on_delta)
+    assert r["stop_reason"] == "tool_use" and r["usage"] == usage and "json" not in r
+    assert [b["type"] for b in r["content"]] == ["thinking", "tool_use", "tool_use"]
+    assert len({b["id"] for b in r["content"][1:]}) == 2
+    assert r["content"][1]["input"] == {"x": 1} and deltas == [("thinking", "hm")]
+
+    r = await llm.complete(system="", messages=[], tools=[], output_schema=SCHEMA)
+    assert r["json"] == {"loop": "react"} and r["compacted"] is True
+    assert [b["type"] for b in r["content"]] == ["compaction", "text"]
+    assert json.loads(r["content"][1]["text"]) == {"loop": "react"}
+    assert llm.requests[1]["output_schema"] == SCHEMA
+
+
+async def test_fake_llm_fails_as_the_real_client_does():
+    llm = FakeLLM([{"stop_reason": "refusal"}, {"stop_reason": "schema_enforcement_failed"}])
+    with pytest.raises(LLMRefusal):
+        await llm.complete(system="", messages=[], tools=[])
+    with pytest.raises(LLMError):
+        await llm.complete(system="", messages=[], tools=[])
+    with pytest.raises(AssertionError):
+        await llm.complete(system="", messages=[], tools=[])
