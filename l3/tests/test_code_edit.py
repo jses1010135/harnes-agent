@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 import uuid
 
@@ -590,3 +591,21 @@ async def test_code_edit_is_an_agent_tool_of_the_code_module(cfg, indexed_billin
     assert (spec.profiles, spec.module) == (frozenset({"agent"}), "code")
     cfg.modules.code = False
     assert await error(call, "code_edit", uri=U, op="delete") == "MODULE_DISABLED"
+
+
+# --- the diff and the token budget (final review, item 6) ---
+
+async def test_a_large_diff_is_cut_to_the_budget(cfg, indexed, call):
+    body = "".join(f"    x{n} = {n}\n" for n in range(400))
+    repo = await indexed({"a.py": f"def big():\n{body}".encode()})
+    cfg.budget.max_tokens = 500
+    r = await call("code_edit", uri="code://billing/a.py#big", op="delete", dry_run=True)
+    assert r["truncated"] is True and r["diff"].startswith("--- a/a.py")
+    assert len(json.dumps(r, ensure_ascii=False)) <= 500 * 2
+    applied = await call("code_edit", uri="code://billing/a.py#big", op="delete")
+    assert applied["truncated"] is True and repo.read("a.py") == b""
+
+
+async def test_a_small_diff_is_whole(indexed_billing, call):
+    r = await call("code_edit", uri=U, op="delete", dry_run=True)
+    assert r["truncated"] is False and r["diff"].endswith("\n")

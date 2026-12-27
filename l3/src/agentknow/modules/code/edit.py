@@ -12,6 +12,7 @@ atomically; then L4 is told in one batch. If that fails, the files get their old
 import asyncio
 import difflib
 import hashlib
+import json
 import keyword
 import logging
 import os
@@ -28,6 +29,7 @@ from typing import Literal
 import tree_sitter
 from pydantic import BaseModel, Field, model_validator
 
+from agentknow.app.budget import estimate_tokens
 from agentknow.app.errors import ToolError
 from agentknow.app.pipeline import Ctx
 from agentknow.app.registry import ToolRegistry, ToolSpec
@@ -507,17 +509,26 @@ async def _commit(ctx: Ctx, files: list[_File], written: list[_File], content: s
         raise
 
 
-def _result(edit_id: str | None, op: str, dry_run: bool, files: list[_File], content: str,
-            reindex: str | None) -> dict:
+def _result(ctx: Ctx, edit_id: str | None, op: str, dry_run: bool, files: list[_File],
+            content: str, reindex: str | None) -> dict:
     """base_hashes are of the files as they were (for an undo, as the edit left them):
-    a dry run's base_hashes[file] is the expected_hash of applying it."""
+    a dry run's base_hashes[file] is the expected_hash of applying it. The diff is cut to
+    what the token budget leaves, and then truncated is true."""
     base = "after" if content == "before" else "before"
-    return {"edit_id": edit_id, "op": op, "dry_run": dry_run,
-            "diff": _diff(files, undo=content == "before"),
-            "files": [f.relative for f in files],
-            "base_hashes": {f.relative: _sha256(getattr(f, base)) for f in files},
-            "new_hashes": {f.relative: _sha256(getattr(f, content)) for f in files},
-            "reindex": reindex}
+    result = {"edit_id": edit_id, "op": op, "dry_run": dry_run, "diff": "",
+              "truncated": False, "files": [f.relative for f in files],
+              "base_hashes": {f.relative: _sha256(getattr(f, base)) for f in files},
+              "new_hashes": {f.relative: _sha256(getattr(f, content)) for f in files},
+              "reindex": reindex}
+    room = ctx.config.budget.max_tokens - estimate_tokens(json.dumps(result, ensure_ascii=False))
+    diff = _diff(files, undo=content == "before")
+    # Measured as it is sent: JSON escapes newlines and quotes. Each cut is in proportion,
+    # and shorter than the last, until it fits.
+    while diff and (size := estimate_tokens(json.dumps(diff, ensure_ascii=False))) > room:
+        diff = diff[:min(len(diff) * max(room, 0) // size, len(diff) - 1)]
+        result["truncated"] = True
+    result["diff"] = diff
+    return result
 
 
 async def _edit(ctx: Ctx, params: CodeEditParams) -> dict:
@@ -525,7 +536,7 @@ async def _edit(ctx: Ctx, params: CodeEditParams) -> dict:
     for file in files:
         _check_syntax(file)
     if params.dry_run:
-        return _result(None, params.op, True, files, "after", None)
+        return _result(ctx, None, params.op, True, files, "after", None)
     edit_id = uuid.uuid4().hex
     written = _write_all(files, "after")
 
@@ -539,7 +550,7 @@ async def _edit(ctx: Ctx, params: CodeEditParams) -> dict:
         return await ctx.storage.get_code_edit(edit_id) is not None
 
     reindex = await _commit(ctx, files, written, "after", fill, recorded)
-    return _result(edit_id, params.op, False, files, "after", reindex)
+    return _result(ctx, edit_id, params.op, False, files, "after", reindex)
 
 
 async def _undo(ctx: Ctx, params: CodeEditParams) -> dict:
@@ -564,7 +575,7 @@ async def _undo(ctx: Ctx, params: CodeEditParams) -> dict:
         file.parsed = parse_python(file.before)
         files.append(file)
     if params.dry_run:
-        return _result(None, "undo", True, files, "before", None)
+        return _result(ctx, None, "undo", True, files, "before", None)
 
     written = _write_all(files, "before")
 
@@ -577,7 +588,7 @@ async def _undo(ctx: Ctx, params: CodeEditParams) -> dict:
         return record is not None and record["status"] == "undone"
 
     reindex = await _commit(ctx, files, written, "before", fill, undone)
-    return _result(params.edit_id, "undo", False, files, "before", reindex)
+    return _result(ctx, params.edit_id, "undo", False, files, "before", reindex)
 
 
 async def code_edit(ctx: Ctx, params: CodeEditParams) -> dict:
@@ -593,7 +604,8 @@ def register(registry: ToolRegistry) -> None:
         "or imported), or undo an earlier edit by edit_id. dry_run shows the diff only. "
         "expected_hash is the SHA-256 of the file as you read it: pass base_hashes[file] "
         "of the dry run (or code_symbol's file_hash), so that a file changed since is a "
-        "CONFLICT, not a different edit. rename goes by name: in "
-        "the files that call or import the symbol, every identifier of that name is renamed, "
-        "unrelated locals and attributes of the same name too; check with dry_run first.",
+        "CONFLICT, not a different edit. A diff longer than the token budget is cut "
+        "(truncated true); files and new_hashes still name the whole change. rename goes "
+        "by name: in the files that call or import the symbol, every identifier of that "
+        "name is renamed, unrelated locals and attributes of the same name too; check with dry_run first.",
         CodeEditParams, code_edit, frozenset({"agent"}), "code"))
