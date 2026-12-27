@@ -1,0 +1,16 @@
+# L4 Storage Gateway settings. A relative root is relative to this file's directory.
+listen:
+  host: 127.0.0.1
+  port: 8650
+root: ./storage
+embedding_dim: 1024
+writer:
+  queue_max: 1000
+readers:
+  pool_size: 4
+call_timeout_seconds: 10
+batch_max_ops: 500
+max_body_mb: 32
+jobs:
+  requeue_stale_seconds: 600
+  requeue_interval_seconds: 60

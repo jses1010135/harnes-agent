@@ -1,0 +1,72 @@
+"""StorageManager: the only code that touches the storage directory."""
+
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from ctxstore.db import DEFAULT_MIGRATIONS, migrate, open_connection, vec_dim
+from ctxstore.errors import StorageInitError
+
+_DIRS = ("db", "files/doc", "files/code", "json", "backups")
+
+
+class StorageManager:
+    def __init__(self, root: Path, embedding_dim: int = 1024, migrations_dir: Path | None = None):
+        self.root = Path(root)
+        self.embedding_dim = embedding_dim
+        for name in _DIRS:
+            (self.root / name).mkdir(parents=True, exist_ok=True)
+        self._db_path = self.root / "db" / "agent_system.db"
+        self._local = threading.local()
+        self._connections: list[sqlite3.Connection] = []
+        self._connections_lock = threading.Lock()
+        try:
+            conn = self._conn()
+            # Check before migrating, so a wrong dimension never changes the database.
+            self._check_dim(conn)
+            migrate(conn, migrations_dir or DEFAULT_MIGRATIONS, embedding_dim)
+            self._check_dim(conn)
+        except BaseException:
+            self.close()
+            raise
+
+    def _check_dim(self, conn: sqlite3.Connection) -> None:
+        existing = vec_dim(conn)
+        if existing is not None and existing != self.embedding_dim:
+            raise StorageInitError(
+                f"embedding_dim is {self.embedding_dim} but the database was created with {existing}"
+            )
+
+    def _conn(self) -> sqlite3.Connection:
+        """This thread's connection."""
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = open_connection(self._db_path)
+            with self._connections_lock:
+                self._connections.append(conn)
+            self._local.conn = conn
+        return conn
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        """Run a block in a write transaction, joining the outer one if there is one."""
+        conn = self._conn()
+        if conn.in_transaction:
+            yield conn
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    def close(self) -> None:
+        with self._connections_lock:
+            for conn in self._connections:
+                conn.close()
+            self._connections.clear()
