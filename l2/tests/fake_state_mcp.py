@@ -172,18 +172,22 @@ def build_fake_state_mcp(store: InMemoryStateStore) -> FastMCP:
     return server
 
 
-class FakeStateServer:
-    """The fake over Streamable HTTP on a loopback port; stop() and start() keep the port."""
+class LoopbackMcpServer:
+    """A FastMCP server over Streamable HTTP on a loopback port; stop() and start() keep it."""
 
-    def __init__(self, store: InMemoryStateStore | None = None, **app_args):
-        self.store = store or InMemoryStateStore()
+    path = "/mcp"
+
+    def __init__(self, **app_args):
         self.port = 0
         self._app_args = app_args
         self._running = None
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/state-mcp"
+        return f"http://127.0.0.1:{self.port}{self.path}"
+
+    def build(self) -> FastMCP:
+        raise NotImplementedError
 
     async def start(self) -> None:
         sock = socket.socket(proto=socket.IPPROTO_TCP)
@@ -191,13 +195,13 @@ class FakeStateServer:
         sock.bind(("127.0.0.1", self.port))
         sock.listen()
         self.port = sock.getsockname()[1]
-        app = build_fake_state_mcp(self.store).http_app(path="/state-mcp", **self._app_args)
+        app = self.build().http_app(path=self.path, **self._app_args)
         server = uvicorn.Server(uvicorn.Config(
             app, log_config=None, access_log=False, lifespan="on", ws="none",
             timeout_graceful_shutdown=1))
         task = asyncio.create_task(server.serve(sockets=[sock]))
         while not server.started:
-            assert not task.done(), "the fake state server did not start"
+            assert not task.done(), "the fake MCP server did not start"
             await asyncio.sleep(0.01)
         self._running = (server, task, sock)
 
@@ -209,6 +213,19 @@ class FakeStateServer:
         server.should_exit = True
         await task
         sock.close()
+
+
+class FakeStateServer(LoopbackMcpServer):
+    """The fake /state-mcp."""
+
+    path = "/state-mcp"
+
+    def __init__(self, store: InMemoryStateStore | None = None, **app_args):
+        super().__init__(**app_args)
+        self.store = store or InMemoryStateStore()
+
+    def build(self) -> FastMCP:
+        return build_fake_state_mcp(self.store)
 
 
 def free_port() -> int:

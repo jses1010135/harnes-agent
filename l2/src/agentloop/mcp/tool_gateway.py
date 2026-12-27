@@ -1,0 +1,216 @@
+"""The MCP servers' tools as the agent sees them (D10, D17).
+
+A tool is named {server}__{tool}. Hidden tools are not listed and are refused if called.
+needs_approval only answers the question; asking the user is the loop's job.
+"""
+
+import asyncio
+import json
+import logging
+import re
+from fnmatch import fnmatchcase
+from typing import Any, Literal, TypedDict
+
+from agentloop.config import McpServerConfig
+from agentloop.mcp.connection import McpConnection, is_error_reply, is_timeout
+
+log = logging.getLogger(__name__)
+
+# L3's own rules hold whatever l2.yaml says of the server named l3.
+_L3 = "l3"
+_L3_HIDDEN = ("memory_write", "memory_list", "state_*")
+_L3_APPROVAL = ("code_edit",)
+
+_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")  # what the model API takes as a tool name
+_MAX_TEXT = 20000
+_CALL_TIMEOUT = 60.0  # above L3's own tool timeout, so that its TIMEOUT arrives first
+_LIST_TIMEOUT = 15.0
+
+
+class ToolInfo(TypedDict):
+    name: str  # {server}__{tool}
+    server: str
+    tool: str
+    description: str
+    input_schema: dict
+    approval: Literal["always", "unless_dry_run", "never"]
+
+
+class ToolErrorInfo(TypedDict):
+    code: str
+    message: str
+    hint: str
+
+
+class ToolResult(TypedDict):
+    text: str
+    is_error: bool
+    error: ToolErrorInfo | None
+
+
+class ToolCallError(Exception):
+    """A call_raw that failed; result is what call() would have returned."""
+
+    def __init__(self, result: ToolResult):
+        super().__init__(result["text"])
+        self.result = result
+
+
+def _truncate(text: str) -> str:
+    if len(text) <= _MAX_TEXT:
+        return text
+    return f"{text[:_MAX_TEXT]}…（已截斷，共 {len(text)} 字元）"
+
+
+def _failure(code: str, message: str, hint: str = "") -> ToolResult:
+    text = f"錯誤 {code}: {message}" + (f"（{hint}）" if hint else "")
+    return ToolResult(text=_truncate(text), is_error=True,
+                      error=ToolErrorInfo(code=code, message=message, hint=hint))
+
+
+def _text(result: Any) -> str:
+    """The result as one string: its text blocks, which hold the JSON of structured data."""
+    if not result.content and result.structured_content is not None:
+        return json.dumps(result.structured_content, ensure_ascii=False)
+    return "\n".join(
+        part.text if part.type == "text" else f"[{part.type} 內容已略過]"
+        for part in result.content)
+
+
+def _tool_failure(text: str) -> ToolResult:
+    """For the text of an isError result: L3's JSON {code, message, hint}, or anything else."""
+    try:
+        error = json.loads(text)
+        code, message, hint = error["code"], error["message"], error.get("hint") or ""
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return _failure("TOOL_ERROR", text)
+    return _failure(str(code), str(message), str(hint))
+
+
+def _call_failure(server: str, error: Exception) -> ToolResult:
+    """For a call that got no result. Exception texts can hold URLs: they go to the log."""
+    log.warning("MCP call to %s failed: %r", server, error)
+    if is_timeout(error):
+        return _failure("TIMEOUT", f"{server} 沒有及時回應", "操作可能已經執行，重試前請先確認")
+    if is_error_reply(error):
+        return _failure("INVALID_ARGUMENT", f"{server} 拒絕了這次呼叫：{error}")
+    return _failure("SOURCE_UNAVAILABLE", f"無法呼叫 {server}（{type(error).__name__}）")
+
+
+def _matches(tool: str, patterns: list[str] | tuple[str, ...]) -> bool:
+    return any(fnmatchcase(tool, pattern) for pattern in patterns)
+
+
+class ToolGateway:
+    def __init__(self, servers: dict[str, McpServerConfig], *,
+                 call_timeout: float = _CALL_TIMEOUT):
+        self._servers = servers
+        self._call_timeout = call_timeout
+        self._connections = {name: McpConnection(cfg.url) for name, cfg in servers.items()}
+        self._up = dict.fromkeys(servers, False)
+        self._tools: dict[str, dict[str, ToolInfo]] = {name: {} for name in servers}
+
+    async def aclose(self) -> None:
+        await asyncio.gather(*(c.aclose() for c in self._connections.values()))
+
+    async def connect(self) -> None:
+        """List every server's tools. One that cannot be reached is marked down, not raised."""
+        await asyncio.gather(*(self._discover(server) for server in self._servers))
+
+    async def _discover(self, server: str) -> None:
+        try:
+            async with asyncio.timeout(_LIST_TIMEOUT):
+                listed = await self._connections[server].run(lambda client: client.list_tools())
+        except Exception as error:
+            log.warning("MCP server %s is unreachable: %r", server, error)
+            self._up[server], self._tools[server] = False, {}
+            return
+        found: dict[str, ToolInfo] = {}
+        for tool in listed:
+            name = f"{server}__{tool.name}"
+            if self._hidden(server, tool.name):
+                continue
+            if not _NAME.fullmatch(name):
+                log.warning("tool left out, the model API would refuse its name: %r", name)
+                continue
+            approval = "never"
+            if self._requires_approval(server, tool.name):
+                has_dry_run = "dry_run" in tool.input_schema.get("properties", {})
+                approval = "unless_dry_run" if has_dry_run else "always"
+            found[name] = ToolInfo(
+                name=name, server=server, tool=tool.name, description=tool.description or "",
+                input_schema=tool.input_schema, approval=approval)
+        self._up[server], self._tools[server] = True, found
+
+    def status(self) -> dict[str, bool]:
+        return dict(self._up)
+
+    def tools(self, *, for_subagent: bool = False) -> list[ToolInfo]:
+        return [ToolInfo(**info) for listed in self._tools.values() for info in listed.values()
+                if not for_subagent or info["approval"] == "never"]
+
+    def _hidden(self, server: str, tool: str) -> bool:
+        return (_matches(tool, self._servers[server].hidden_tools)
+                or (server == _L3 and _matches(tool, _L3_HIDDEN)))
+
+    def _requires_approval(self, server: str, tool: str) -> bool:
+        config = self._servers[server]
+        return (not config.trusted or _matches(tool, config.approval_required_tools)
+                or (server == _L3 and tool in _L3_APPROVAL))
+
+    def _find(self, name: str) -> ToolInfo | None:
+        return next((listed[name] for listed in self._tools.values() if name in listed), None)
+
+    def needs_approval(self, name: str, args: dict) -> bool:
+        """D10, by the server's rules, whether or not the tool was discovered. False for what
+        call() refuses anyway: a hidden tool or an unknown server."""
+        info = self._find(name)
+        if info is not None:
+            server, tool = info["server"], info["tool"]
+        else:
+            server, _, tool = name.partition("__")
+            if server not in self._servers or not tool or self._hidden(server, tool):
+                return False
+        if not self._requires_approval(server, tool):
+            return False
+        # Only a tool that declares dry_run can be trusted not to act on it.
+        dry_run = args.get("dry_run") is True
+        return not (dry_run and info is not None and info["approval"] == "unless_dry_run")
+
+    async def _request(self, server: str, tool: str, args: dict) -> Any:
+        result = await self._connections[server].run(
+            lambda client: client.call_tool_mcp(tool, args, timeout=self._call_timeout))
+        self._up[server] = True
+        return result
+
+    async def _invoke(self, server: str, tool: str, args: dict) -> tuple[Any, ToolResult | None]:
+        """(the MCP result, None), or (None or the result, why it failed)."""
+        try:
+            result = await self._request(server, tool, args)
+        except Exception as error:
+            if not (is_timeout(error) or is_error_reply(error)):
+                self._up[server] = False
+            return None, _call_failure(server, error)
+        return result, _tool_failure(_text(result)) if result.is_error else None
+
+    async def call(self, name: str, args: dict) -> ToolResult:
+        """Call a listed tool. Failures of any kind are error results, never exceptions."""
+        info = self._find(name)
+        if info is None:
+            return _failure("NOT_FOUND", f"沒有這個工具：{name[:200]}")
+        result, failure = await self._invoke(info["server"], info["tool"], args)
+        if failure is not None:
+            return failure
+        return ToolResult(text=_truncate(_text(result)), is_error=False, error=None)
+
+    async def call_raw(self, server: str, tool: str, args: dict) -> dict:
+        """For L2's own calls, hidden tools included: the whole structured result, uncut.
+        Raises ToolCallError."""
+        if server not in self._servers:
+            raise ToolCallError(_failure("NOT_FOUND", f"沒有這個 MCP server：{server}"))
+        result, failure = await self._invoke(server, tool, args)
+        if failure is not None:
+            raise ToolCallError(failure)
+        if result.structured_content is not None:
+            return result.structured_content
+        return {"result": _text(result)}

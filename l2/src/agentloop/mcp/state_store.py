@@ -5,9 +5,7 @@ L3StateStore calls L3's /state-mcp. Records are plain dicts shaped as L4 returns
 checkpoint and write payloads are bytes on both.
 """
 
-import asyncio
 import base64
-import contextlib
 import json
 import re
 import uuid
@@ -17,15 +15,9 @@ from typing import Any, Protocol
 
 from fastmcp import Client
 from mcp import MCPError
-from mcp_types import (
-    CONNECTION_CLOSED,
-    INTERNAL_ERROR,
-    INVALID_PARAMS,
-    INVALID_REQUEST,
-    METHOD_NOT_FOUND,
-    PARSE_ERROR,
-    REQUEST_TIMEOUT,
-)
+from mcp_types import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND
+
+from agentloop.mcp.connection import ConnectFailed, McpConnection, is_error_reply, is_timeout
 
 
 class StateError(Exception):
@@ -445,20 +437,10 @@ class InMemoryStateStore:
 # -- over MCP --------------------------------------------------------------------------
 
 _CALL_TIMEOUT = 60.0  # above L3's own tool timeout, so that its TIMEOUT arrives first
-_CONNECT_TIMEOUT = 5.0
 _PROBE_TIMEOUT = 5.0
 _MAX_REQUEST = 4 * 1024 * 1024  # L3 keeps the MCP SDK's limit on a request body
 _ENVELOPE = 1024  # room for the JSON-RPC around the arguments
-# The codes the MCP SDK makes up for a broken transport: a closed connection, an HTTP error,
-# an ended session, an unreadable answer. An error reply with any other code is the server's
-# answer to this one request, over a connection that works.
-_TRANSPORT_ERRORS = (
-    CONNECTION_CLOSED, REQUEST_TIMEOUT, INTERNAL_ERROR, INVALID_REQUEST, PARSE_ERROR)
 _REPLY_CODES = {INVALID_PARAMS: "INVALID_ARGUMENT", METHOD_NOT_FOUND: "METHOD_NOT_FOUND"}
-
-
-def is_error_reply(error: Exception) -> bool:
-    return isinstance(error, MCPError) and error.code not in _TRANSPORT_ERRORS
 
 
 def _too_large(error: Exception, size: int) -> bool:
@@ -497,101 +479,51 @@ def _tool_error(text: str) -> StateError:
     return StateError(code, message, hint)
 
 
-class _Connection:
-    def __init__(self, client: Client):
-        self.client = client
-        self.calls = 0  # in flight
-        self.retired = False  # no new calls; closed when the last one finishes
-
-
 class L3StateStore:
     """L3's state and memory tools over one long-lived connection to /state-mcp.
 
-    The connection is opened on first use. A call that fails in transport raises
-    StateUnavailable and retires the connection: the next call opens another, while the calls
-    still in flight finish on the old one. A retry is left to the caller. A timed-out call, a
-    request L3 refuses for its size, a JSON-RPC error reply and a tool's own error leave the
-    connection in use. An error reply raises a plain StateError: trying again cannot help.
+    The connection is an McpConnection's. A call that fails in transport or times out raises
+    StateUnavailable; a retry is left to the caller. A JSON-RPC error reply, a request L3
+    refuses for its size and a tool's own error raise a plain StateError: trying again
+    cannot help.
     """
 
     def __init__(self, url: str):
         self._url = url
-        self._current: _Connection | None = None
-        self._open: set[_Connection] = set()  # the current one and the retired ones in use
-        self._lock = asyncio.Lock()
+        self._connection = McpConnection(url, Client)
         self._closed = False
 
     @property
     def _client(self) -> Client | None:
-        return None if self._current is None else self._current.client
-
-    async def _acquire(self) -> _Connection:
-        async with self._lock:
-            if self._closed:
-                raise StateUnavailable("the state store is closed")
-            if self._current is None:
-                client = Client(self._url, init_timeout=_CONNECT_TIMEOUT)
-                try:
-                    await client.__aenter__()  # closed by _close, from whichever task
-                except asyncio.CancelledError:  # nobody else would close it
-                    with contextlib.suppress(Exception):
-                        await client.close()
-                    raise
-                self._current = _Connection(client)
-                self._open.add(self._current)
-            self._current.calls += 1
-            return self._current
-
-    def _retire(self, connection: _Connection) -> None:
-        connection.retired = True
-        if self._current is connection:
-            self._current = None
-
-    async def _release(self, connection: _Connection) -> None:
-        connection.calls -= 1
-        if connection.retired and connection.calls == 0:
-            await self._close(connection)
-
-    async def _close(self, connection: _Connection) -> None:
-        if connection not in self._open:
-            return
-        self._open.discard(connection)
-        with contextlib.suppress(Exception):  # it may be broken already
-            await connection.client.close()
+        return self._connection.client
 
     async def aclose(self) -> None:
         """Close for good, ending any call still in flight with StateUnavailable."""
         self._closed = True
-        async with self._lock:  # a connection being opened now is closed too
-            for connection in list(self._open):
-                self._retire(connection)
-                await self._close(connection)
+        await self._connection.aclose()
 
     async def _call(self, tool: str, args: dict, timeout: float | None = None) -> dict:
         size = len(_wire_json(args).encode())  # a bad value is the caller's error
         failed = f"{tool} at {self._url} failed"
         try:
-            connection = await self._acquire()
-        except StateError:
-            raise
-        except Exception as error:
+            result = await self._connection.run(
+                lambda client: client.call_tool(
+                    tool, args, timeout=timeout or _CALL_TIMEOUT, raise_on_error=False),
+                keeps=lambda error: _too_large(error, size))
+        except ConnectFailed as error:
+            if self._closed:
+                raise StateUnavailable("the state store is closed") from None
             raise StateUnavailable(f"{failed}: {error}") from error
-        try:
-            result = await connection.client.call_tool(
-                tool, args, timeout=timeout or _CALL_TIMEOUT, raise_on_error=False)
         except Exception as error:
             if _too_large(error, size):
                 raise StateError("TOO_LARGE", f"{tool}: {size} bytes is more than L3 takes",
                                  "checkpoint 太大") from error
-            if isinstance(error, MCPError) and error.code == REQUEST_TIMEOUT:
+            if is_timeout(error):
                 raise StateUnavailable(f"{failed}: {error}", code="TIMEOUT") from error
             if is_error_reply(error):
                 code = _REPLY_CODES.get(error.code, "INTERNAL")
                 raise StateError(code, f"{failed}: {error}") from error
-            self._retire(connection)
             raise StateUnavailable(f"{failed}: {error}") from error
-        finally:
-            await self._release(connection)
         if result.is_error:
             raise _tool_error("".join(getattr(part, "text", "") for part in result.content))
         return result.structured_content
