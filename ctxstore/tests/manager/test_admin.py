@@ -154,3 +154,13 @@ def test_backup_copies_in_one_step_and_a_finished_copy_is_not_late(store, monkey
     store.backup_timeout_seconds = -1          # the deadline has passed when the step ends
     store.backup(str(store.root / "backups" / "b.db"))
     assert asked == [-1]
+
+
+def test_backup_relative_destination_is_under_backups(store, tmp_path, monkeypatch):  # FR3
+    monkeypatch.chdir(tmp_path)  # not where a cwd-relative path would land under backups/
+    store.backup("nightly/b.db")
+    assert (store.root / "backups" / "nightly" / "b.db").stat().st_size > 0
+    assert not (tmp_path / "nightly").exists()
+    for name in (".", "..", "../db/agent_system.db", "../../outside.db"):
+        with pytest.raises(ValueError):
+            store.backup(name)

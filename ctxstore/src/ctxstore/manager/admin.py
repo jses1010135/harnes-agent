@@ -36,13 +36,15 @@ class AdminMixin:
     def backup(self, dest_path: str) -> None:
         """Copy the live database to a file under <root>/backups.
 
+        A relative dest_path is relative to <root>/backups; an absolute one must be under it.
+
         It reads through a connection of its own, in one step (WAL lets writers go on; a paged
         copy would restart after every commit). A destination that stays locked ends in
         STORAGE_BUSY after backup_timeout_seconds. A file this call created is removed if the
         backup fails.
         """
         backups = (self.root / "backups").resolve()
-        dest = Path(dest_path).resolve()
+        dest = (backups / dest_path).resolve()  # an absolute dest_path replaces backups
         if backups not in dest.parents or dest.is_dir():
             raise ValueError(f"backup destination must be a file under {backups}")
         try:
