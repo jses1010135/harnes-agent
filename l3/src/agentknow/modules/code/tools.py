@@ -35,19 +35,6 @@ def _code_uri(uri: str) -> str | None:
     return parsed.fragment
 
 
-async def _item(ctx: Ctx, uri: str) -> dict | None:
-    """None also for a tombstone (see sources.delete_node)."""
-    item = await ctx.storage.get_item(uri)
-    return None if item is None or item["kind"] == "removed" else item
-
-
-async def _existing(ctx: Ctx, uri: str) -> dict:
-    item = await _item(ctx, uri)
-    if item is None:
-        raise ToolError("NOT_FOUND", f"no item: {uri}")
-    return item
-
-
 # --- code_symbol ---
 
 class CodeSymbolParams(BaseModel):
@@ -59,14 +46,18 @@ class CodeSymbolParams(BaseModel):
 async def _related(ctx: Ctx, uri: str, relation: str, depth: int,
                    max_tokens: int) -> tuple[list[dict], bool]:
     """([{uri, l0}] nearest first, whether any were left out). An edge may lead to a name
-    that is no item (any more): it is left out."""
+    that is no item (any more): it is left out, and so is the symbol itself (a cycle).
+    Imports are its file's: only files import (Ruling L20)."""
     rel, direction = _RELATIONS[relation]
+    start = uri.partition("#")[0] if relation == "imports" else uri
     edges = await ctx.storage.get_neighbors(
-        uri, rel=rel, direction=direction, depth=depth, limit=_EDGES)
+        start, rel=rel, direction=direction, depth=depth, limit=_EDGES)
     end = "src_uri" if direction == "in" else "dst_uri"
     found: list[dict] = []
     for other in dict.fromkeys(edge[end] for edge in edges):
-        item = await _item(ctx, other)
+        if other in (uri, start):
+            continue
+        item = await generic.live_item(ctx, other)
         if item is None:
             continue
         found.append({"uri": other, "l0": clip(item["l0"])})
@@ -81,15 +72,17 @@ async def code_symbol(ctx: Ctx, params: CodeSymbolParams) -> dict:
         "符號的 URI 形如 code://repo/path.py#Class.method；檔案或目錄請用 code_overview")
     if not _code_uri(params.uri):
         raise not_a_symbol
-    item = await _existing(ctx, params.uri)
+    item = await generic.existing_item(ctx, params.uri)
     if item["kind"] not in _SYMBOLS:
         raise not_a_symbol
 
     budget = ctx.config.budget.max_tokens
+    # The signature and the docstring take at most a quarter each.
+    signature, signature_end = truncate_text(item["l0"] or "", budget // 4)
     doc, doc_end = item["metadata"].get("doc"), None
     if doc:
         doc, doc_end = truncate_text(doc, budget // 4)
-    truncated = doc_end is not None
+    truncated = signature_end is not None or doc_end is not None
     # The relations take at most half, what one leaves going to the next; the source takes
     # all that is then left.
     wanted = list(dict.fromkeys(params.relations))
@@ -101,11 +94,11 @@ async def code_symbol(ctx: Ctx, params: CodeSymbolParams) -> dict:
         room, used = max(room - size, 0), used + size
         relations[relation] = found
         truncated |= cut
-    head = estimate_tokens(item["l0"] or "") + estimate_tokens(doc or "")
+    head = estimate_tokens(signature) + estimate_tokens(doc or "")
     source, source_end = truncate_text(
         await generic.L2_READERS["code"](ctx, item), budget - used - head)
     return {
-        "symbol": {"uri": params.uri, "signature": item["l0"], "doc": doc,
+        "symbol": {"uri": params.uri, "signature": signature, "doc": doc,
                    "span": item["span"], "source": source},
         "relations": relations, "truncated": truncated or source_end is not None}
 
@@ -126,7 +119,7 @@ async def code_overview(ctx: Ctx, params: CodeOverviewParams) -> dict:
     if _code_uri(params.uri) is not None:
         raise ToolError("INVALID_ARGUMENT", "code_overview takes a repo, directory or file",
                         "符號請用 code_symbol")
-    top = await _existing(ctx, params.uri)
+    top = await generic.existing_item(ctx, params.uri)
     of_file = top["kind"] == "file"
     children = _symbols_in_order if of_file else indexing.children
 

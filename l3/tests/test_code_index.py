@@ -207,6 +207,32 @@ async def test_a_failed_batch_leaves_the_file_pending(ctx, repo_factory, run_job
     assert await ctx.storage.get_ast(info["file_id"]) is None
 
 
+async def test_a_new_file_that_failed_half_way_and_was_deleted_leaves_nothing(
+        ctx, repo_factory, run_jobs, call, monkeypatch):
+    repo = repo_factory({"many.py": "".join(f"def f{n}():\n    pass\n" for n in range(300)).encode()})
+    await call("code_add_repo", name="r", path=str(repo))
+    real, sent = ctx.storage.batch, []
+
+    def failing():
+        sent.append(1)
+        if len(sent) == 3:  # after the repo item and the first half of many.py
+            raise RuntimeError("L4 went away")
+        return real()
+
+    monkeypatch.setattr(ctx.storage, "batch", failing)
+    with pytest.raises(RuntimeError):
+        await run_jobs(ctx)
+    monkeypatch.setattr(ctx.storage, "batch", real)
+    assert await ctx.storage.get_item("code://r/many.py#f0") is not None
+    (repo / "many.py").unlink()
+    await refresh(ctx, call, run_jobs, "code://r")
+    assert await ctx.storage.get_item("code://r/many.py#f0") is None
+    assert await ctx.storage.get_item("code://r/many.py") is None
+    assert await children(ctx, "code://r") == []
+    hits = await ctx.storage.search_fts("pass", module="code", limit=10)
+    assert hits == []
+
+
 async def test_syntax_errors_are_indexed_and_reported(ctx, repo_factory, run_jobs, call):
     repo = repo_factory({"bad.py": b"def f(:\n    pass\ndef g():\n    pass\n"})
     await add(ctx, call, run_jobs, repo, name="r")

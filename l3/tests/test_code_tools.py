@@ -59,8 +59,8 @@ async def test_code_symbol_describes_the_symbol(indexed_billing, call):
 
 async def test_code_symbol_relations_without_edges_are_empty(indexed_billing, call):
     r = await call("code_symbol", uri=INVOICE + "#Invoice.total",
-                   relations=["references", "inherits", "imports"])
-    assert r["relations"] == {"references": [], "inherits": [], "imports": []}
+                   relations=["references", "inherits"])
+    assert r["relations"] == {"references": [], "inherits": []}
 
 
 async def test_code_symbol_follows_depth(indexed, call):
@@ -88,6 +88,31 @@ async def test_code_symbol_leaves_out_targets_that_are_gone(ctx, indexed, run_jo
     await run_jobs(ctx)
     assert (await call("code_symbol", uri=f))["relations"]["callees"] == []
     assert await error(call, "code_symbol", uri="code://billing/util.py#Foo") == "NOT_FOUND"
+
+
+async def test_code_symbol_imports_are_its_files(indexed_billing, call):
+    r = await call("code_symbol", uri=INVOICE + "#Invoice.total", relations=["imports"])
+    assert r["relations"]["imports"] == [
+        {"uri": "code://billing/src/util.py", "l0": "Formatting."}]
+
+
+async def test_code_symbol_does_not_list_itself(indexed, call):
+    await indexed({"a.py": b"def a():\n    b()\ndef b():\n    a()\n"})
+    a = "code://billing/a.py#"
+    r = await call("code_symbol", uri=a + "a", relations=["callees", "callers"], depth=2)
+    assert uris(r["relations"]["callees"]) == [a + "b"]
+    assert uris(r["relations"]["callers"]) == [a + "b"]
+
+
+async def test_code_symbol_clips_a_long_signature(cfg, indexed, call):
+    params = ", ".join(f"p{n}" for n in range(400))
+    await indexed({"a.py": f"def f({params}):\n    pass\n".encode()})
+    cfg.budget.max_tokens = 500
+    r = await call("code_symbol", uri="code://billing/a.py#f")
+    assert r["truncated"] is True
+    assert r["symbol"]["signature"].startswith("def f(p0, p1")
+    assert len(r["symbol"]["signature"]) <= 500 // 4 * 2
+    assert len(str(r)) < 500 * 2 * 1.3
 
 
 @pytest.mark.parametrize("args", [

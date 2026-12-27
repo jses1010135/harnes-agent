@@ -40,9 +40,16 @@ def _require(ctx: Ctx, module: str) -> None:
                         f"請在 server.yaml 的 modules 啟用 {module}")
 
 
-async def _item(ctx: Ctx, uri: str) -> dict:
+async def live_item(ctx: Ctx, uri: str) -> dict | None:
+    """The item, or None if there is none or it is a tombstone (see sources.delete_node)."""
     item = await ctx.storage.get_item(uri)
-    if item is None or item["kind"] == "removed":  # see sources.delete_node
+    return None if item is None or item["kind"] == "removed" else item
+
+
+async def existing_item(ctx: Ctx, uri: str) -> dict:
+    """The item; NOT_FOUND if there is none or it is a tombstone."""
+    item = await live_item(ctx, uri)
+    if item is None:
         raise ToolError("NOT_FOUND", f"no item: {uri}")
     return item
 
@@ -132,7 +139,7 @@ class ReadParams(BaseModel):
 async def read(ctx: Ctx, params: ReadParams) -> dict:
     module = module_of(params.uri)
     _require(ctx, module)
-    item = await _item(ctx, params.uri)
+    item = await existing_item(ctx, params.uri)
     if params.level == "l1":
         text = _l1(item)
     else:
@@ -184,7 +191,7 @@ async def browse(ctx: Ctx, params: BrowseParams) -> dict:
         items = page["items"]
         more = page["next_cursor"] is not None
         if not items and params.cursor is None:
-            await _item(ctx, uri)  # nothing under it, or no such node?
+            await existing_item(ctx, uri)  # nothing under it, or no such node?
     children, cut = fit_list([_child(i) for i in items], ctx.config.budget.max_tokens)
     return {"children": children,
             "next_cursor": children[-1]["uri"] if cut or more else None}
