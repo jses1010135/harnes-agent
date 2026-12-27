@@ -30,8 +30,8 @@ async def test_health(client):
     assert r.status_code == 200 and set(r.json()) == {"status", "mcp", "state"}
 
 
-async def test_health_without_tools_and_store_is_degraded(client):
-    assert (await client.get("/health")).json() == {"status": "degraded", "mcp": {}, "state": False}
+async def test_health_without_tools_and_store_is_degraded(cfg):
+    assert await _health(Services(config=cfg)) == {"status": "degraded", "mcp": {}, "state": False}
 
 
 async def test_health_ok_when_state_and_all_servers_up(cfg):

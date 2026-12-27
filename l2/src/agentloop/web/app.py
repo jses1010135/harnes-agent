@@ -3,9 +3,12 @@
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from agentloop.config import L2Config
+from agentloop.mcp.state_store import StateUnavailable
+from agentloop.models import ApiError, CreateRun, PatchSession
 from agentloop.web import sse
 
 
@@ -20,10 +23,71 @@ class Services:
     sessions: Any = None
     events: Any = None
     loops: Any = None
+    llm: Any = None
+
+    @classmethod
+    def assemble(cls, config: L2Config, *, store, tools, llm, loops=None) -> "Services":
+        """Everything L2 runs on, over a state store, a tool gateway and an LLM."""
+        from agentloop.events import EventHub
+        from agentloop.loop.registry import default_registry
+        from agentloop.runs.manager import RunManager
+        from agentloop.sessions import SessionService
+
+        services = cls(config=config, store=store, tools=tools, llm=llm,
+                       loops=loops or default_registry())
+        services.events = EventHub(store)
+        services.sessions = SessionService(store, llm, services.events)
+        services.runs = RunManager(services)
+        return services
+
+    async def shutdown(self) -> None:
+        """Stop the runs and background work where they are, committing nothing more."""
+        if self.runs is not None:
+            await self.runs.shutdown()
+        if self.sessions is not None:
+            await self.sessions.shutdown()
+
+
+def _mount_rest(app: FastAPI, services: Services) -> None:
+    @app.post("/sessions", status_code=201)
+    async def create_session() -> dict:
+        return await services.sessions.create()
+
+    @app.get("/sessions")
+    async def list_sessions() -> list[dict]:
+        return await services.sessions.list()
+
+    @app.get("/sessions/{session_id}")
+    async def get_session(session_id: str) -> dict:
+        return await services.sessions.get(session_id)
+
+    @app.patch("/sessions/{session_id}")
+    async def patch_session(session_id: str, body: PatchSession) -> dict:
+        return await services.sessions.patch(session_id, body.title)
+
+    @app.get("/sessions/{session_id}/messages")
+    async def session_messages(session_id: str) -> list[dict]:
+        return await services.sessions.messages(session_id)
+
+    @app.post("/sessions/{session_id}/runs", status_code=201)
+    async def create_run(session_id: str, body: CreateRun) -> dict:
+        return await services.runs.create(session_id, body)
+
+    @app.get("/runs/{run_id}")
+    async def get_run(run_id: str) -> dict:
+        return await services.runs.get(run_id)
 
 
 def create_app(services: Services) -> FastAPI:
     app = FastAPI(title="agentloop")
+
+    @app.exception_handler(ApiError)
+    async def refused(request: Request, error: ApiError) -> JSONResponse:
+        return JSONResponse({"detail": error.detail}, status_code=error.status)
+
+    @app.exception_handler(StateUnavailable)
+    async def state_unavailable(request: Request, error: StateUnavailable) -> JSONResponse:
+        return JSONResponse({"detail": error.message}, status_code=503)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -32,5 +96,6 @@ def create_app(services: Services) -> FastAPI:
         status = "ok" if state and all(mcp.values()) else "degraded"
         return {"status": status, "mcp": mcp, "state": state}
 
+    _mount_rest(app, services)
     sse.mount(app, services)
     return app

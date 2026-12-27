@@ -58,6 +58,15 @@ def TRANSIENT(ev: Event) -> bool:
     return ev["type"] in ("llm.token", "llm.thinking") and not ev["data"].get("final")
 
 
+class ApiError(Exception):
+    """A request L2 refuses: the HTTP status and why."""
+
+    def __init__(self, status: int, detail: Any):
+        super().__init__(f"{status}: {detail}")
+        self.status = status
+        self.detail = detail
+
+
 class _Request(BaseModel):
     """A request body: a mistyped key is an error, not a silently ignored one."""
 

@@ -75,6 +75,7 @@ class EventHub:
         self._latest: dict[str, int] = {}  # the highest seq published of each log
         # Keyed by root run id; None holds the subscribers of the session stream.
         self._listeners: dict[str | None, set[_Listener]] = {}
+        self._finished: set[str] = set()  # terminal runs whose cache goes with their listeners
 
     def listener_count(self, root_run_id: str | None = None) -> int:
         """Live subscribers of a root run, or of the session stream."""
@@ -89,6 +90,25 @@ class EventHub:
                 del cache[min(cache)]  # not the first put: publishing can be out of order
             self._latest[root_run_id] = max(ev["seq"], self._latest.get(root_run_id, 0))
         self._send(root_run_id, ev)
+
+    def finish(self, root_run_id: str) -> None:
+        """The run has ended: its cache is dropped once nobody is listening. Its events
+        are read from the store from then on."""
+        self._finished.add(root_run_id)
+        if not self._listeners.get(root_run_id):
+            self._forget(root_run_id)
+
+    def reopen(self, root_run_id: str) -> None:
+        """The run goes on after all (resumed): keep its cache again."""
+        self._finished.discard(root_run_id)
+
+    def _forget(self, root_run_id: str) -> None:
+        self._finished.discard(root_run_id)
+        self._caches.pop(root_run_id, None)
+        self._latest.pop(root_run_id, None)
+
+    def cached_runs(self) -> set[str]:
+        return set(self._caches)
 
     def publish_session(self, summary: dict) -> None:
         self._send(None, summary)
@@ -116,6 +136,8 @@ class EventHub:
         listeners.discard(listener)
         if not listeners:
             del self._listeners[key]
+            if key in self._finished:
+                self._forget(key)
 
     async def _root_of(self, run_id: str) -> str:
         while True:

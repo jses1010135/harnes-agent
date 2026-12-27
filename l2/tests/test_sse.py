@@ -189,6 +189,22 @@ async def test_publishing_out_of_order_or_not_at_all_leaves_no_gap(hub, hub_with
     assert [e["seq"] for e in got] == [1, 2, 3, 4]
 
 
+async def test_a_finished_runs_cache_goes_with_its_last_listener(hub, hub_with_run):
+    rid = hub_with_run.run_id
+    await hub_with_run.emit(2)
+    async with asyncio.timeout(5), contextlib.aclosing(hub.subscribe(rid, 0)) as stream:
+        assert [(await anext(stream))["seq"] for _ in range(2)] == [1, 2]
+        hub.finish(rid)
+        assert rid in hub.cached_runs()  # someone is still listening
+    assert rid not in hub.cached_runs()
+    async with asyncio.timeout(5), contextlib.aclosing(hub.subscribe(rid, 0)) as stream:
+        assert [(await anext(stream))["seq"] for _ in range(2)] == [1, 2]  # from the store
+    other = await _make_run(hub_with_run.store, hub)
+    await other.emit(1)
+    hub.finish(other.run_id)
+    assert other.run_id not in hub.cached_runs()
+
+
 async def test_transient_has_no_id(sse_client, hub_with_run):
     rid = hub_with_run.run_id
     got = await collect(sse_client, f"/runs/{rid}/events", n=1, listening=rid,

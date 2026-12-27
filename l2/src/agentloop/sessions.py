@@ -1,0 +1,142 @@
+"""Sessions: their titles (D14) and the user's instructions kept in L3's memory (D15)."""
+
+from __future__ import annotations  # the method list() is no type
+
+import asyncio
+import logging
+from datetime import datetime, timezone
+
+from agentloop.events import EventHub
+from agentloop.llm.client import LLMClient
+from agentloop.mcp.state_store import StateStore
+from agentloop.models import ApiError
+
+log = logging.getLogger(__name__)
+
+NEW_TITLE = "新對話"
+TITLE_LENGTH = 20
+_TITLE_SYSTEM = (
+    f"為使用者的這個任務取一個 {TITLE_LENGTH} 字以內的標題。只回答標題本身，不加引號或標點。")
+_PAGE = 100
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _scope(session_id: str) -> str:
+    return f"session:{session_id}"
+
+
+class SessionService:
+    def __init__(self, store: StateStore, llm: LLMClient, hub: EventHub):
+        self._store = store
+        self._llm = llm
+        self._hub = hub
+        self._titles: set[asyncio.Task] = set()
+
+    async def _session(self, session_id: str) -> dict:
+        session = await self._store.session_get(session_id)
+        if session is None:
+            raise ApiError(404, f"no session: {session_id}")
+        return session
+
+    async def create(self) -> dict:
+        session_id = await self._store.session_create(
+            {"title": NEW_TITLE, "title_source": "auto"})
+        await self.publish(session_id)
+        return await self._session(session_id)
+
+    async def list(self) -> list[dict]:
+        """Most recently updated first; each item is also session.updated's data."""
+        return await self._store.session_list()
+
+    async def summary(self, session_id: str) -> dict | None:
+        return next((s for s in await self._store.session_list()
+                     if s["session_id"] == session_id), None)
+
+    async def publish(self, session_id: str) -> None:
+        """session.updated on /events. A failure to read the summary is only logged."""
+        try:
+            summary = await self.summary(session_id)
+        except Exception as error:
+            log.warning("session %s: no summary to publish: %s", session_id, error)
+            return
+        if summary is not None:
+            self._hub.publish_session(summary)
+
+    async def get(self, session_id: str) -> dict:
+        session = await self._session(session_id)
+        return {"session": session, "runs": await self._store.run_list(session_id)}
+
+    async def patch(self, session_id: str, title: str) -> dict:
+        session = await self._session(session_id)
+        await self._store.session_update(
+            session_id, {**session["meta"], "title": title, "title_source": "user"})
+        await self.publish(session_id)
+        return await self._session(session_id)
+
+    async def messages(self, session_id: str) -> list[dict]:
+        await self._session(session_id)
+        found, after = [], None
+        while True:
+            page = await self._store.memory_list(
+                _scope(session_id), metadata_filter={"source": "user"}, after_id=after,
+                limit=_PAGE)
+            found += page
+            if len(page) < _PAGE:
+                break
+            after = page[-1]["id"]
+        return [{"content": m["content"], "run_id": m["metadata"].get("run_id"),
+                 "message_kind": m["metadata"].get("message_kind"),
+                 "ts": m["metadata"].get("ts")} for m in found]
+
+    async def save_instruction(
+        self, session_id: str, run_id: str, text: str, message_kind: str
+    ) -> bool:
+        """Keep what the user said (D15). False if it could not be kept."""
+        metadata = {"source": "user", "run_id": run_id, "message_kind": message_kind,
+                    "ts": now()}
+        try:
+            await self._store.memory_write(_scope(session_id), text, "event", metadata)
+        except Exception as error:
+            log.warning("session %s: the user's %s was not kept: %s",
+                        session_id, message_kind, error)
+            return False
+        return True
+
+    def start_auto_title(self, session_id: str, prompt: str) -> None:
+        """auto_title in the background; shutdown() cancels it."""
+        task = asyncio.create_task(self.auto_title(session_id, prompt))
+        self._titles.add(task)
+        task.add_done_callback(self._titles.discard)
+
+    async def auto_title(self, session_id: str, prompt: str) -> None:
+        """A short title for the session, unless the user has named it. Never raises."""
+        try:
+            response = await self._llm.complete(
+                system=_TITLE_SYSTEM, messages=[{"role": "user", "content": prompt}],
+                tools=[], effort="low")
+            title = "".join(b["text"] for b in response["content"] if b["type"] == "text")
+            title = title.strip().strip("「」\"'").strip()[:TITLE_LENGTH]
+            if not title:
+                return
+            session = await self._session(session_id)
+            if session["meta"].get("title_source") != "auto":
+                return  # named by the user meanwhile
+            await self._store.session_update(session_id, {**session["meta"], "title": title})
+            await self.publish(session_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # FakeLLM's used-up script is an AssertionError
+            log.warning("session %s: no title: %r", session_id, error)
+
+    async def wait_idle(self) -> None:
+        """Until the titles being made are done (tests)."""
+        while self._titles:
+            await asyncio.gather(*self._titles, return_exceptions=True)
+
+    async def shutdown(self) -> None:
+        for task in self._titles:
+            task.cancel()
+        await asyncio.gather(*self._titles, return_exceptions=True)

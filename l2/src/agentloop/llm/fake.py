@@ -20,10 +20,14 @@ class FakeTurn(TypedDict, total=False):
 class FakeLLM:
     """One turn per call, in order. `requests` holds what each call was given."""
 
-    def __init__(self, script: list[FakeTurn]):
+    def __init__(self, script: list[FakeTurn] = ()):
         self._script = list(script)
         self._tool_calls = 0
         self.requests: list[dict] = []
+
+    def load(self, script: list[FakeTurn]) -> None:
+        """Add turns to the end of the script."""
+        self._script.extend(script)
 
     async def complete(
         self, *, system: str, messages: list[dict], tools: list[dict],
