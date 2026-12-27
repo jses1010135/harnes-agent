@@ -2,12 +2,13 @@
 
 from agentknow.app.registry import ToolRegistry
 from agentknow.config import ServerConfig
-from agentknow.modules import memory, state
+from agentknow.modules import generic, memory, state
 
 
 def build_registry(config: ServerConfig) -> ToolRegistry:
     """The knowledge modules register their tools here."""
     registry = ToolRegistry()
+    generic.register(registry)
     state.register(registry)
     memory.register(registry)
     return registry
