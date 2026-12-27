@@ -35,6 +35,10 @@ def _from_stored(root_run_id: str, record: dict) -> Event:
         seq=record["seq"], run_id=run_id, type=record["type"], ts=record["ts"], data=data)
 
 
+def _says_over(ev: Event) -> bool:
+    return ev["type"] == "run.status" and ev["data"].get("status") not in ACTIVE_STATUSES
+
+
 class _Listener:
     """One subscriber's bounded queue. Overflowing it closes the subscriber for good."""
 
@@ -76,7 +80,8 @@ class EventHub:
         # Keyed by root run id; None holds the subscribers of the session stream.
         self._listeners: dict[str | None, set[_Listener]] = {}
         self._finished: set[str] = set()  # terminal runs whose cache goes with their listeners
-        self._children: set[str] = set()  # child runs whose last event is still to come
+        # Child runs whose last event is still to come, with their roots.
+        self._children: dict[str, str] = {}
 
     def listener_count(self, root_run_id: str | None = None) -> int:
         """Live subscribers of a root run, or of the session stream."""
@@ -90,12 +95,15 @@ class EventHub:
             while len(cache) > self.cache_size:
                 del cache[min(cache)]  # not the first put: publishing can be out of order
             self._latest[root_run_id] = max(ev["seq"], self._latest.get(root_run_id, 0))
+            if _says_over(ev):
+                self.child_ended(ev["run_id"])
         self._send(root_run_id, ev)
 
     def finish(self, root_run_id: str) -> None:
         """The run has ended: its cache is dropped once nobody is listening. Its events
         are read from the store from then on."""
         self._finished.add(root_run_id)
+        self._children = {c: root for c, root in self._children.items() if root != root_run_id}
         if not self._listeners.get(root_run_id):
             self._forget(root_run_id)
 
@@ -103,12 +111,23 @@ class EventHub:
         """The run goes on after all (resumed): keep its cache again."""
         self._finished.discard(root_run_id)
 
-    def child_started(self, run_id: str) -> None:
+    def child_started(self, root_run_id: str, run_id: str) -> None:
         """Before the child's first event."""
-        self._children.add(run_id)
+        self._children[run_id] = root_run_id
 
     def child_ended(self, run_id: str) -> None:
-        self._children.discard(run_id)
+        """No event of the child is still to come. Known without this once the one that says
+        it is over is published."""
+        self._children.pop(run_id, None)
+
+    async def stored(self, root_run_id: str) -> list[Event]:
+        """The whole log."""
+        events, page = [], True
+        while page:
+            page = await self._store.events_read(
+                root_run_id, events[-1]["seq"] if events else 0, _PAGE)
+            events += [_from_stored(root_run_id, record) for record in page]
+        return events
 
     async def _is_over(self, child_run_id: str) -> bool:
         """Whether the child will have no more events."""
@@ -196,8 +215,7 @@ class EventHub:
             return not child or ev["run_id"] == run_id
 
         def ends(ev: Event) -> bool:
-            return (child and ev["type"] == "run.status"
-                    and ev["data"].get("status") not in ACTIVE_STATUSES)
+            return child and _says_over(ev)
 
         last = after_seq
         # Listening starts before the log is read, so nothing falls between the two.

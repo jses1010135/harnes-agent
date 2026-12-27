@@ -79,9 +79,11 @@ class L2Config(_Section):
 
     @field_validator("mcp_servers")
     @classmethod
-    def _no_separator_in_server_names(cls, value):
-        """A tool is named {server}__{tool}."""
+    def _server_names(cls, value):
+        """A tool is named {server}__{tool}, and l2 is the server of L2's own."""
         for name in value:
+            if name == "l2":
+                raise ValueError("the MCP server name 'l2' is reserved for L2's own tools")
             if "__" in name:
                 raise ValueError(f"an MCP server's name cannot hold '__': {name!r}")
         return value

@@ -68,3 +68,11 @@ def test_other_servers_start_from_the_plain_defaults(tmp_path):
 def test_a_server_name_cannot_hold_the_tool_name_separator(name):
     with pytest.raises(ValidationError, match="__"):
         L2Config.model_validate({"mcp_servers": {name: {"url": "http://127.0.0.1:1/mcp"}}})
+
+
+def test_the_server_name_l2_is_reserved(tmp_path):
+    """L2's own tools are named l2__…"""
+    path = tmp_path / "l2.yaml"
+    path.write_text("mcp_servers: {l2: {url: http://127.0.0.1:1/mcp}}")
+    with pytest.raises(ValueError, match="l2"):
+        load_config(path)

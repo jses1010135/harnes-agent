@@ -25,6 +25,9 @@ class Run:
         self.approvals = Approvals(record.get("approvals"))
         self.pending: list[Event] = []  # events of the step under way
         self.progress: dict | None = record.get("progress")
+        self.children: list[Run] = []  # those started by this process, ended or not
+        self.children_settled = True  # whether an earlier process's are (runs/children.py)
+        self.tools_broken_off = False  # by an outage in a child: calls may have run
         self.kept = 0  # commits the committer still has to send
         self.unsaved: dict = {}  # the fields in them
         self.bare_failure = False  # its failure is being stored without the step's events

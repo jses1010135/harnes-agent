@@ -127,6 +127,7 @@ class RunManager(RunChildren):
                 raise ApiError(404, f"no run: {run_id}")
             if run.record.get("parent_run_id") is not None:
                 raise ApiError(409, "a child run follows its root run")
+            await self._settle_children(run)
             if statuses and run.status not in statuses:
                 raise ApiError(409, f"the run is {run.status}")
             yield run
@@ -140,20 +141,16 @@ class RunManager(RunChildren):
             if run_id in self._runs:
                 return self._runs[run_id]
         run = Run(record)
+        if run.status not in ACTIVE_STATUSES or record.get("parent_run_id") is not None:
+            return run  # a child is settled with its root
+        run.children_settled = False
         if run.status in _INTERRUPTED:
             await self._restarted(run)
-        elif run.status in ACTIVE_STATUSES:
+        else:
             self._runs[run_id] = run
         return run
 
     async def _restarted(self, run: Run) -> None:
-        if run.record.get("parent_run_id") is not None:
-            # Its root starts another if it goes on. No event: its events belong in the root's
-            # log, whose own pause says what happened.
-            fields = {"status": "aborted", "pause_reason": None}
-            await self.committer.commit(run.run_id, run_fields=fields)
-            run.record.update(fields)
-            return
         fields = {}
         if run.status in ("running", "pausing"):
             fields["cut_off"] = True  # maybe in the middle of a tool
@@ -291,8 +288,8 @@ class RunManager(RunChildren):
     # -- after a restart
 
     async def recover(self) -> None:
-        """Pause the runs an earlier process left unfinished (D16). While the state store is
-        down it is tried again in the background."""
+        """Pause the runs an earlier process left unfinished (D16), and settle the children of
+        those that can go on. While the state store is down it is tried again in the background."""
         try:
             await self._recover_all()
         except StateUnavailable as error:
@@ -311,17 +308,16 @@ class RunManager(RunChildren):
                 log.exception("while recovering runs; trying again")
 
     async def _recover_all(self) -> None:
-        seen: set[str] = set()
-        # Until a listing has nothing new: it may not hold every run at once.
-        while found := [r["run_id"] for r in await self._store.run_list(None, list(_INTERRUPTED))
-                        if r["run_id"] not in seen]:
-            for run_id in found:
-                seen.add(run_id)
-                async with self._lock(run_id):
-                    if run_id in self._runs:
-                        continue  # this process has it
+        # The paused ones last: they stay in the listing, which may not hold every run at once.
+        for statuses in (_INTERRUPTED, ("paused",)):
+            seen: set[str] = set()
+            while found := [r["run_id"] for r in await self._store.run_list(None, list(statuses))
+                            if r["run_id"] not in seen]:  # until there is nothing new
+                for run_id in found:
+                    seen.add(run_id)
                     try:
-                        await self._load(run_id)
+                        async with self._lock(run_id):
+                            await self._recover_run(run_id)
                     except StateUnavailable:
                         raise
                     except Exception:
@@ -329,6 +325,21 @@ class RunManager(RunChildren):
         for record in await self._store.run_list(None, ["aborted"]):
             if record.get("threads_left"):
                 await self._delete_threads(record)
+
+    async def _recover_run(self, run_id: str) -> None:
+        run = self._runs.get(run_id) or await self._load(run_id)
+        if run is None or run.parent is not None:  # deleted, or a child at work here
+            return
+        root_id = run.record.get("parent_run_id")
+        if root_id is None:
+            await self._settle_children(run)
+        elif run.status in ACTIVE_STATUSES:
+            async with self._lock(root_id):  # after the child's, as for its commits
+                root = self._runs.get(root_id) or await self._load(root_id)
+                if root is not None and root.status in ACTIVE_STATUSES:
+                    await self._settle_children(root)
+                else:
+                    await self._end_left_over(run)
 
     # -- reading
 
@@ -344,7 +355,7 @@ class RunManager(RunChildren):
             if run is None:
                 raise ApiError(503, error.message) from None
             return {"run": dict(run.record), "children": [
-                dict(r.record) for r in self._runs.values() if r.parent is run]}
+                dict(child.record) for child in run.children]}
         return {"run": self._as_known(record), "children": children}
 
     def _as_known(self, record: dict) -> dict:

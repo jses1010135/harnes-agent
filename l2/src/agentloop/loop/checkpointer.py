@@ -67,9 +67,11 @@ def _merge_writes(stored: Sequence[dict], pending: Sequence[dict]) -> list[dict]
 
 
 class CommitCheckpointer(BaseCheckpointSaver):
-    def __init__(self, store: StateStore, *, serde=None):
+    def __init__(self, store: StateStore, *, serde=None, retrying=lambda call: call()):
+        """retrying: makes a read of the store, again if need be (StepCommitter.retrying)."""
         super().__init__(serde=serde)
         self._store = store
+        self._retrying = retrying
         self._pending: dict[str, PendingCommit] = {}
 
     def take(self, thread_id: str) -> dict:
@@ -154,7 +156,8 @@ class CommitCheckpointer(BaseCheckpointSaver):
         if row is not None and wanted in (None, row["checkpoint_id"]):
             stored_writes: list[dict] = []
         else:
-            row = await self._store.checkpoint_get(thread_id, namespace, wanted)
+            row = await self._retrying(
+                lambda: self._store.checkpoint_get(thread_id, namespace, wanted))
             if row is None:
                 return None
             stored_writes = row["pending_writes"]
@@ -182,8 +185,8 @@ class CommitCheckpointer(BaseCheckpointSaver):
         if pending is not None and pending.checkpoint is not None and keep(pending.checkpoint):
             rows.append(pending.checkpoint)
         # The store's limit cannot be used with a filter it does not apply.
-        stored = await self._store.checkpoint_list(
-            thread_id, namespace, before_id, None if filter or wanted else limit)
+        stored = await self._retrying(lambda: self._store.checkpoint_list(
+            thread_id, namespace, before_id, None if filter or wanted else limit))
         rows += [row for row in stored if keep(row)
                  and all(row["checkpoint_id"] != r["checkpoint_id"] for r in rows)]
         for row in rows[:limit]:

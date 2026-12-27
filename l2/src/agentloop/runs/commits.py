@@ -61,9 +61,9 @@ class RunCommits:
         self._store = services.store
         self._hub: EventHub = services.events
         self._config = services.config
-        self.checkpointer = CommitCheckpointer(self._store)
         self.committer = StepCommitter(
             self._store, self._on_unavailable, self._on_recovered, on_refused=self._on_refused)
+        self.checkpointer = CommitCheckpointer(self._store, retrying=self.committer.retrying)
         self._runs: dict[str, Run] = {}  # the runs not ended
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -249,10 +249,10 @@ class RunCommits:
     # -- where a run rests or ends
 
     async def _pause(self, run: Run, reason: str, *, cp: dict | None = None,
-                     detail: str | None = None) -> None:
+                     detail: str | None = None, fields: dict | None = None) -> None:
         run.usage.stop()
-        await self._set_status(run, "paused", reason, cp=cp, detail=detail,
-                               fields={"usage": run.usage.to_dict(), "detail": detail})
+        await self._set_status(run, "paused", reason, cp=cp, detail=detail, fields={
+            "usage": run.usage.to_dict(), "detail": detail, **(fields or {})})
 
     async def _at_limit(self, run: Run, reason: str, cp: dict | None) -> None:
         self._add(run, "limit.reached", {"kind": reason.removeprefix("limit_")})
@@ -261,10 +261,13 @@ class RunCommits:
     async def _outage(self, run: Run) -> None:
         """Pause a run the store went away from, unless what it last committed, kept or
         not, already is where it rests."""
+        # As after a crash: of the turn's calls some may have run, and no result is stored.
+        fields = {"cut_off": True} if run.tools_broken_off else None
+        run.tools_broken_off = False
         if run.status not in UNDER_WAY:
             return
         try:
-            await self._pause(run, "state_unavailable")
+            await self._pause(run, "state_unavailable", fields=fields)
         except StateUnavailable:
             pass  # kept, behind the commit that failed
         except StateError as error:
@@ -299,7 +302,6 @@ class RunCommits:
         if self._runs.pop(run.run_id, None) is None:
             return
         if run.parent is not None:  # its thread goes with the root's, if that is aborted
-            self._hub.child_ended(run.run_id)
             return
         self._hub.finish(run.root_id)
         if run.status == "aborted":

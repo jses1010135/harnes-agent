@@ -132,9 +132,12 @@ def add_react(
         return infos
 
     def barred(name: str) -> bool:
-        """Whether this is a sub-agent and may not use the tool, whatever the arguments: a dry
-        run of code_edit is refused as well."""
-        return deps.for_subagent and (name == SPAWN or deps.tools.needs_approval(name, {}))
+        """Whether this run may not use the tool, whatever the arguments: spawn_subagent where
+        none may be started, and for a sub-agent what needs an approval, a dry run of code_edit
+        as well."""
+        if name == SPAWN:
+            return deps.spawn is None
+        return deps.for_subagent and deps.tools.needs_approval(name, {})
 
     def needs_approval(call: dict) -> bool:
         if deps.for_subagent or call["name"] == SPAWN:
@@ -314,7 +317,7 @@ def add_react(
         else:
             await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
         try:
-            if name == SPAWN and deps.spawn is not None:
+            if name == SPAWN:
                 result = await spawned(args)
             else:
                 result = await deps.tools.call(name, args, claim=claim)

@@ -12,6 +12,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from typing import TypeVar
 
 from agentloop.events import to_stored
 from agentloop.mcp.state_store import StateError, StateStore, StateUnavailable
@@ -23,6 +24,7 @@ RETRY_DELAYS = (0.5, 1.0, 2.0)
 PROBE_SECONDS = 5.0
 _MAX_ODD_FAILURES = 3  # then an unexpected error counts as a refusal
 
+T = TypeVar("T")
 OnRecovered = Callable[[str, list[Event], list[int]], Awaitable[None]]
 OnRefused = Callable[[str, list[Event], StateError], Awaitable[None]]
 
@@ -64,19 +66,24 @@ class StepCommitter:
         if self.unavailable:
             self._keep(commit)
             raise StateUnavailable("the state store is unavailable; the commit is kept")
-        for delay in (*self._retry_delays, None):
+        try:
+            return await self.retrying(lambda: self._send(commit))
+        except StateUnavailable as error:
+            log.warning("commit %s for run %s failed: %s", commit.commit_id, run_id, error)
+            self._keep(commit)
+            self.unavailable = True
+            self._on_unavailable(run_id)
+            raise
+
+    async def retrying(self, call: Callable[[], Awaitable[T]]) -> T:
+        """A call to the store, tried again as a commit is; once only while the store is known
+        to be away."""
+        for delay in () if self.unavailable else self._retry_delays:
             try:
-                return await self._send(commit)
-            except StateUnavailable as error:
-                if delay is None:
-                    log.warning("commit %s for run %s failed: %s",
-                                commit.commit_id, run_id, error)
-                    self._keep(commit)
-                    self.unavailable = True
-                    self._on_unavailable(run_id)
-                    raise
+                return await call()
+            except StateUnavailable:
                 await asyncio.sleep(delay)
-        raise AssertionError("unreachable")
+        return await call()
 
     async def _send(self, commit: _Commit) -> list[int]:
         return await self._store.commit(

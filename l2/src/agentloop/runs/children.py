@@ -7,7 +7,8 @@ no further (aborted); it never rests. The root is told in the tool's result, and
 
 So a child is active only while its root's task is at work. An outage ends it, by commits kept
 in front of the root's pause; a cancelled task leaves it to _end_children, or, if the process
-is ending, to recover().
+is ending, to the next one: when that takes up the root, _settle_children ends what is left,
+and writes in the root's log what is missing there of any child's end.
 """
 
 import contextlib
@@ -79,7 +80,11 @@ class RunChildren(RunDriver):
             raise SubagentError(STOPPED, "SUBAGENT_STOPPED")
         # The child's graph runs inside a node of the root's: LangGraph (1.3.6) takes it for one
         # of its own, not for a subgraph, because thread_config names another thread.
-        return await self._run_child(parent, task, loop)
+        try:
+            return await self._run_child(parent, task, loop)
+        except StateUnavailable:
+            parent.tools_broken_off = True
+            raise
 
     async def _run_child(self, parent: Run, task: str, loop: str) -> str:
         run = await self._new_child(parent, task, loop)
@@ -120,14 +125,16 @@ class RunChildren(RunDriver):
             "usage": Usage().to_dict(),
         }
         try:
-            run_id = await self._store.run_create(fields)
+            # One whose answer was lost is left over: never begun, and nowhere spoken of.
+            run_id = await self.committer.retrying(lambda: self._store.run_create(fields))
         except StateUnavailable:
             raise
         except Exception as error:
             raise SubagentError(_failure(_detail(error))) from error
         run = Run({**fields, "run_id": run_id, "pause_reason": None, "status": "queued"}, parent)
         self._runs[run_id] = run
-        self._hub.child_started(run_id)
+        parent.children.append(run)
+        self._hub.child_started(parent.run_id, run_id)
         return run
 
     async def _outcome(self, run: Run) -> tuple[str, str]:
@@ -179,11 +186,12 @@ class RunChildren(RunDriver):
                 if status != "aborted":
                     status, detail = "failed", _detail(error)
                     text = _failure(detail)
+        self._hub.child_ended(run.run_id)  # published, or refused for good
         await self._ended(run)
         return text
 
     async def _end_children(self, run: Run) -> None:
-        for child in [r for r in self._runs.values() if r.parent is run]:
+        for child in run.children:
             async with self._lock(child.run_id):
                 if child.status in ACTIVE_STATUSES:
                     with contextlib.suppress(StateUnavailable):  # kept
@@ -209,3 +217,62 @@ class RunChildren(RunDriver):
                 else:
                     log.error("child run %s: its end cannot be stored: %s", run_id, error)
                 await self._ended(run)
+
+    # -- those of an earlier process
+
+    async def _end_left_over(self, child: Run, said: dict | None = None) -> None:
+        """Store that a child found at work is over: as its last run.status says (its data), if
+        that got into the log, else aborted. The root starts another, if it goes on."""
+        over = said if said and said["status"] not in ACTIVE_STATUSES else {"status": "aborted"}
+        await self._send(child, {"status": over["status"], "pause_reason": None,
+                                 "detail": over.get("detail")}, None)
+
+    async def _settle_children(self, run: Run) -> None:
+        """For a root of an earlier process, under its lock: abort the children that were at
+        work, and complete the log with the ends it lacks, theirs and those of children whose
+        process ended between the two commits. StateUnavailable if this is still to be done."""
+        if run.children_settled:
+            return
+        own = {child.run_id for child in run.children}  # of this process, if tried again
+        children = [Run(record, run) for record in await self._store.run_list(run.session_id)
+                    if record.get("parent_run_id") == run.run_id and record["run_id"] not in own]
+        log_ = await self._hub.stored(run.run_id) if children else []
+        run.children_settled = True
+        for child in children:  # a commit each: one that is refused keeps no other out
+            try:
+                with contextlib.suppress(StateUnavailable):  # kept
+                    if child.status in ACTIVE_STATUSES:
+                        said = self._statuses(child, log_)
+                        await self._end_left_over(child, said[-1] if said else None)
+                with contextlib.suppress(StateUnavailable):  # kept
+                    if missing := self._missing_of(child, log_):
+                        await self._commit(run, events=missing)
+            except Exception as error:
+                log.error("child run %s: its end is refused: %s", child.run_id, error)
+                run.children_settled = False  # tried again with the next request
+
+    @staticmethod
+    def _statuses(child: Run, events: list[Event]) -> list[dict]:
+        return [ev["data"] for ev in events
+                if ev["run_id"] == child.run_id and ev["type"] == "run.status"]
+
+    def _missing_of(self, child: Run, events: list[Event]) -> list[Event]:
+        """What the root's log lacks of a child that is over."""
+        root, status, detail = child.parent, child.status, child.record.get("detail")
+        about = {ev["type"] for ev in events
+                 if ev["run_id"] == root.run_id and ev["data"].get("run_id") == child.run_id}
+        missing = []
+        if not about & {"subagent.spawned", "subagent.finished"}:
+            missing.append(self._event(root, "subagent.spawned", {
+                "run_id": child.run_id, "task": child.record.get("prompt"), "loop": child.loop}))
+        said = self._statuses(child, events)
+        if not said or said[-1]["status"] in ACTIVE_STATUSES:
+            data = {"status": status, "pause_reason": None}
+            missing.append(self._event(
+                child, "run.status", data if detail is None else {**data, "detail": detail}))
+        if "subagent.finished" not in about:
+            text = (child.record.get("result") or "" if status == "completed"
+                    else STOPPED if status == "aborted" else _failure(detail or status))
+            missing.append(self._event(root, "subagent.finished", {
+                "run_id": child.run_id, "summary": text[:_SUMMARY]}))
+        return missing

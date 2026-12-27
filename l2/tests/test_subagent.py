@@ -9,6 +9,7 @@ import pytest
 from agentloop.config import L2Config
 from agentloop.events import _from_stored
 from agentloop.llm.client import LLMError, LLMResponse, Usage
+from agentloop.loop.state import OUTCOME_UNKNOWN, UNEXECUTED
 from agentloop.loop.subagent import SPAWN, SubagentError
 from agentloop.mcp.state_store import InMemoryStateStore, StateError, StateUnavailable
 from agentloop.models import (
@@ -614,6 +615,350 @@ async def test_a_refused_stop_while_a_child_works(client, gated_llm, store):
     assert client.services.runs._semaphore._value == 4
 
 
+# -- an outage that breaks off the root's tools node
+
+async def _approved_edit_then_spawn(client, llm):
+    """A run about to be given the approval of its edit, which a spawn follows."""
+    _fast(client.services)
+    _, rid = await start_run(client, "q")
+    llm.release_turn(_calls((EDIT[0], {**EDIT[1], "dry_run": False}), _spawn()))
+    asked = await wait_event(client, rid, "approval.requested")
+    await wait_status(client, rid, "awaiting_approval")
+
+    async def approve():
+        await _post(client, rid, f"approvals/{asked['data']['approval_id']}", decision="approve")
+
+    return rid, approve
+
+
+def _down_from(store, name, first):
+    """The store is down from the first call of name that first(*args) holds for. Returns
+    what brings it back."""
+    originals = {n: getattr(store, n) for n in ("commit", "run_create", "checkpoint_get")}
+    state = {"down": False, "over": False}
+
+    def failing(n):
+        async def call(*args, **kwargs):
+            if n == name and not state["over"] and first(*args):
+                state["down"] = True
+            if state["down"]:
+                raise StateUnavailable("down")
+            return await originals[n](*args, **kwargs)
+        return call
+
+    for n in originals:
+        setattr(store, n, failing(n))
+    return lambda: state.update(down=False, over=True)
+
+
+@pytest.mark.parametrize("where", ["commit", "run_create", "checkpoint_get"])
+async def test_an_edit_applied_before_an_outage_in_a_child_may_have_run(
+        client, gated_llm, fake_mcp, store, where):
+    rid, approve = await _approved_edit_then_spawn(client, gated_llm)
+    back = _down_from(store, where, {
+        "commit": lambda commit_id, run_id: run_id != rid, "run_create": lambda run: True,
+        "checkpoint_get": lambda thread_id, *_: not thread_id.startswith(rid)}[where])
+    await approve()
+    await wait_status(client, rid, "paused", reason="state_unavailable")
+    await client.services.runs.wait_idle()
+    assert len(fake_mcp.edits) == 1
+    back()
+    await _available_again(client.services)
+    await _post(client, rid, "resume", edit_prompt="改做 B")
+    await gated_llm.wait_called(2)
+    assert _results(gated_llm, 1) == [(OUTCOME_UNKNOWN, True)] * 2
+    gated_llm.release(text="p")
+    assert not (await wait_status(client, rid, "completed"))["cut_off"]
+
+
+async def test_an_outage_at_the_commit_of_the_tools_keeps_their_results(
+        client, gated_llm, fake_mcp, store):
+    rid, approve = await _approved_edit_then_spawn(client, gated_llm)
+    commit, state = store.commit, {"down": False, "over": False}
+
+    async def commits(commit_id, run_id, **kwargs):
+        if kwargs.get("writes") and run_id == rid and fake_mcp.edits:
+            state["down"] = not state["over"]
+        if state["down"]:
+            raise StateUnavailable("down")
+        return await commit(commit_id, run_id, **kwargs)
+
+    store.commit = commits
+    gated_llm.release(text="A=1")
+    await approve()
+    await wait_status(client, rid, "paused", reason="state_unavailable")
+    await client.services.runs.wait_idle()
+    state.update(down=False, over=True)
+    await _available_again(client.services)
+    await _post(client, rid, "resume", edit_prompt="改做 B")
+    await gated_llm.wait_called(3)
+    results = _results(gated_llm, 2)
+    assert not results[0][1] and results[1] == ("A=1", False)
+    gated_llm.release(text="p")
+    await wait_status(client, rid, "completed")
+
+
+@pytest.mark.parametrize("name", ["run_create", "checkpoint_get"])
+async def test_a_blip_is_tried_again(client, gated_llm, store, name):
+    _fast(client.services)
+    _, rid = await start_run(client, "q")
+    await gated_llm.wait_called(1)
+    call, state = getattr(store, name), {"blips": 0}
+
+    async def once(*args):
+        if not state["blips"] and (name == "run_create" or not args[0].startswith(rid)):
+            state["blips"] += 1
+            raise StateUnavailable("a blip")
+        return await call(*args)
+
+    setattr(store, name, once)
+    gated_llm.release_turn(_calls(_spawn()))
+    gated_llm.release(text="A=1")
+    gated_llm.release(text="p")
+    await wait_event(client, rid, "run.result")
+    assert state["blips"] == 1
+    assert [c["result"] for c in await _children(client, rid)] == ["A=1"]
+
+
+async def test_the_children_of_a_run_are_listed_during_an_outage(client, gated_llm, store):
+    _fast(client.services)
+    _, rid = await start_run(client, "q")
+    gated_llm.release_turn(_calls(_spawn("一"), _spawn("二")))
+    gated_llm.release(text="1")
+    await gated_llm.wait_called(3)
+    before = await _children(client, rid)
+    get = store.run_get
+
+    async def down(*args):
+        raise StateUnavailable("down")
+
+    store.run_get = down
+    during = await _children(client, rid)
+    store.run_get = get
+    assert [(c["run_id"], c["status"], c["result"] if "result" in c else None) for c in during] == [
+        (before[0]["run_id"], "completed", "1"), (before[1]["run_id"], "running", None)]
+
+
+async def test_a_stream_begun_while_the_childs_end_is_kept(client, gated_llm, store):
+    """The child's record says it is over, its last events are still to be sent."""
+    _fast(client.services)
+    rid = await _with_child_at_work(client, gated_llm, _spawn())
+    cid = (await _children(client, rid))[0]["run_id"]
+    commit, state = store.commit, {"down": False, "over": False}
+
+    async def commits(commit_id, run_id, **kwargs):
+        if any(ev["data"].get("status") == "completed" for ev in kwargs["events"]):
+            state["down"] = not state["over"]
+        if state["down"]:
+            raise StateUnavailable("down")
+        return await commit(commit_id, run_id, **kwargs)
+
+    store.commit = commits
+    gated_llm.release(text="A=1")
+    await wait_status(client, rid, "paused", reason="state_unavailable")
+    await client.services.runs.wait_idle()
+    assert (await store.run_get(cid))["status"] == "completed"
+    stream = asyncio.create_task(_all_of(client.services.events, cid))
+    await asyncio.sleep(.05)
+    assert not stream.done()
+    state.update(down=False, over=True)
+    assert (await stream)[-1]["data"]["status"] == "completed"
+    assert await _all_of(client.services.events, cid) == await all_events(client, cid)
+
+
+# -- the end of a child is in the root's log after a restart (P36)
+
+@pytest.mark.parametrize("root", ["running", "awaiting_approval", "paused"])
+@pytest.mark.parametrize("lost", ["running", "completed", "failed", "spawned"])
+async def test_a_recovery_writes_the_ends_that_are_missing(
+        services_factory, client_for, store, root, lost):
+    sid = await store.session_create({})
+    rid = await store.run_create({"session_id": sid, "status": root, "prompt": "q", "loop": "react"})
+    child = {"session_id": sid, "parent_run_id": rid, "prompt": "查 A", "loop": "react",
+             "status": "running" if lost == "spawned" else lost}
+    if lost == "completed":
+        child["result"] = "A=" + "1" * 3000
+    if lost == "failed":
+        child["detail"] = "refusal"
+    cid = await store.run_create(child)
+    done = await store.run_create({**child, "status": "completed", "result": "B"})
+
+    async def log(type, **data):
+        await store.commit(str(random.random()), rid, events=[{"type": type, "ts": "t", "data": data}])
+
+    await log("subagent.spawned", run_id=done, task="B", loop="react")
+    await log("run.status", _run_id=done, status="completed", pause_reason=None)
+    await log("subagent.finished", run_id=done, summary="B")
+    if lost != "spawned":
+        await log("subagent.spawned", run_id=cid, task="查 A", loop="react")
+        await log("run.status", _run_id=cid, status="running", pause_reason=None)
+    client = client_for(services_factory(store))
+    await client.services.runs.recover()
+    events = await _ended_consistently(client, rid)
+    [finished] = [e for e in events if e["type"] == "subagent.finished" and e["data"]["run_id"] == cid]
+    status_ = [e for e in events if e["run_id"] == cid][-1]["data"]
+    assert (status_["status"], finished["data"]["summary"]) == {
+        "completed": ("completed", "A=" + "1" * 1998), "failed": ("failed", "子 agent 失敗：refusal")
+    }.get(lost, ("aborted", STOPPED))
+    await client.services.runs.recover()
+    again = client_for(services_factory(store))
+    await again.services.runs.recover()
+    assert await all_events(client, rid) == events
+
+
+@pytest.mark.parametrize("first", ["root", "child"])
+async def test_a_recovery_keeps_to_an_end_the_log_has(services_factory, client_for, store, first):
+    """The child's own last commit was refused, and its process ended before the next."""
+    sid = await store.session_create({})
+    rid = await store.run_create({"session_id": sid, "status": "paused", "prompt": "q", "loop": "react"})
+    cid = await store.run_create({"session_id": sid, "status": "running", "parent_run_id": rid,
+                                  "prompt": "x", "loop": "react"})
+    await store.commit("c", rid, events=[{"type": t, "ts": "t", "data": d} for t, d in (
+        ("subagent.spawned", {"run_id": cid, "task": "x", "loop": "react"}),
+        ("run.status", {"_run_id": cid, "status": "failed", "pause_reason": None, "detail": "壞了"}),
+        ("subagent.finished", {"run_id": cid, "summary": "子 agent 失敗：壞了"}))])
+    client = client_for(services_factory(store))
+    if first == "child":  # a request to it comes before the recovery
+        await _post(client, cid, "stop", 409)
+    await client.services.runs.recover()
+    assert len(await _ended_consistently(client, rid)) == 3
+    assert (await store.run_get(cid))["detail"] == "壞了"
+
+
+async def test_an_end_that_is_refused_is_written_the_next_time(services_factory, client_for, store):
+    sid = await store.session_create({})
+    rid = await store.run_create({"session_id": sid, "status": "paused", "prompt": "q", "loop": "react"})
+    first, second = [await store.run_create(
+        {"session_id": sid, "status": "running", "parent_run_id": rid, "prompt": x, "loop": "react"})
+        for x in "ab"]
+    commit, state = store.commit, {"refuse": True}
+
+    async def commits(commit_id, run_id, **kwargs):
+        if state["refuse"] and any(ev["data"].get("_run_id") == first for ev in kwargs["events"]):
+            raise StateError("TOO_LARGE", "too large")
+        return await commit(commit_id, run_id, **kwargs)
+
+    store.commit = commits
+    client = client_for(services_factory(store))
+    await client.services.runs.recover()
+    assert {e["data"]["run_id"] for e in await all_events(client, rid) if e["run_id"] == rid} == {second}
+    state["refuse"] = False
+    await client.services.runs.recover()
+    await _ended_consistently(client, rid)
+
+
+async def test_writing_an_end_late_leaves_the_child_at_work_alone(
+        client, gated_llm, store, services_factory, client_for):
+    rid = await _with_child_at_work(client, gated_llm, _spawn())
+    old = (await _children(client, rid))[0]["run_id"]
+    await client.services.shutdown()
+    commit, state = store.commit, {"refuse": True}
+
+    async def commits(commit_id, run_id, **kwargs):
+        if state["refuse"] and any(ev["data"].get("_run_id") == old for ev in kwargs["events"]):
+            raise StateError("TOO_LARGE", "too large")
+        return await commit(commit_id, run_id, **kwargs)
+
+    store.commit = commits
+    client = client_for(services_factory(store))
+    await _post(client, rid, "resume")
+    await gated_llm.wait_called(4)
+    state["refuse"] = False
+    await client.services.runs.recover()
+    assert [c["status"] for c in await _children(client, rid)] == ["aborted", "running"]
+    gated_llm.release(text="A=1")
+    gated_llm.release(text="p")
+    await wait_status(client, rid, "completed")
+    await _ended_consistently(client, rid)
+
+
+async def test_a_child_left_active_by_a_root_that_is_over(services_factory, store):
+    sid = await store.session_create({})
+    rid = await store.run_create({"session_id": sid, "status": "failed"})
+    cid = await store.run_create({"session_id": sid, "status": "running", "parent_run_id": rid})
+    await services_factory(store).runs.recover()
+    assert (await store.run_get(cid))["status"] == "aborted"
+
+
+async def test_a_crash_between_the_two_commits_of_a_childs_end(client, gated_llm, store, restart):
+    rid = await _with_child_at_work(client, gated_llm, _spawn())
+    cid = (await _children(client, rid))[0]["run_id"]
+    commit, reached = store.commit, asyncio.Event()
+
+    async def commits(commit_id, run_id, **kwargs):
+        if run_id == rid and (await store.run_get(cid))["status"] == "completed":
+            reached.set()
+            await asyncio.Event().wait()
+        return await commit(commit_id, run_id, **kwargs)
+
+    store.commit = commits
+    gated_llm.release(text="A=1")
+    async with asyncio.timeout(5):
+        await reached.wait()
+    store.commit = commit
+    client = await restart(client)
+    events = await _ended_consistently(client, rid)
+    assert events[-1]["data"] == {"run_id": cid, "summary": "A=1"}
+
+
+async def test_the_ends_are_written_by_a_request_before_the_recovery(
+        client, gated_llm, store, services_factory, client_for):
+    rid = await _with_child_at_work(client, gated_llm, _spawn())
+    await client.services.shutdown()
+    client = client_for(services_factory(store))
+    await _post(client, rid, "abort")
+    events = await _ended_consistently(client, rid)
+    await client.services.runs.recover()
+    assert await all_events(client, rid) == events
+
+
+async def test_an_outage_while_the_ends_are_written(
+        client, gated_llm, store, services_factory, client_for):
+    rid = await _with_child_at_work(client, gated_llm, _spawn())
+    await client.services.shutdown()
+    services = services_factory(store)
+    _fast(services)
+    services.runs.recover_seconds = .01
+    client = client_for(services)
+    read, state = store.events_read, {"down": True}
+
+    async def reads(*args):
+        if state["down"]:
+            raise StateUnavailable("down")
+        return await read(*args)
+
+    store.events_read, store.fail_commits = reads, True
+    await services.runs.recover()
+    await asyncio.sleep(.05)
+    store.fail_commits = False
+    await asyncio.sleep(.05)
+    state["down"] = False
+    async with asyncio.timeout(5):
+        await services.runs._recovery
+    await _available_again(services)
+    await _ended_consistently(client, rid)
+
+
+async def test_a_spawn_where_none_may_be_started_is_not_sent_on(gateway, fake_llm, monkeypatch):
+    """Whatever a gateway might make of the name."""
+    from agentloop.loop.deps import LoopDeps
+    from agentloop.loop.react import build_react
+    from agentloop.loop.state import first_input
+
+    async def call(name, args, *, claim=None):
+        raise AssertionError(f"sent: {name}")
+
+    async def nothing(*args):
+        return None
+
+    monkeypatch.setattr(gateway, "call", call)
+    fake_llm.load([_calls(_spawn()), {"text": "ok"}])
+    deps = LoopDeps(llm=fake_llm, tools=gateway, emit=nothing, system="s", limits_check=nothing)
+    await build_react(deps).compile().ainvoke(first_input("q"))
+    [(text, is_error)] = _results(fake_llm, 1)
+    assert is_error and "NOT_FOUND" in text
+
+
 # -- the child's stream
 
 async def _all_of(hub, run_id, after=0):
@@ -651,7 +996,7 @@ class _Tools:
     """A gateway whose code_edit needs approval. A child's calls carry child=True."""
 
     def __init__(self, rnd):
-        self._rnd, self.wrong, self.approved = rnd, [], set()
+        self._rnd, self.wrong, self.approved, self.ran = rnd, [], set(), set()
 
     def tools(self, for_subagent=False):
         schema = {"type": "object"}
@@ -686,6 +1031,7 @@ class _Tools:
             args = await claim()
         if name == "l3__code_edit" and (args.get("child") or args["n"] not in self.approved):
             self.wrong.append(("an edit nobody approved", args))
+        self.ran.add(args["n"])
         await asyncio.sleep(self._rnd.random() * .002)
         return {"text": "r", "is_error": False, "error": None}
 
@@ -693,11 +1039,20 @@ class _Tools:
 class _Model:
     """Spawns, searches and edits; as a child it names what it may not use, and fails."""
 
-    def __init__(self, rnd):
-        self._rnd, self._made, self.tired = rnd, 0, False
+    def __init__(self, rnd, gateway):
+        self._rnd, self._gateway, self._made, self.tired = rnd, gateway, 0, False
+
+    def _check(self, messages):
+        assert_valid_history(messages)
+        blocks = [b for m in messages if isinstance(m["content"], list) for b in m["content"]]
+        calls = {b["id"]: b["input"] for b in blocks if b["type"] == "tool_use"}
+        for b in blocks:
+            if b["type"] == "tool_result" and b["content"] == UNEXECUTED:
+                if calls[b["tool_use_id"]].get("n") in self._gateway.ran:
+                    self._gateway.wrong.append(("told not to have run", calls[b["tool_use_id"]]))
 
     async def complete(self, *, messages, tools, output_schema=None, **_):
-        assert_valid_history(messages)
+        self._check(messages)
         rnd = self._rnd
         await asyncio.sleep(rnd.random() * .002)
         usage = Usage(input_tokens=1, output_tokens=1)
@@ -738,7 +1093,8 @@ class _Store(InMemoryStateStore):
     async def commit(self, commit_id, run_id, **kwargs):
         await asyncio.sleep(self._rnd.random() * .001)
         holds = kwargs.get("events") or kwargs.get("checkpoint") or kwargs.get("writes")
-        if (holds and commit_id not in self._commits and not self.calm
+        # Nor the few small events a recovery adds, which come without fields.
+        if (holds and kwargs.get("run_fields") and commit_id not in self._commits and not self.calm
                 and self._rnd.random() < self._refusals):
             raise StateError("TOO_LARGE", "too large")
         seqs = await super().commit(commit_id, run_id, **kwargs)
@@ -747,12 +1103,25 @@ class _Store(InMemoryStateStore):
         return seqs
 
 
+    async def _read(self, read, *args):
+        if self.fail_commits or not self.calm and self._rnd.random() < .01:
+            raise StateUnavailable("a blip")
+        return await read(*args)
+
+    async def run_create(self, run):
+        return await self._read(super().run_create, run)
+
+    async def checkpoint_get(self, *args):
+        return await self._read(super().checkpoint_get, *args)
+
+
 async def _probe(seed):
     """Two runs under random requests, restarts, outages and refusals. How many children."""
     rnd = random.Random(seed)
     restarts, refusals = seed % 2 == 1, .02 if seed % 3 == 2 else 0
     store = _Store(rnd, refusals)
-    tools, llm = _Tools(rnd), _Model(rnd)
+    tools = _Tools(rnd)
+    llm = _Model(rnd, tools)
     published: dict[tuple, dict] = {}
 
     def process():
@@ -800,21 +1169,24 @@ async def _probe(seed):
             elif kind == "edit":
                 await runs.edit(rid, EditIn(prompt="more"))
             else:
-                await runs.resume(rid, ResumeIn())
+                await runs.resume(rid, ResumeIn(edit_prompt=rnd.choice([None, "more"])))
         except ApiError as error:
             assert error.status in (409, 503)
         except StateError as error:
-            assert error.code == "TOO_LARGE"
+            assert error.code in ("TOO_LARGE", "UNAVAILABLE")
 
     async def no_child_without_its_root():
-        """A child in the store is active only while its root is under way."""
+        """A child in the store is active only while its root is under way, or its end is one of
+        the commits to be sent after an outage."""
+        if services.runs.committer.unavailable:
+            return
         for run in await store.run_list(None, list(ACTIVE_STATUSES)):
             recovery = services.runs._recovery
             if run["parent_run_id"] is not None and (recovery is None or recovery.done()):
                 root = await store.run_get(run["parent_run_id"])
                 live = services.runs._runs.get(root["run_id"])
                 assert live is not None and live.task is not None
-                assert not live.task.done() or services.runs.committer.unavailable
+                assert not live.task.done()
 
     for _ in range(30):
         store.fail_commits = rnd.random() < .08
@@ -860,15 +1232,15 @@ async def _probe(seed):
         assert sent.keys() <= {ev["seq"] for ev in log}
         ids = {c["run_id"] for c in children if c["parent_run_id"] == rid}
         assert {ev["run_id"] for ev in log} <= {rid, *ids}
-        if restarts or refusals:
-            continue
         for child in children:
             if child["run_id"] in ids:
-                own = [ev for ev in log if ev["run_id"] == child["run_id"]]
-                assert own[-1]["type"] == "run.status"
+                own = [ev for ev in log if ev["run_id"] == child["run_id"]
+                       and ev["type"] == "run.status"]
                 assert own[-1]["data"]["status"] == child["status"]
                 about = [ev["type"] for ev in log if ev["data"].get("run_id") == child["run_id"]]
-                assert about == ["subagent.spawned", "subagent.finished"]
+                assert about.count("subagent.finished") == 1
+                if not refusals:
+                    assert about == ["subagent.spawned", "subagent.finished"]
     return len(children)
 
 
