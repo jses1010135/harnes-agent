@@ -76,13 +76,16 @@ async def hybrid_search(
         [vector] = await ctx.embedder.embed([query])
         searches.append(_ranked(ctx.storage.search_vector, vector, modules, prefix, candidates))
     hits: list[SearchHit] = []
-    for uri, score, text in _fuse(await asyncio.gather(*searches)):
-        item = await ctx.storage.get_item(uri)
-        if item is None or not _matches(item, filters or {}):  # None: deleted just now
-            continue
-        hits.append(SearchHit(
-            uri=uri, module=item["module"], title=clip(item["title"]), l0=clip(item["l0"]),
-            score=score, snippet=clip(text)))
-        if len(hits) == limit:
-            break
+    ranked = _fuse(await asyncio.gather(*searches))
+    for start in range(0, len(ranked), limit):  # limit at a time: concurrent, but bounded
+        part = ranked[start:start + limit]
+        items = await asyncio.gather(*(ctx.storage.get_item(uri) for uri, _, _ in part))
+        for (uri, score, text), item in zip(part, items):
+            if item is None or not _matches(item, filters or {}):  # None: deleted just now
+                continue
+            hits.append(SearchHit(
+                uri=uri, module=item["module"], title=clip(item["title"]), l0=clip(item["l0"]),
+                score=score, snippet=clip(text)))
+            if len(hits) == limit:
+                return hits
     return hits

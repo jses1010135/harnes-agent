@@ -1,12 +1,13 @@
 """The tools that work on every module: search, read, browse, index_status, memory_context."""
 
 import collections
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, Field
 
-from agentknow.app.budget import fit_list, truncate_text
+from agentknow.app.budget import estimate_tokens, fit_list, truncate_text
 from agentknow.app.errors import ToolError
 from agentknow.app.pipeline import Ctx
 from agentknow.app.registry import ToolRegistry, ToolSpec
@@ -21,11 +22,14 @@ from ctxstore_client import (
     StorageVersionError,
 )
 
+log = logging.getLogger(__name__)
+
 Module = Literal["code", "docs", "db", "memory"]
 
 _PAGE = 100  # children per browse
 _MESSAGE_PAGE = 500
 _INSTRUCTIONS = 20  # D13
+_FACTS_PER_SCOPE = 1000  # L4 has no cursor for facts, so they are asked for in one go
 _L4_DOWN = (StorageUnavailableError, StorageTimeoutError, StorageBusyError, StorageVersionError)
 
 
@@ -94,7 +98,8 @@ async def _code_l2(ctx: Ctx, item: dict) -> str:
     if span is None:
         return text
     # Split at "\n" only, as the parser counts lines.
-    return "\n".join(text.split("\n")[span["start_line"] - 1:span["end_line"]])
+    lines = text.split("\n")[span["start_line"] - 1:span["end_line"]]
+    return "\n".join(lines).removesuffix("\r")
 
 
 async def _docs_l2(ctx: Ctx, item: dict) -> str:
@@ -136,8 +141,10 @@ async def read(ctx: Ctx, params: ReadParams) -> dict:
             raise ToolError("NOT_FOUND", f"no l2 content for module {module}: {params.uri}",
                             "請改用 level=l1")
         text = await reader(ctx, item)
-    content, end = truncate_text(text, ctx.config.budget.max_tokens, int(params.cursor or 0))
-    return {"uri": params.uri, "level": params.level, "title": item["title"], "content": content,
+    title = clip(item["title"])
+    room = ctx.config.budget.max_tokens - estimate_tokens(title or "")
+    content, end = truncate_text(text, room, int(params.cursor or 0))
+    return {"uri": params.uri, "level": params.level, "title": title, "content": content,
             "next_cursor": None if end is None else str(end), "truncated": end is not None}
 
 
@@ -208,10 +215,18 @@ async def _unsupported(ctx: Ctx, module: str | None) -> int:
     return count
 
 
+async def _reachable(ctx: Ctx, name: str) -> bool:
+    if name not in ctx.db:
+        return False
+    try:
+        return await ctx.db[name].ping()
+    except Exception:  # an adapter should not raise; the status must come out anyway
+        log.warning("ping of database %s failed", name, exc_info=True)
+        return False
+
+
 async def _databases(ctx: Ctx) -> dict[str, bool]:
-    return {
-        db.name: db.name in ctx.db and await ctx.db[db.name].ping()
-        for db in ctx.config.databases}
+    return {db.name: await _reachable(ctx, db.name) for db in ctx.config.databases}
 
 
 async def index_status(ctx: Ctx, params: IndexStatusParams) -> dict:
@@ -261,9 +276,12 @@ async def memory_context(ctx: Ctx, params: MemoryContextParams) -> dict:
         scopes.append(f"user:{params.user_id}")
     if params.project is not None:
         scopes.append(f"project:{params.project}")
-    facts = [
-        {key: fact[key] for key in ("uri", "scope", "statement")}
-        for scope in scopes for fact in await ctx.storage.get_facts(scope)]
+    facts, more_facts = [], False
+    for scope in scopes:
+        found = await ctx.storage.get_facts(scope, limit=_FACTS_PER_SCOPE + 1)
+        more_facts |= len(found) > _FACTS_PER_SCOPE
+        facts += [{key: fact[key] for key in ("uri", "scope", "statement")}
+                  for fact in found[:_FACTS_PER_SCOPE]]
     instructions = await _latest_instructions(ctx, session)
     # One budget for both: what the user said, newest first, is the last to be left out.
     entries = [{"instruction": text} for text in reversed(instructions)] + facts
@@ -271,7 +289,7 @@ async def memory_context(ctx: Ctx, params: MemoryContextParams) -> dict:
     return {
         "facts": [entry for entry in kept if "instruction" not in entry],
         "instructions": [e["instruction"] for e in reversed(kept) if "instruction" in e],
-        "truncated": truncated}
+        "truncated": truncated or more_facts}
 
 
 _TOOLS = (

@@ -19,7 +19,7 @@ def parse_uri(s: str) -> Uri:
     path, hash_, fragment = rest.partition("#")
     if not separator or scheme not in _MODULES or not path:
         raise ToolError(
-            "INVALID_ARGUMENT", f"not a URI: {s!r}",
+            "INVALID_ARGUMENT", f"not a URI: {s[:200]!r}",
             f"URI 要以 {'、'.join(ROOTS)} 開頭，後面接路徑")
     return Uri(scheme, path, fragment if hash_ else None)
 

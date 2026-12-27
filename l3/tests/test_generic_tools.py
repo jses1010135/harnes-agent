@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from agentknow.app.errors import ToolError
@@ -91,7 +93,7 @@ async def test_read_l2_doc_without_content_gives_l1(ctx, call):
 async def test_read_l2_code_slices_the_span(ctx, call, tmp_path):
     await seed_code(ctx, tmp_path)
     r = await call("read", uri="code://r/a.py#f", level="l2")
-    assert r["content"] == "def f():\r\n    return 1\r"
+    assert r["content"] == "def f():\r\n    return 1"
     whole = (await call("read", uri="code://r/a.py", level="l2"))["content"]
     assert whole.startswith("# 頭\r\n") and "def g()" in whole
     # A repo has no file behind it.
@@ -130,6 +132,19 @@ async def test_read_l2_db_uses_the_registered_reader(ctx, call, monkeypatch):
 ])
 async def test_read_bad_arguments(call, args):
     assert await error_code(call("read", **args)) == "INVALID_ARGUMENT"
+
+
+async def test_read_clips_the_title_and_counts_it_in_the_budget(ctx, call, cfg):
+    await seed_item(ctx, "doc://c/a", title="t" * 500, l1="x" * 1000)
+    cfg.budget.max_tokens = 200
+    r = await call("read", uri="doc://c/a")
+    assert r["title"] == "t" * 300 and r["content"] == "x" * 100 and r["next_cursor"] == "100"
+
+
+async def test_parse_uri_clips_the_echoed_input(call):
+    with pytest.raises(ToolError) as e:
+        await call("read", uri="http://" + "a" * 5000)
+    assert "a" * 100 in e.value.message and len(e.value.message) < 250
 
 
 # --- search ---
@@ -175,6 +190,23 @@ async def test_search_clips_the_snippet_and_applies_limit_and_budget(ctx, call, 
     cfg.budget.max_tokens = 100
     r = await call("search", query="alpha")
     assert len(r["hits"]) == 1 and r["truncated"]
+
+
+async def test_search_fetches_items_concurrently(ctx, call, monkeypatch):
+    for n in range(3):
+        await seed_doc(ctx, f"doc://a/{n}", "alpha", "x")
+    real, running, peak = ctx.storage.get_item, 0, 0
+
+    async def slow(uri):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.05)
+        running -= 1
+        return await real(uri)
+
+    monkeypatch.setattr(ctx.storage, "get_item", slow)
+    assert len((await call("search", query="alpha"))["hits"]) == 3 and peak == 3
 
 
 async def test_search_modules_and_filters(ctx, call, tmp_path):
@@ -298,6 +330,16 @@ async def test_index_status_databases(call, cfg, ctx):
     assert (await call("index_status"))["databases"] == {"up": True, "down": False}
 
 
+async def test_index_status_ping_that_raises_is_false(call, cfg, ctx):
+    class Adapter:
+        async def ping(self):
+            raise RuntimeError("boom")
+
+    cfg.databases = [type("Db", (), {"name": "x"})()]
+    ctx.db["x"] = Adapter()
+    assert (await call("index_status"))["databases"] == {"x": False}
+
+
 async def test_index_status_when_l4_down(l4, call):
     l4.stop()
     r = await call("index_status")
@@ -339,6 +381,17 @@ async def test_memory_context_budget_keeps_the_latest_instructions(call, cfg):
     cfg.budget.max_tokens = 100
     r = await call("memory_context", session_id="s")
     assert r == {"facts": [], "instructions": ["second" * 20], "truncated": True}
+
+
+async def test_memory_context_keeps_more_than_a_hundred_facts(ctx, call, cfg, monkeypatch):
+    for n in range(101):
+        await ctx.storage.save_fact({"scope": "session:s", "statement": str(n)})
+    cfg.budget.max_tokens = 100_000
+    r = await call("memory_context", session_id="s")
+    assert len(r["facts"]) == 101 and r["truncated"] is False
+    monkeypatch.setattr(generic, "_FACTS_PER_SCOPE", 100)
+    r = await call("memory_context", session_id="s")
+    assert len(r["facts"]) == 100 and r["truncated"] is True
 
 
 # --- registration ---
