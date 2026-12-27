@@ -1,6 +1,7 @@
 """Conversation messages and read-only SQL."""
 
 import json
+import sqlite3
 
 from ctxstore.errors import StorageReadOnlyViolation
 from ctxstore.registry import method
@@ -31,6 +32,8 @@ class MessagesMixin:
     @method("read")
     def get_messages(self, session_id: str, limit: int = 20) -> list[dict]:
         """The latest `limit` messages of the session, oldest first."""
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
         rows = self._conn().execute(
             "SELECT id, session_id, role, content, scope, kind, consolidated, metadata, created_at"
             " FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
@@ -44,4 +47,8 @@ class MessagesMixin:
         statement = sql.strip().rstrip("; \t\r\n")
         if not statement.lower().startswith("select") or ";" in statement:
             raise StorageReadOnlyViolation("execute_query only allows a single SELECT statement")
-        return [dict(row) for row in self._query_only_conn().execute(statement, params).fetchall()]
+        try:
+            rows = self._query_only_conn().execute(statement, params).fetchall()
+        except sqlite3.Error as error:
+            raise ValueError(str(error)) from error
+        return [dict(row) for row in rows]

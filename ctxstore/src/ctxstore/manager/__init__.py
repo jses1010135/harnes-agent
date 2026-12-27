@@ -8,13 +8,18 @@ from pathlib import Path
 
 from ctxstore.db import DEFAULT_MIGRATIONS, migrate, open_connection, vec_dim
 from ctxstore.errors import StorageInitError
+from ctxstore.manager.files import FilesMixin
+from ctxstore.manager.index import IndexMixin
 from ctxstore.manager.jsonstore import JsonStoreMixin
 from ctxstore.manager.messages import MessagesMixin
+from ctxstore.manager.search import SearchMixin
 
 _DIRS = ("db", "files/doc", "files/code", "json", "backups")
 
 
-class StorageManager(MessagesMixin, JsonStoreMixin):
+class StorageManager(
+    MessagesMixin, FilesMixin, IndexMixin, SearchMixin, JsonStoreMixin
+):
     def __init__(self, root: Path, embedding_dim: int = 1024, migrations_dir: Path | None = None):
         self.root = Path(root)
         self.embedding_dim = embedding_dim

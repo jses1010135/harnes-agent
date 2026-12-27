@@ -31,3 +31,14 @@ def test_execute_query_params_and_trailing_semicolon(store):
     store.save_message("s1", "user", "x")
     rows = store.execute_query("  SELECT content FROM messages WHERE session_id = ? ;  ", ["s1"])
     assert rows == [{"content": "x"}]
+
+
+def test_execute_query_sqlite_error_is_value_error(store):
+    with pytest.raises(ValueError, match="no such table"):
+        store.execute_query("select * from nope")
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_get_messages_rejects_limit_below_one(store, limit):
+    with pytest.raises(ValueError):
+        store.get_messages("s1", limit=limit)

@@ -17,14 +17,14 @@ class JsonStoreMixin:
             raise ValueError(f"invalid JSON name: {name!r}")
         return self.root / "json" / f"{name}.json"
 
-    @method("idempotent")
+    @method("idempotent", batchable=False)
     def save_json(self, name: str, data: dict | list) -> str:
         path = self._json_path(name)
         # A unique temp file in the same directory, then an atomic swap.
         fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
-                json.dump(data, file, ensure_ascii=False)
+                json.dump(data, file, ensure_ascii=False, allow_nan=False)
             os.replace(tmp, path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
