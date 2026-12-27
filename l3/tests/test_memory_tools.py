@@ -40,7 +40,7 @@ async def test_memory_write_fact_searchable(ctx, call):
 
 
 @pytest.mark.parametrize("name, args", [
-    ("memory_write", {"scope": "", "content": "a"}),
+    ("memory_write", {"scope": "", "content": "a", "kind": "fact"}),
     ("memory_write", {"scope": "s", "content": "", "kind": "fact"}),
     ("memory_write", {"scope": "s", "content": "a", "kind": "note"}),
     ("memory_write", {"scope": "s", "content": "a", "metadata": {"role": 1}}),
@@ -55,3 +55,22 @@ async def test_bad_arguments_are_invalid_argument(call, name, args):
     with pytest.raises(ToolError) as e:
         await call(name, **args)
     assert e.value.code == "INVALID_ARGUMENT"
+
+
+async def test_memory_write_empty_scope_is_a_scope(call):
+    await call("memory_write", scope="", content="a")
+    [m] = (await call("memory_list", scope=""))["messages"]
+    assert m["content"] == "a"
+
+
+@pytest.mark.parametrize("name, args", [
+    ("memory_write", {"scope": "s", "content": "a\ud800"}),
+    ("memory_write", {"scope": "s", "content": "a", "metadata": {"\udfff": 1}}),
+    ("state_session_create", {"meta": {"x": ["\ud800"]}}),
+    ("memory_write", {"scope": "s", "content": "a", "\ud800": 1}),
+])
+async def test_lone_surrogate_is_invalid_argument(call, name, args):
+    with pytest.raises(ToolError) as e:
+        await call(name, **args)
+    assert e.value.code == "INVALID_ARGUMENT"
+    e.value.message.encode("utf-8")  # the error itself must be sendable

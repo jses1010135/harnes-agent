@@ -71,6 +71,7 @@ async def _call(registry: ToolRegistry, ctx: Ctx, name: str, args: dict) -> dict
     if not ctx.config.modules.enabled(spec.module):
         raise ToolError("MODULE_DISABLED", f"module {spec.module} is disabled",
                         f"請在 server.yaml 的 modules 啟用 {spec.module}")
+    _check_unicode(args)  # first: a later error message may quote the arguments
     params = _validate(spec, args)
     deadline = ctx.config.tool_timeout_seconds
     try:
@@ -80,6 +81,24 @@ async def _call(registry: ToolRegistry, ctx: Ctx, name: str, args: dict) -> dict
         if not timeout.expired():
             raise  # the handler's own, not the tool's deadline
         raise ToolError("TIMEOUT", f"{name} did not finish within {deadline:g} s") from None
+
+
+def _check_unicode(args: dict) -> None:
+    """A lone surrogate (JSON allows "\\ud800") has no UTF-8 form, so nothing can store it."""
+    pending: list = [args]
+    while pending:  # not recursion: the arguments may be nested deeply
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ToolError(
+                    "INVALID_ARGUMENT", "strings must not contain lone surrogates") from None
 
 
 def _validate(spec: ToolSpec, args: dict):

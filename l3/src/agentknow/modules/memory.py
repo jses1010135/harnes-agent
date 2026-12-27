@@ -3,7 +3,7 @@
 import re
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, model_validator
 
 from agentknow.app.pipeline import Ctx
 from agentknow.app.registry import ToolRegistry, ToolSpec
@@ -34,15 +34,15 @@ def _filter(metadata_filter: dict) -> dict:
 
 
 class MemoryWriteParams(BaseModel):
-    scope: str = Field(min_length=1)
+    scope: str
     content: str
     kind: Literal["event", "fact", "message", "decision", "tool_result"] = "event"
     metadata: Annotated[JsonObject, AfterValidator(_metadata)] | None = None
 
     @model_validator(mode="after")
     def _fact_states_something(self):
-        if self.kind == "fact" and not self.content:
-            raise ValueError("a fact needs content")
+        if self.kind == "fact" and not (self.content and self.scope):
+            raise ValueError("a fact needs content and a scope")
         return self
 
 

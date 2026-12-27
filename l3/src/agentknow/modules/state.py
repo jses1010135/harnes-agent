@@ -221,6 +221,8 @@ async def state_commit(ctx: Ctx, params: CommitParams) -> dict:
 
 
 async def state_events_read(ctx: Ctx, params: EventsReadParams) -> dict:
+    # L4 gives no events for an unknown run, which would look like a run with none.
+    _found(await ctx.storage.get_run(params.run_id), f"run: {params.run_id}")
     events = await ctx.storage.read_run_events(params.run_id, params.after_seq, params.limit)
     return {"events": events}
 

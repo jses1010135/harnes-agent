@@ -19,7 +19,8 @@ class Params(BaseModel):
 def _check_tags(value) -> None:
     if isinstance(value, dict):
         # The wire form of bytes and vectors: L4 would not read it back as an object.
-        if len(value) == 1 and next(iter(value)) in ("$b64", "$f32"):
+        if len(value) == 1 and any(
+                key in ("$b64", "$f32") and isinstance(part, str) for key, part in value.items()):
             raise ValueError("an object whose only key is $b64 or $f32 cannot be stored")
         value = list(value.values())
     if isinstance(value, list):

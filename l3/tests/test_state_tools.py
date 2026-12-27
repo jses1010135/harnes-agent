@@ -167,3 +167,34 @@ async def test_module_switches(cfg, make_ctx):
         await run_tool(registry, make_ctx, "state_session_list", {})
     assert e.value.code == "MODULE_DISABLED"
     await run_tool(registry, make_ctx, "memory_list", {"scope": "s"})
+
+
+async def test_events_read_unknown_run(call):
+    with pytest.raises(ToolError) as e:
+        await call("state_events_read", run_id="nope", after_seq=0)
+    assert e.value.code == "NOT_FOUND"
+
+
+async def test_tag_key_with_a_non_string_value_is_stored(call):
+    meta = {"a": {"$b64": 1}, "b": {"$f32": None}}
+    sid = (await call("state_session_create", meta=meta))["session_id"]
+    assert (await call("state_session_get", session_id=sid))["meta"] == meta
+
+
+async def test_checkpoint_non_default_fields_roundtrip(call):
+    _, rid = await new_run(call)
+    key = {"thread_id": "t", "checkpoint_ns": "sub", "checkpoint_id": "cp2"}
+    await call("state_commit", commit_id="c", run_id=rid,
+               checkpoint={**key, "parent_checkpoint_id": "cp1", "type": "msgpack",
+                           "checkpoint": BLOB},
+               writes=[{**key, "task_id": "n", "task_path": "a/b", "idx": 3, "channel": "c",
+                        "type": "bytes", "value": BLOB}])
+    got = await call("state_checkpoint_get", thread_id="t", checkpoint_ns="sub")
+    [listed] = (await call(
+        "state_checkpoint_list", thread_id="t", checkpoint_ns="sub"))["checkpoints"]
+    for checkpoint in (got, listed):
+        assert checkpoint["checkpoint_ns"] == "sub"
+        assert checkpoint["parent_checkpoint_id"] == "cp1"
+        assert checkpoint["type"] == "msgpack"
+    [write] = got["pending_writes"]
+    assert (write["task_path"], write["type"], write["idx"]) == ("a/b", "bytes", 3)
