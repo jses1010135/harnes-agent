@@ -664,13 +664,14 @@ def test_local_client_refuses_when_locked(tmp_path):
 
 ```python
 async def test_batch_rolls_back_and_reports_index(executor):
-    ops = [{"method": "save_json", "args": {"name": f"n{i}", "data": {}}} for i in range(3)]
-    ops += [{"method": "save_json", "args": {"name": "bad/name", "data": {}}}, {"method": "save_json", "args": {"name": "n9", "data": {}}}]
+    ops = [{"method": "save_message", "args": {"session_id": "s1", "role": "user", "content": f"m{i}"}} for i in range(3)]
+    ops += [{"method": "upsert_item", "args": {"item": {"module": "docs"}}},          # 缺 uri → ValueError
+            {"method": "save_message", "args": {"session_id": "s1", "role": "user", "content": "m9"}}]
     with pytest.raises(StorageInvalidArgument) as e: await executor.batch(ops)
     assert e.value.op_index == 3
-    assert await executor.call("load_json", {"name": "n0"}) is None
+    assert await executor.call("get_messages", {"session_id": "s1"}) == []
 
-@pytest.mark.parametrize("m", ["get_item", "claim_job"])
+@pytest.mark.parametrize("m", ["get_item", "claim_job", "save_json", "save_file", "delete_file"])
 async def test_batch_rejects_read_and_claim(executor, m):
     with pytest.raises(StorageInvalidArgument): await executor.batch([{"method": m, "args": {}}])
 
@@ -799,8 +800,8 @@ def test_request_id_header_propagates(gateway, caplog_gateway):
 def test_batch_builder(gateway):
     c = StorageClient(gateway.url)
     with c.batch() as b:
-        b.save_json("a", {}); b.save_json("b", {})
-    assert b.results == ["a", "b"]
+        b.save_message("s1", "user", "a"); b.save_message("s1", "user", "b")
+    assert len(b.results) == 2 and all(isinstance(r, int) for r in b.results)
 
 async def test_async_client_parity(gateway):
     c = AsyncStorageClient(gateway.url); sid = await c.create_session({"title": "x"})
