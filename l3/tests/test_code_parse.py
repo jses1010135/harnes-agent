@@ -85,3 +85,11 @@ def test_bom_and_crlf_keep_line_numbers():
     assert [(s["qualname"], s["start_line"], s["end_line"]) for s in p["symbols"]] == [
         ("f", 1, 2), ("g", 4, 5)]
     assert p["symbols"][0]["signature"] == "def f():"
+
+
+def test_a_class_lists_its_bases():
+    p = parse_python(b"class A(Base, util.Mixin, metaclass=M):\n    pass\n"
+                     b"class B:\n    pass\nclass C(make()[0], Generic[T]):\n    pass\n"
+                     b"def f():\n    pass\n")
+    bases = {s["qualname"]: s["bases"] for s in p["symbols"]}
+    assert bases == {"A": ["Base", "util.Mixin"], "B": [], "C": [], "f": []}

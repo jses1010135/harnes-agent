@@ -4,8 +4,8 @@ Items: code://{repo} (kind "repo", no parent), code://{repo}/{dir} ("directory")
 code://{repo}/{path} ("file") and code://{repo}/{path}#{qualname} ("class", "function",
 "method"; a method's parent is its class). Files no parser takes are registered, with status
 "unsupported", but get no item. Edges: contains (file -> its top-level symbols, class -> what
-it defines), imports (file -> a file of the repo) and calls (symbol -> a symbol of the same
-file or of a file it imports).
+it defines), imports (file -> a file of the repo), calls (symbol -> a symbol of the same
+file or of a file it imports) and inherits (class -> a superclass found the same way).
 """
 
 import hashlib
@@ -314,10 +314,11 @@ def _edges(repo: str, uri: str, symbols: list[Symbol],
         # contains: from the file, or from the class that defines it
         (file_edges if owner is None else symbol_edges).append(
             edge(uri if owner is None else f"{uri}#{owner}", "contains", src))
-        for path, name in dict.fromkeys(filter(None, (
-                _callee(call, symbol, local, bindings) for call in symbol["calls"]))):
-            target = uri if path is None else code_uri(repo, path)
-            symbol_edges.append(edge(src, "calls", f"{target}#{name}"))
+        for rel, names in (("calls", symbol["calls"]), ("inherits", symbol["bases"])):
+            for path, name in dict.fromkeys(filter(None, (
+                    _callee(called, symbol, local, bindings) for called in names))):
+                target = uri if path is None else code_uri(repo, path)
+                symbol_edges.append(edge(src, rel, f"{target}#{name}"))
     return file_edges, symbol_edges
 
 

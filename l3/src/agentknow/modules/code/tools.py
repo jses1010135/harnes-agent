@@ -155,7 +155,9 @@ async def code_overview(ctx: Ctx, params: CodeOverviewParams) -> dict:
 _TOOLS = (
     (code_symbol, CodeSymbolParams,
      "A function, class or method: signature, docstring, source, and what calls it or what "
-     "it calls (depth 1-3). If truncated, read it with level=l2 for the whole source. "
+     "it calls (depth 1-3); relations may also ask for imports (its file's) and inherits "
+     "(a class's superclasses in the repo). references is not populated in this version "
+     "and always comes back empty. If truncated, read it with level=l2 for the whole source. "
      "file_hash is the SHA-256 of its file, code_edit's expected_hash."),
     (code_overview, CodeOverviewParams,
      "The shape of a repo or directory (two levels), or every symbol of a file with its "

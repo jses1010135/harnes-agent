@@ -30,6 +30,7 @@ class Symbol(TypedDict):
     signature: str  # "def f(a, b):", on one line
     doc: str | None
     calls: list[str]  # what is called, as written: "fmt", "self.sum", "os.path.join"
+    bases: list[str]  # a class's superclasses that are names, as written: "Base", "m.Base"
 
 
 class ParsedFile(TypedDict):
@@ -84,15 +85,28 @@ def _signature(definition: tree_sitter.Node) -> str:
     return _NEWLINE.sub(" ", source).strip()
 
 
-def _callee(call: tree_sitter.Node) -> str | None:
+def _name_chain(expression: tree_sitter.Node | None) -> str | None:
     """`f` or a chain of names such as `self.items.append`; None for anything else."""
-    function = call.child_by_field_name("function")
-    node = function
+    node = expression
     while node is not None and node.type == "attribute":
         node = node.child_by_field_name("object")
     if node is None or node.type != "identifier":
         return None
-    return _dotted(function)
+    return _dotted(expression)
+
+
+def _callee(call: tree_sitter.Node) -> str | None:
+    return _name_chain(call.child_by_field_name("function"))
+
+
+def _bases(definition: tree_sitter.Node) -> list[str]:
+    """The superclasses of a class that are names; keywords (metaclass=) and other
+    expressions (Generic[T], make()) are left out."""
+    arguments = definition.child_by_field_name("superclasses")
+    if arguments is None:
+        return []
+    found = (_name_chain(child) for child in arguments.named_children)
+    return list(dict.fromkeys(name for name in found if name is not None))
 
 
 def _calls(node: tree_sitter.Node, skip: set[int]) -> list[str]:
@@ -152,7 +166,8 @@ def _symbols(block: tree_sitter.Node, prefix: str, in_class: bool,
             # a node that ends at the start of a line does not take that line
             "end_line": end.row + (0 if end.column == 0 and end.row > start.row else 1),
             "start_byte": node.start_byte, "end_byte": node.end_byte,
-            "signature": _signature(definition), "doc": docstring(body), "calls": []}
+            "signature": _signature(definition), "doc": docstring(body), "calls": [],
+            "bases": _bases(definition) if is_class else []}
         found[qualname] = symbol
         inner = _symbols(body, qualname + ".", True, found) if is_class and body else set()
         symbol["calls"] = _calls(node, inner)

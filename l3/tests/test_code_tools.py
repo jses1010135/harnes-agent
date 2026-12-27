@@ -191,3 +191,9 @@ async def test_code_tools_are_the_code_modules(cfg, indexed_billing, call):
     cfg.modules.code = False
     assert await error(call, "code_overview", uri="code://billing") == "MODULE_DISABLED"
     assert await error(call, "code_symbol", uri=INVOICE + "#Invoice") == "MODULE_DISABLED"
+
+
+async def test_code_symbol_says_references_is_not_populated(cfg):
+    from agentknow.tools import build_registry
+    description = build_registry(cfg).get("code_symbol").description
+    assert "references is not populated" in description and "inherits" in description

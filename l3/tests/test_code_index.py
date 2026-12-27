@@ -341,3 +341,20 @@ async def test_a_link_out_of_the_repo_is_not_indexed(ctx, repo_factory, run_jobs
     await add(ctx, call, run_jobs, repo, name="r")
     assert [f["file_name"] for f in await ctx.storage.list_files("r")] == ["a.py"]
     assert await children(ctx, "code://r") == ["code://r/a.py"]
+
+
+async def test_inherits_edges(ctx, repo_factory, run_jobs, call):
+    repo = repo_factory({
+        "base.py": b"class Base:\n    pass\nclass Mixin:\n    pass\n",
+        "a.py": b"import base\nfrom base import Base as B0\n"
+                b"class A(B0):\n    pass\nclass C(A, base.Mixin, Unknown):\n    pass\n"
+                b"class Outer:\n    class Inner(A):\n        pass\n"})
+    await add(ctx, call, run_jobs, repo)
+    a = "code://billing/a.py#"
+    assert await neighbors(ctx, a + "A", "inherits") == {"code://billing/base.py#Base"}
+    assert await neighbors(ctx, a + "C", "inherits") == {
+        a + "A", "code://billing/base.py#Mixin"}
+    assert await neighbors(ctx, a + "Outer.Inner", "inherits") == {a + "A"}
+    r = await call("code_symbol", uri=a + "C", relations=["inherits"], depth=2)
+    assert [e["uri"] for e in r["relations"]["inherits"]] == [
+        a + "A", "code://billing/base.py#Mixin", "code://billing/base.py#Base"]

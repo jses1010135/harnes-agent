@@ -44,7 +44,7 @@ log = logging.getLogger(__name__)
 _PRIORITY = 0  # D15: a reindex after an edit goes first
 _BOM = b"\xef\xbb\xbf"
 _LINE = re.compile(r"\r\n|\r|\n")
-_RENAME_RELS = ("calls", "references")  # into the symbol; imports go into its file
+_RENAME_RELS = ("calls", "references", "inherits")  # into the symbol; imports go into its file
 _EDGES = 1000
 _MAY_HAVE_COMPLETED = "the write may have completed"  # ctxstore_client's wording
 
