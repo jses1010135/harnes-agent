@@ -295,3 +295,33 @@ async def test_a_failed_rediscovery_keeps_the_known_tools(fake_mcp, make_gateway
     await gateway.refresh()
     assert "l3__search" in _names(gateway.tools())
     assert (await gateway.call("l3__search", {}))["error"]["code"] == "SOURCE_UNAVAILABLE"
+
+
+async def test_call_raw_does_not_stand_in_for_a_listing(fake_mcp, make_gateway):
+    """D15: the run-start memory_context may be the first thing to reach a recovered L3."""
+    await fake_mcp.stop()
+    gateway = await make_gateway(_servers(fake_mcp.url), retry_interval=0)
+    await fake_mcp.start()
+    await gateway.call_raw("l3", "search", {})
+    assert gateway.status()["l3"] is False  # reached, but not listed
+    await gateway.refresh()
+    assert gateway.status()["l3"] is True and "l3__search" in _names(gateway.tools())
+    assert (await gateway.call("l3__search", {}))["is_error"] is False
+    assert len(fake_mcp.calls("search")) == 2
+
+
+async def test_connect_and_a_rediscovery_share_one_listing(fake_mcp, monkeypatch):
+    gateway = ToolGateway(_servers(fake_mcp.url), retry_interval=0)
+    listed, discover = [], gateway._discover
+
+    async def counted(server):
+        listed.append(server)
+        await discover(server)
+
+    monkeypatch.setattr(gateway, "_discover", counted)
+    try:
+        await asyncio.gather(gateway.connect(), gateway.refresh(), gateway.connect())
+        assert sorted(listed) == ["ext", "l3"]
+        assert gateway.status() == {"l3": True, "ext": True}
+    finally:
+        await gateway.aclose()

@@ -2,7 +2,8 @@
 
 A tool is named {server}__{tool}. Hidden tools are not listed and are refused if called.
 needs_approval only answers the question; asking the user is the loop's job.
-A server that is not up is listed again, in passing, at most once per retry_interval.
+A server not listed since it was last down is listed again, in passing, at most once per
+retry_interval.
 """
 
 import asyncio
@@ -112,7 +113,9 @@ class ToolGateway:
         self._servers = servers
         self._call_timeout = call_timeout
         self._connections = {name: McpConnection(cfg.url) for name, cfg in servers.items()}
-        self._up = dict.fromkeys(servers, False)
+        self._up = dict.fromkeys(servers, False)  # listed once, and answering
+        self._known: set[str] = set()  # listed at least once
+        self._stale = set(servers)  # not listed since last down
         self._tools: dict[str, dict[str, ToolInfo]] = {name: {} for name in servers}
         self._retry_interval = retry_interval
         self._tried = dict.fromkeys(servers, float("-inf"))  # when each was last listed
@@ -128,22 +131,28 @@ class ToolGateway:
 
     async def connect(self) -> None:
         """List every server's tools. One that cannot be reached is marked down, not raised."""
-        await asyncio.gather(*(self._discover(server) for server in self._servers))
+        if self._servers and not self._closed:
+            await asyncio.wait([self._listing(server) for server in self._servers])
 
-    def _rediscovery(self, server: str) -> asyncio.Task | None:
-        """The listing of a server that is not up: the one under way, or a new one if the
-        last is long enough ago."""
-        if self._closed or self._up[server]:
-            return None
+    def _listing(self, server: str) -> asyncio.Task:
+        """The listing of a server under way, or a new one: never two at once."""
         task = self._retries.get(server)
         if task is None or task.done():
-            if time.monotonic() - self._tried[server] < self._retry_interval:
-                return None
             task = self._retries[server] = asyncio.create_task(self._discover(server))
         return task
 
+    def _rediscovery(self, server: str) -> asyncio.Task | None:
+        """The listing of a server that needs one, unless the last was too recent."""
+        if self._closed or server not in self._stale:
+            return None
+        task = self._retries.get(server)
+        under_way = task is not None and not task.done()
+        if not under_way and time.monotonic() - self._tried[server] < self._retry_interval:
+            return None
+        return self._listing(server)
+
     async def refresh(self) -> None:
-        """List again the servers that are not up, and wait: for before tools()."""
+        """List the servers that need it, and wait: for before tools()."""
         tasks = [task for server in self._servers if (task := self._rediscovery(server))]
         if tasks:
             await asyncio.wait(tasks)  # cancelling the caller leaves the listings running
@@ -155,7 +164,7 @@ class ToolGateway:
                 listed = await self._connections[server].run(lambda client: client.list_tools())
         except Exception as error:
             log.warning("MCP server %s is unreachable: %r", server, error)
-            self._up[server] = False  # tools listed before stay: a call says it is down
+            self._down(server)  # tools listed before stay: a call says it is down
             return
         found: dict[str, ToolInfo] = {}
         for tool in listed:
@@ -174,12 +183,18 @@ class ToolGateway:
                 name=name, server=server, tool=tool.name, description=tool.description or "",
                 input_schema=tool.input_schema, approval=approval)
         self._up[server], self._tools[server] = True, found
+        self._known.add(server)
+        self._stale.discard(server)
+
+    def _down(self, server: str) -> None:
+        self._up[server] = False
+        self._stale.add(server)
 
     def status(self) -> dict[str, bool]:
         return dict(self._up)
 
     def tools(self, *, for_subagent: bool = False) -> list[ToolInfo]:
-        """What is known now. A server that is not up is listed again in the background:
+        """What is known now. A server that needs listing is listed in the background:
         await refresh() first to see what that finds."""
         for server in self._servers:
             self._rediscovery(server)
@@ -228,7 +243,7 @@ class ToolGateway:
     async def _request(self, server: str, tool: str, args: dict) -> Any:
         result = await self._connections[server].run(
             lambda client: client.call_tool_mcp(tool, args, timeout=self._call_timeout))
-        self._up[server] = True
+        self._up[server] = server in self._known  # an answer is not a listing
         return result
 
     async def _invoke(self, server: str, tool: str, args: dict) -> tuple[Any, ToolResult | None]:
@@ -237,7 +252,7 @@ class ToolGateway:
             result = await self._request(server, tool, args)
         except Exception as error:
             if not (is_timeout(error) or is_error_reply(error)):
-                self._up[server] = False
+                self._down(server)
             return None, _call_failure(server, error)
         return result, _tool_failure(_text(result)) if result.is_error else None
 
