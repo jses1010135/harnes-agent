@@ -290,3 +290,19 @@ def test_big_dictionary_segments_traditional_chinese(tmp_path):          # F13
     finally:
         store.close()
     assert {"員工", "請假", "需要", "主管", "核准"} <= set(terms)
+
+
+def test_custom_dictionary_can_be_initialized_again(tmp_path):           # FR7
+    words = tmp_path / "dict.txt"
+    words.write_text("員工 100 n\n請假 100 v\n", encoding="utf-8")
+    store = StorageManager(tmp_path / "s", embedding_dim=4, dictionary=words)
+    try:
+        tokenizer = store._tokenizer
+        assert "get_dict_file" not in vars(tokenizer)  # no override left pointing at a closed file
+        (tmp_path / "cache").mkdir()
+        tokenizer.tmp_dir = str(tmp_path / "cache")  # no cache there: the dictionary is read again
+        tokenizer.initialized = False
+        tokenizer.initialize()
+        assert store._tokenize("員工請假").split() == ["員工", "請假"]
+    finally:
+        store.close()

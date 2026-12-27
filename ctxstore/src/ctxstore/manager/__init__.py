@@ -48,7 +48,12 @@ class StorageManager(
                 # jieba leaves its dictionary file open when parsing fails, so open it here.
                 with open(dictionary, "rb") as file:
                     self._tokenizer.get_dict_file = lambda: file
-                    self._tokenizer.initialize()
+                    try:
+                        self._tokenizer.initialize()
+                    finally:
+                        # Back to jieba's own method, so a later initialize() opens the
+                        # file again instead of reading this closed handle.
+                        del self._tokenizer.get_dict_file
             except Exception as error:
                 raise StorageInitError(
                     f"cannot load tokenizer dictionary {dictionary}: {error}"
