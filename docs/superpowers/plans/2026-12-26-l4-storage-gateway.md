@@ -120,7 +120,7 @@ ctxstore-client/                  # 獨立小套件，只依賴 httpx、pydantic
 ### Task 1: 專案骨架、設定、例外、遷移
 
 **Files:**
-- Create: `ctxstore/pyproject.toml`、`ctxstore-client/pyproject.toml`、`ctxstore/storage.yaml`、`ctxstore/migrations/0001_init.sql`
+- Create: `ctxstore/pyproject.toml`、`ctxstore-client/pyproject.toml`、`ctxstore/storage.yaml`、`ctxstore/src/ctxstore/migrations/0001_init.sql`
 - Create: `ctxstore-client/src/ctxstore_client/errors.py`、`ctxstore/src/ctxstore/{config,errors,timeutil,db}.py`、`ctxstore/src/ctxstore/manager/__init__.py`
 - Test: `ctxstore/tests/manager/test_init.py`、`ctxstore/tests/conftest.py`
 
