@@ -55,6 +55,7 @@ class PlanState(AgentState):
 
     completed: Annotated[list[Completed], operator.add]
     heard: int  # how many of `said` the plan was made with
+    waiting: list[str]  # what the user said outside a step, not in a plan or a step yet
 
 
 def _in_step(state: dict) -> bool:
@@ -77,7 +78,7 @@ def further_plan_input(values: dict, texts: list[str], unknown: Collection[str] 
     the node that plans with them, and final still is the result it has to take."""
     if _in_step(values):
         return further_input(values, texts, unknown)
-    return {"said": texts}
+    return {"said": texts, "waiting": [*(values.get("waiting") or []), *texts]}
 
 
 def _steps(given: list[str]) -> list[str]:
@@ -138,7 +139,7 @@ def build_plan_execute(deps: LoopDeps) -> StateGraph:
         if plan != state["plan"]:
             await deps.emit("plan.updated", {"plan": plan})
         await progress(0, plan, plan[0])
-        return {"plan": plan, "heard": len(said), "final": None,
+        return {"plan": plan, "heard": len(said), "waiting": [], "final": None,
                 "opening": _opening(said, [], plan[0])}
 
     async def replan(state: PlanState) -> dict:
@@ -161,7 +162,10 @@ def build_plan_execute(deps: LoopDeps) -> StateGraph:
             deps, "\n\n".join(parts), REPLAN_SCHEMA, _parse_replan)
 
         plan = remaining if new is None else new
-        update = {"completed": ended, "heard": len(said)}
+        if not done and not plan and state.get("waiting"):
+            # Not done, and no agent has seen what the user said: that is what is left to do.
+            plan = ["\n\n".join(state["waiting"])]
+        update = {"completed": ended, "heard": len(said), "waiting": []}
         if done or not plan:
             await progress(len(completed), [], "完成")
             return {**update, "plan": [], "opening": None,

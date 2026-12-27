@@ -474,6 +474,37 @@ async def test_an_edit_racing_the_answer_of_the_run(client, gated_llm):
     assert run["result"] == "2" and run["progress"]["current"] == 2
 
 
+@pytest.mark.parametrize("replan", [{"done": False}, {"done": False, "plan": []}])
+async def test_an_edit_the_replan_makes_nothing_of_is_the_next_step(client, gated_llm, replan):
+    _, rid = await start_run(client, "q", loop="plan_execute")
+    gated_llm.release_turn({"json": {"steps": ["a"]}})
+    gated_llm.release("1")
+    await gated_llm.wait_called(3)
+    await _post(client, rid, "edit", prompt="再加 c")
+    gated_llm.release_turn({"json": {"done": True, "answer": "舊"}})
+    gated_llm.release_turn({"json": replan})
+    await gated_llm.wait_called(5)
+    assert _asks_for(gated_llm.requests[4]) == "step"
+    assert _all_text(gated_llm.requests[4]).endswith("只做這一步：\n再加 c")
+    gated_llm.release("2")
+    gated_llm.release_turn({"json": {"done": False}})  # the edit is taken: now this is the end
+    run = await wait_status(client, rid, "completed")
+    assert run["result"] == "2" and run["progress"]["current"] == 2
+    assert [d["plan"] for d in await _of(client, rid, "plan.updated")] == [["a"], ["再加 c"]]
+
+
+async def test_an_edit_the_step_has_answered_is_no_step_again(client, gated_llm):
+    _, rid = await start_run(client, "q", loop="plan_execute")
+    gated_llm.release_turn({"json": {"steps": ["a"]}})
+    await gated_llm.wait_called(2)
+    await _post(client, rid, "edit", prompt="再加 c")
+    gated_llm.release_turn({"tool_calls": [SEARCH]})
+    gated_llm.release("1 和 c")
+    gated_llm.release_turn({"json": {"done": False}})
+    assert (await wait_status(client, rid, "completed"))["result"] == "1 和 c"
+    assert _text(gated_llm.requests[2]["messages"][-1]) == "再加 c"
+
+
 async def test_an_edit_at_a_limit(client, planned_llm):
     """Paused before the first step, whose plan is made anew, and before the replan."""
     _, rid = await start_run(client, "q", loop="plan_execute", limits={"steps": 1})

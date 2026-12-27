@@ -173,9 +173,10 @@ class _Run:
         return (self.record.get("loop_history")
                 or [{"loop": self.record.get("loop"), "thread_id": self.thread_id}])
 
-    def first_loop(self, name: str) -> dict:
+    def first_loop(self, name: str, args: dict | None) -> dict:
         """The fields for the loop chosen for a run that had none yet."""
-        return {"loop": name, "loop_history": [{"loop": name, "thread_id": self.thread_id}]}
+        return {"loop": name, "graph_args": args,
+                "loop_history": [{"loop": name, "thread_id": self.thread_id}]}
 
     @property
     def edits(self) -> list[str]:
@@ -466,15 +467,15 @@ class RunManager:
 
     async def _add_edits(
         self, run: _Run, edits: list[str], unknown: list[str] | None = None,
-        spec: LoopSpec | None = None,
+        chosen: tuple[LoopSpec, dict | None] | None = None,
     ) -> dict:
         """The edits not in the run's thread yet go into it (_add_input). unknown are the
-        calls that may have run before a crash, if not as in the record; spec is the loop, if
-        not the record's."""
-        spec = spec or self._loop(run.loop)
+        calls that may have run before a crash, if not as in the record; chosen is the loop
+        and its graph_args, if not the record's."""
+        spec, args = chosen or (self._loop(run.loop), run.record.get("graph_args"))
         if unknown is None:
             unknown = run.record.get("perhaps_run") or []
-        graph = self._graph(run, spec, run.record.get("graph_args"))
+        graph = self._graph(run, spec, args)
         state = (await graph.aget_state(_config(run.thread_id))).values
         history = state.get("messages")
         if history:
@@ -581,11 +582,12 @@ class RunManager:
                 return False
         loops = [loop for loop in self._services.loops.describe() if loop["name"] in ROUTED]
         said = "\n\n".join([run.record["prompt"], *run.edits])
-        choice = await route(_MeteredLLM(self._services.llm, run.count), said, loops)
+        choice = await route(_MeteredLLM(self._services.llm, run.count), said, loops,
+                             current=run.record.get("loop"))
         async with self._lock(run.run_id):
             fields, cp = {}, None
             if run.record.get("loop") is None:
-                fields = run.first_loop(choice["loop"])
+                fields = run.first_loop(choice["loop"], None)
             elif choice["loop"] != run.loop:
                 fields, cp = await self._other_loop(run, self._loop(choice["loop"]), run.edits)
                 fields["edits_applied"] = len(run.edits)
@@ -840,10 +842,11 @@ class RunManager:
             if routed:
                 pass  # by the run's task, as it goes on
             elif run.record.get("loop") is None:
-                fields.update(run.first_loop(spec.name))
+                args = self._graph_args(spec, None)
+                fields.update(run.first_loop(spec.name, args))
                 events.append(self._event(run, *self._selected(spec.name)))
                 if len(edits) > run.edits_applied:
-                    cp = await self._add_edits(run, edits, fields.get("perhaps_run"), spec)
+                    cp = await self._add_edits(run, edits, fields.get("perhaps_run"), (spec, args))
             elif spec.name != run.loop:
                 changed, cp = await self._other_loop(run, spec, edits)
                 fields.update(changed)

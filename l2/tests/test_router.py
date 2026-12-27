@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from pydantic import BaseModel
 
 from agentloop.llm.client import LLMError
 from agentloop.loop.react import build_react
@@ -249,6 +250,55 @@ async def test_the_user_may_choose_before_the_router_has(client, gated_llm, full
     assert await _selected(client, rid) == [{"loop": loop, "reason": "使用者指定"}]
 
 
+class _Defaults(BaseModel):
+    rounds: int = 3
+
+
+class _Required(BaseModel):
+    criteria: str
+    rounds: int = 3
+
+
+def _register_graph(client, model, seen):
+    def build(deps, args):
+        seen.append(args)
+        return build_react(deps)
+
+    client.services.loops.register("graph:x", "graph", build, args_model=model)
+
+
+@pytest.mark.parametrize("more", [{}, {"edit_prompt": "快"}])
+async def test_a_graph_chosen_before_the_router_has_gets_its_defaults(
+        client, gated_llm, full_semaphore, more):
+    seen = []
+    _register_graph(client, _Defaults, seen)
+    _, rid = await start_run(client, "q", loop=None)
+    await _post(client, rid, "stop")
+    client.services.runs._semaphore.release()
+    await _post(client, rid, "resume", loop="graph:x", **more)
+    gated_llm.release("done")
+    run = await wait_status(client, rid, "completed")
+    assert (run["loop"], run["graph_args"]) == ("graph:x", {"rounds": 3})
+    assert seen and all(args == _Defaults() for args in seen)
+    assert ("快" in _texts(gated_llm.requests[0])) == bool(more)
+
+
+@pytest.mark.parametrize("more", [{}, {"edit_prompt": "快"}])
+async def test_a_graph_that_needs_args_cannot_be_chosen_so(
+        client, gated_llm, full_semaphore, more):
+    _register_graph(client, _Required, [])
+    _, rid = await start_run(client, "q", loop=None)
+    await _post(client, rid, "stop")
+    before = (await client.get(f"/runs/{rid}")).json()["run"]
+    client.services.runs._semaphore.release()
+    reply = await client.post(f"/runs/{rid}/resume", json={"loop": "graph:x", **more})
+    assert reply.status_code == 422 and reply.json()["detail"][0]["loc"] == ["criteria"]
+    assert (await client.get(f"/runs/{rid}")).json()["run"] == before
+    await _post(client, rid, "resume")  # it can still go on
+    await gated_llm.wait_called(1)
+    assert _is_router(gated_llm.requests[0])
+
+
 async def test_an_outage_as_the_choice_is_stored(client, gated_llm, store):
     committer = client.services.runs.committer
     committer._retry_delays, committer._probe_seconds = (0.01,), 0.05
@@ -318,6 +368,26 @@ async def test_auto_to_another_loop_hands_over(client, gated_llm, restart):
     assert [h["loop"] for h in run["loop_history"]] == ["react", "plan_execute"]
     assert run["edits_applied"] == 1
     assert await _selected(client, rid) == [CHOSEN, PLAN["json"]]
+
+
+@pytest.mark.parametrize("failure", [{"stop_reason": "refusal"}, {"json": {"loop": "nonsense"}}])
+async def test_a_router_that_fails_keeps_the_loop_there_is(client, gated_llm, failure):
+    """A passing error does not drop a plan."""
+    _, rid = await start_run(client, "q", loop="plan_execute")
+    gated_llm.release_turn({"json": {"steps": ["a", "b"]}})
+    await gated_llm.wait_called(2)
+    await _post(client, rid, "stop")
+    gated_llm.release("1")
+    await wait_status(client, rid, "paused")
+    await _post(client, rid, "resume", loop="auto", edit_prompt="再來")
+    gated_llm.release_turn(failure)
+    await gated_llm.wait_called(4)
+    assert "done" in gated_llm.requests[3]["output_schema"]["properties"]
+    assert _texts(gated_llm.requests[3]).count("再來") == 1
+    run = (await client.get(f"/runs/{rid}")).json()["run"]
+    assert run["loop"] == "plan_execute" and len(run["loop_history"]) == 1
+    assert (await _selected(client, rid))[-1] == {
+        "loop": "plan_execute", "reason": "Router 失敗，維持 plan_execute"}
 
 
 async def test_auto_and_an_edit_during_the_routing(client, gated_llm):

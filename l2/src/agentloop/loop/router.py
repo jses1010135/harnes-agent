@@ -10,9 +10,14 @@ _SYSTEM = (
     "reason 用一句話說明選擇的理由。")
 
 
-async def route(llm: LLMClient, prompt: str, loops: list[dict]) -> dict:
+async def route(
+    llm: LLMClient, prompt: str, loops: list[dict], *, current: str | None = None
+) -> dict:
     """{loop, reason}, the loop one of loops ({name, description?}). Any failure of the LLM,
-    and any answer that will not do, gives the fallback."""
+    and any answer that will not do, gives current, the loop the run has already, or else the
+    fallback."""
+    failed = {"loop": FALLBACK, "reason": FALLBACK_REASON} if current is None else {
+        "loop": current, "reason": f"Router 失敗，維持 {current}"}
     schema = {
         "type": "object",
         "properties": {"loop": {"type": "string", "enum": [loop["name"] for loop in loops]},
@@ -27,8 +32,8 @@ async def route(llm: LLMClient, prompt: str, loops: list[dict]) -> dict:
             system=_SYSTEM, messages=[{"role": "user", "content": question}], tools=[],
             effort="low", output_schema=schema)
     except LLMError:
-        return {"loop": FALLBACK, "reason": FALLBACK_REASON}
+        return failed
     choice = response.get("json")
     if validate_tool_input(schema, choice) is not None:
-        return {"loop": FALLBACK, "reason": FALLBACK_REASON}
+        return failed
     return {"loop": choice["loop"], "reason": choice["reason"]}
