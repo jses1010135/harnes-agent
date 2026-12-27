@@ -671,3 +671,10 @@ def test_cli_list_and_call(l3_full_server, capsys):
 - `cd l3 && pytest -v` 全部通過。
 - 手動冒煙測試：依序啟動 `python -m ctxstore`、`python -m agentknow.worker`、`python -m agentknow.server`，接著 `python -m agentknow.cli call code_add_repo name=demo path=<repo>`，等 worker 做完之後執行 `python -m agentknow.cli call search query=<函式名稱>`，第一筆命中應該就是該函式。
 - 不在本計畫：MySQL、Mongo、ES、Neo4j adapter；Python 以外的語言；LLM 摘要；記憶自動整併；REST adapter。這些各自另開計畫。
+
+## L4 實作後的修正（2026-12-27，L4 最終審查發現）
+
+- **index_file 的 batch 不可超過 500 個 op**（L4 `batch_max_ops`）。符號很多的檔案要分批：每批最多 400 個 op；`update_file_status` 放在最後一批，前面的批次失敗時不更新狀態，下次重新索引。
+- **handle_index_repo 先呼叫 `detect_changes` 再註冊檔案**：註冊會存下目前的 mtime／size／hash，之後新檔就不會出現在 `added`。順序改為：`detect_changes(current_paths)` → 對 `added`／`modified` 註冊並排 `index_file` → 對 `deleted` 刪除。另外 `list_files(status="pending")` 的檔案也要排 `index_file`，補上前次中斷的情形。
+- **長時間工作會被當成失聯**：L4 超過 `requeue_stale_seconds`（600 秒）未完成的工作會被排回佇列，第三次後標成失敗。L3 的 handler 必須在 600 秒內結束；`index_repo` 只負責列檔與排 `index_file`，不在同一個 job 裡逐檔索引。
+- worker 呼叫 `complete_job`／`fail_job` 時帶 `worker_id`（已改在 Task 10）。
