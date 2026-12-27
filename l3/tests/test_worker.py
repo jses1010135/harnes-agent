@@ -1,0 +1,396 @@
+"""The worker's loop and its entry point."""
+
+import asyncio
+import json
+import logging
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+import pytest
+import yaml
+
+from agentknow import worker
+from agentknow.worker import HANDLERS, run_worker
+from ctxstore_client import (
+    StorageInternalError,
+    StorageTimeoutError,
+    StorageUnavailableError,
+)
+
+TIMEOUT = 20
+
+
+async def wait_for(read, done, timeout=TIMEOUT):
+    """read() until done(its result); L4 being away counts as not yet."""
+    async with asyncio.timeout(timeout):
+        while True:
+            try:
+                value = read()
+                if asyncio.iscoroutine(value):
+                    value = await value
+                if done(value):
+                    return value
+            except StorageUnavailableError:
+                pass
+            await asyncio.sleep(0.02)
+
+
+@pytest.fixture
+async def start(ctx):
+    """start(**options) runs a worker on ctx; all are stopped, and must end, afterwards."""
+    running = []
+
+    def start(**options):
+        stop = asyncio.Event()
+        options = {"idle_sleep": 0.02, "retry_sleep": 0.05, **options}
+        task = asyncio.create_task(run_worker(lambda: ctx, worker_id="w", stop=stop, **options))
+        running.append((stop, task))
+        return stop, task
+
+    yield start
+    for stop, task in running:
+        stop.set()
+        async with asyncio.timeout(TIMEOUT):
+            await task
+
+
+def handler(monkeypatch, work, kind="index_doc"):
+    """Make work(ctx, payload) the handler of kind."""
+    monkeypatch.setitem(HANDLERS, kind, work)
+
+
+async def enqueue(ctx, kind="index_doc", payload=None):
+    await ctx.storage.enqueue_job("docs", kind, payload or {"file_id": "f"})
+
+
+async def stats(ctx):
+    return await ctx.storage.job_stats("docs")
+
+
+def spy(monkeypatch, storage, name):
+    """The (args, kwargs) of every call of storage.name, which still happens."""
+    calls = []
+    real = getattr(storage, name)
+
+    async def recorded(*args, **kwargs):
+        calls.append((args, kwargs))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(storage, name, recorded)
+    return calls
+
+
+async def test_job_is_completed_with_the_worker_id(ctx, start, monkeypatch):
+    seen = []
+
+    async def work(job_ctx, payload):
+        seen.append(payload)
+
+    handler(monkeypatch, work)
+    completed = spy(monkeypatch, ctx.storage, "complete_job")
+    await enqueue(ctx)
+    start()
+    await wait_for(lambda: stats(ctx), lambda s: s["done"] == 1)
+    assert seen == [{"file_id": "f"}]
+    assert completed[0][1] == {"worker_id": "w"}
+
+
+async def test_failed_job_is_retried_then_failed(ctx, start, monkeypatch):
+    calls = []
+
+    async def work(job_ctx, payload):
+        calls.append(time.monotonic())
+        raise RuntimeError("x")
+
+    handler(monkeypatch, work)
+    failed = spy(monkeypatch, ctx.storage, "fail_job")
+    await enqueue(ctx)
+    start()
+    # L4's own backoff: 2 s, then 4 s.
+    await wait_for(lambda: stats(ctx), lambda s: s["failed"] == 1)
+    assert len(calls) == 3 and calls[2] - calls[0] >= 4
+    assert failed[0][0][1] == "RuntimeError: x" and failed[0][1] == {"worker_id": "w"}
+
+
+async def test_error_text_that_cannot_be_sent_is_still_reported(ctx, start, monkeypatch):
+    async def work(job_ctx, payload):
+        raise ValueError("bad name \udcff " + "a" * 100_000)
+
+    handler(monkeypatch, work)
+    failed = spy(monkeypatch, ctx.storage, "fail_job")
+    await enqueue(ctx)
+    start()
+    await wait_for(lambda: failed, bool)
+    text = failed[0][0][1]
+    assert text.startswith("ValueError: bad name \\udcff aaa") and len(text) <= 2000
+    await wait_for(lambda: stats(ctx), lambda s: s["running"] == 0 and s["queued"] == 1)
+
+
+async def test_slow_handler_is_cancelled_and_failed(ctx, start, monkeypatch):
+    cancelled = []
+
+    async def work(job_ctx, payload):
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    handler(monkeypatch, work)
+    failed = spy(monkeypatch, ctx.storage, "fail_job")
+    await enqueue(ctx)
+    start(job_timeout=0.1)
+    await wait_for(lambda: failed, bool)
+    assert cancelled and failed[0][0][1] == "TimeoutError: the job did not finish within 0.1 s"
+
+
+def test_job_timeout_is_below_the_lease():
+    assert 300 < worker.JOB_TIMEOUT < 600  # introspection alone may take 300 s
+
+
+async def test_stop_lets_the_current_job_finish(ctx, start, monkeypatch):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def work(job_ctx, payload):
+        started.set()
+        await release.wait()
+
+    handler(monkeypatch, work)
+    await enqueue(ctx, payload={"file_id": "a"})
+    await enqueue(ctx, payload={"file_id": "b"})
+    stop, task = start()
+    async with asyncio.timeout(TIMEOUT):
+        await started.wait()
+        stop.set()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        release.set()
+        await task
+    s = await stats(ctx)
+    assert s["done"] == 1 and s["queued"] == 1  # the second was not taken
+
+
+async def test_stop_wakes_a_sleeping_worker(start):
+    stop, task = start(idle_sleep=60)
+    await asyncio.sleep(0.1)
+    stop.set()
+    async with asyncio.timeout(2):
+        await task
+
+
+@pytest.mark.parametrize("error", [
+    StorageUnavailableError("x"), StorageTimeoutError("x"),
+    StorageInternalError("x"), RuntimeError("S3CRET"),
+])
+async def test_claim_failure_does_not_stop_the_worker(ctx, start, monkeypatch, caplog, error):
+    real, failures = ctx.storage.claim_job, []
+
+    async def claim(*args, **kwargs):
+        if len(failures) < 2:
+            failures.append(time.monotonic())
+            raise error
+        return await real(*args, **kwargs)
+
+    async def work(job_ctx, payload):
+        pass
+
+    handler(monkeypatch, work)
+    monkeypatch.setattr(ctx.storage, "claim_job", claim)
+    await enqueue(ctx)
+    with caplog.at_level(logging.INFO, "agentknow"):
+        start(retry_sleep=0.2)
+        await wait_for(lambda: stats(ctx), lambda s: s["done"] == 1)
+    assert failures[1] - failures[0] >= 0.19
+    assert type(error).__name__ in caplog.text and "S3CRET" not in caplog.text
+
+
+@pytest.mark.parametrize("name, fails", [("complete_job", False), ("fail_job", True)])
+@pytest.mark.parametrize("error", [StorageUnavailableError("x"), StorageTimeoutError("x")])
+async def test_report_is_sent_again(ctx, start, monkeypatch, name, fails, error):
+    real, attempts = getattr(ctx.storage, name), []
+
+    async def report(*args, **kwargs):
+        attempts.append(args)
+        if len(attempts) < 3:
+            raise error
+        return await real(*args, **kwargs)
+
+    async def work(job_ctx, payload):
+        if fails:
+            raise RuntimeError("x")
+
+    handler(monkeypatch, work)
+    monkeypatch.setattr(ctx.storage, name, report)
+    await enqueue(ctx)
+    start()
+    await wait_for(lambda: stats(ctx), lambda s: not s["running"] and len(attempts) == 3)
+    s = await stats(ctx)
+    assert s["queued" if fails else "done"] == 1
+
+
+async def test_stop_gives_up_a_report_that_cannot_be_sent(ctx, start, monkeypatch):
+    attempts = []
+
+    async def report(*args, **kwargs):
+        attempts.append(args)
+        raise StorageUnavailableError("x")
+
+    async def work(job_ctx, payload):
+        pass
+
+    handler(monkeypatch, work)
+    monkeypatch.setattr(ctx.storage, "complete_job", report)
+    await enqueue(ctx)
+    stop, task = start(retry_sleep=60)
+    await wait_for(lambda: attempts, bool)
+    stop.set()
+    async with asyncio.timeout(2):
+        await task
+    assert len(attempts) == 2
+
+
+async def test_refused_report_is_dropped(ctx, start, monkeypatch):
+    async def work(job_ctx, payload):
+        pass
+
+    async def report(*args, **kwargs):
+        raise StorageInternalError("x")
+
+    handler(monkeypatch, work)
+    monkeypatch.setattr(ctx.storage, "complete_job", report)
+    await enqueue(ctx, payload={"file_id": "a"})
+    await enqueue(ctx, payload={"file_id": "b"})
+    start()
+    await wait_for(lambda: stats(ctx), lambda s: s["queued"] == 0 and s["running"] == 2)
+
+
+async def test_worker_survives_l4_restart(l4, ctx, start):
+    stop, task = start(retry_sleep=0.1)
+    await asyncio.sleep(0.1)
+    # Off the loop: L4 waits for a request in flight, which only the loop can finish.
+    await asyncio.to_thread(l4.stop)
+    await asyncio.sleep(0.3)
+    assert not task.done()
+    l4.start()
+    await ctx.storage.enqueue_job("docs", "index_docs", {"collection": "none"})
+    await wait_for(lambda: stats(ctx), lambda s: s["done"] == 1, timeout=5)
+
+
+async def test_run_jobs_raises_what_a_handler_raised(ctx, run_jobs, monkeypatch):
+    async def work(job_ctx, payload):
+        raise KeyError("boom")
+
+    handler(monkeypatch, work)
+    await enqueue(ctx)
+    with pytest.raises(KeyError, match="boom"):
+        await run_jobs(ctx)
+    assert HANDLERS["index_doc"] is work
+
+
+# --- python -m agentknow.worker ---
+
+SLOW_WORKER = """
+import asyncio, pathlib, sys
+from agentknow import worker
+
+async def slow(ctx, payload):
+    pathlib.Path(payload["marker"]).write_text("started")
+    await asyncio.sleep(60)
+
+worker.HANDLERS["index_doc"] = slow
+raise SystemExit(worker.main(sys.argv[1:]))
+"""
+
+
+def write_config(tmp_path, url, dim=4, **more):
+    path = tmp_path / "server.yaml"
+    path.write_text(yaml.safe_dump(
+        {"storage_url": url, "embedding": {"provider": "hash", "dim": dim}, **more}))
+    return path
+
+
+@pytest.fixture
+def process():
+    """process(*args, **env) starts python with args; whatever still runs is killed."""
+    started = []
+
+    def process(*args, **env):
+        child = subprocess.Popen(
+            [sys.executable, *map(str, args)], stderr=subprocess.PIPE, text=True,
+            env={**os.environ, **env})
+        started.append(child)
+        return child
+
+    yield process
+    for child in started:
+        if child.poll() is None:
+            child.kill()
+        child.communicate()
+
+
+def read_until(child, text):
+    """The lines of stderr up to the one holding text."""
+    lines = []
+    while line := child.stderr.readline():
+        lines.append(line)
+        if text in line:
+            return "".join(lines)
+    raise AssertionError(f"the worker ended without {text!r}:\n{''.join(lines)}")
+
+
+def test_main_refuses_another_version(l4, tmp_path, caplog):
+    assert worker.main(["--config", str(write_config(tmp_path, l4.url, dim=999))]) == 2
+    assert "StorageVersionError" in caplog.text
+
+
+def test_main_with_a_bad_config(tmp_path, capsys):
+    path = tmp_path / "server.yaml"
+    path.write_text("dsn: postgresql://u:S3CRET@h/db\n")
+    assert worker.main(["--config", str(path)]) == 1
+    error = capsys.readouterr().err
+    assert "dsn" in error and "S3CRET" not in error
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+async def test_main_runs_jobs_until_signalled(l4, ctx, tmp_path, process, signum):
+    database = tmp_path / "erp.db"
+    conn = sqlite3.connect(database)
+    conn.execute("create table orders(id integer)")
+    conn.close()
+    config = write_config(
+        tmp_path, l4.url, databases=[{"name": "erp", "type": "sqlite", "dsn_env": "L3_W_ERP"}])
+    await ctx.storage.enqueue_job("db", "introspect_db", {"source": "erp"})
+    child = process("-m", "agentknow.worker", "--config", config, L3_W_ERP=str(database))
+    log = await asyncio.to_thread(read_until, child, "done")
+    assert "introspect_db" in log and "HTTP Request" not in log
+    # The line is logged just before the report is sent.
+    await wait_for(lambda: ctx.storage.job_stats("db"), lambda s: s["done"] == 1)
+    child.send_signal(signum)
+    assert await asyncio.to_thread(child.wait, TIMEOUT) == 0
+
+
+async def test_main_waits_for_l4(tmp_path, process):
+    config = write_config(tmp_path, "http://127.0.0.1:1/v1")
+    child = process("-m", "agentknow.worker", "--config", config)
+    await asyncio.to_thread(read_until, child, "claim")
+    assert child.poll() is None
+    child.send_signal(signal.SIGTERM)
+    assert await asyncio.to_thread(child.wait, TIMEOUT) == 0
+
+
+async def test_second_signal_exits_at_once(l4, ctx, tmp_path, process):
+    marker = tmp_path / "marker"
+    script = tmp_path / "slow_worker.py"
+    script.write_text(SLOW_WORKER)
+    await enqueue(ctx, payload={"marker": str(marker)})
+    child = process(script, "--config", write_config(tmp_path, l4.url))
+    await wait_for(marker.exists, bool)
+    child.send_signal(signal.SIGTERM)
+    await asyncio.to_thread(read_until, child, "stopping")
+    assert child.poll() is None  # the job goes on
+    child.send_signal(signal.SIGTERM)
+    assert await asyncio.to_thread(child.wait, TIMEOUT) == 130

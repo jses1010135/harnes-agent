@@ -1,6 +1,7 @@
 """Fixtures: a real L4 Gateway on a thread, and what a tool call needs around it."""
 
 import asyncio
+import dataclasses
 import socket
 import threading
 import time
@@ -14,7 +15,7 @@ from agentknow.config import DocsConfig, ServerConfig
 from agentknow.core.embed import make_embedder
 from agentknow.modules.db.adapters import make_adapters
 from agentknow.tools import build_registry
-from agentknow.worker import HANDLERS
+from agentknow.worker import HANDLERS, run_worker
 from ctxstore.config import StorageConfig
 from ctxstore.executor import Executor
 from ctxstore.http import create_app
@@ -171,14 +172,55 @@ def l3_server(cfg):
         server.stop()
 
 
+class _JobsInTests:
+    """A storage client that sets stop once there is no job to claim, and leaves a failed
+    job running, for the test to judge."""
+
+    def __init__(self, storage, stop: asyncio.Event):
+        self._storage = storage
+        self._stop = stop
+
+    def __getattr__(self, name):
+        return getattr(self._storage, name)
+
+    async def claim_job(self, *args, **kwargs):
+        job = await self._storage.claim_job(*args, **kwargs)
+        if job is None:
+            self._stop.set()
+        return job
+
+    async def fail_job(self, *args, **kwargs):
+        pass
+
+
 @pytest.fixture
-def run_jobs():
-    """run_jobs(ctx) runs the queued jobs through HANDLERS until the queue is empty."""
+def run_jobs(monkeypatch):
+    """run_jobs(ctx) runs a worker until no job can be claimed. What a handler raises is
+    raised here, after the worker has stopped."""
 
     async def run(ctx) -> None:
-        while (job := await ctx.storage.claim_job("test")) is not None:
-            await HANDLERS[job["kind"]](ctx, job["payload"])
-            await ctx.storage.complete_job(job["id"])
+        stop = asyncio.Event()
+        raised = []
+
+        def watched(handler):
+            async def watch(job_ctx, payload):
+                try:
+                    await handler(job_ctx, payload)
+                except Exception as error:
+                    raised.append(error)
+                    stop.set()
+                    raise
+
+            return watch
+
+        drained = dataclasses.replace(ctx, storage=_JobsInTests(ctx.storage, stop))
+        with monkeypatch.context() as patch:
+            for kind, handler in list(HANDLERS.items()):
+                patch.setitem(HANDLERS, kind, watched(handler))
+            async with asyncio.timeout(60):
+                await run_worker(lambda: drained, worker_id="test", stop=stop)
+        if raised:
+            raise raised[0]
 
     return run
 
