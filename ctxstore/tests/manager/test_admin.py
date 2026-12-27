@@ -91,3 +91,50 @@ def test_backup_timeout_comes_from_the_config(tmp_path):
         assert client._manager.backup_timeout_seconds == 7
     finally:
         client.close()
+
+
+def _fail_mid_backup(monkeypatch):
+    """Backups from here on write something to the destination and then fail."""
+    connect = sqlite3.connect
+
+    class Failing(sqlite3.Connection):
+        def backup(self, target, **options):
+            target.execute("CREATE TABLE IF NOT EXISTS partial(x)")
+            raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda path, **options: connect(path, factory=Failing, **options))
+
+
+def test_failed_backup_leaves_no_new_file(store, monkeypatch):           # Y1
+    _fail_mid_backup(monkeypatch)
+    dest = store.root / "backups" / "new.db"
+    with pytest.raises(Exception, match="disk I/O error"):
+        store.backup(str(dest))
+    assert not dest.exists()
+
+
+def test_failed_backup_keeps_an_existing_destination(store, monkeypatch):  # Y1
+    dest = store.root / "backups" / "old.db"
+    store.backup(str(dest))
+    _fail_mid_backup(monkeypatch)
+    with pytest.raises(Exception, match="disk I/O error"):
+        store.backup(str(dest))
+    assert dest.exists()
+
+
+@manager_only
+def test_backup_copies_in_one_step_and_a_finished_copy_is_not_late(store, monkeypatch):  # R19
+    connect = sqlite3.connect
+    asked = []
+
+    class Recording(sqlite3.Connection):
+        def backup(self, target, *, pages=-1, **options):
+            asked.append(pages)
+            super().backup(target, pages=pages, **options)
+
+    monkeypatch.setattr(sqlite3, "connect",
+                        lambda path, **options: connect(path, factory=Recording, **options))
+    store.backup_timeout_seconds = -1          # the deadline has passed when the step ends
+    store.backup(str(store.root / "backups" / "b.db"))
+    assert asked == [-1]

@@ -41,6 +41,7 @@ CASES = [
     (coded(sqlite3.OperationalError, sqlite3.SQLITE_LOCKED), StorageBusyError),
     (coded(sqlite3.OperationalError, sqlite3.SQLITE_INTERRUPT), StorageTimeoutError),
     (coded(sqlite3.OperationalError, sqlite3.SQLITE_ERROR, "no such table: t"), StorageInternalError),
+    (sqlite3.DataError("string or blob too big"), StorageInvalidArgument),
     (RuntimeError("oops"), StorageInternalError),
     (KeyError("k"), StorageInternalError),
 ]

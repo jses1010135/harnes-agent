@@ -10,7 +10,7 @@ from ctxstore.errors import StorageBusyError
 from ctxstore.registry import method
 
 API_VERSION = "1.0"
-_BACKUP_PAGES = 256
+_SQLITE_DONE = 101  # the sqlite3 module has no constant for it
 
 
 class AdminMixin:
@@ -36,9 +36,10 @@ class AdminMixin:
     def backup(self, dest_path: str) -> None:
         """Copy the live database to a file under <root>/backups.
 
-        It reads through a connection of its own, 256 pages at a time, so writers keep going
-        between steps; a destination that stays locked, or a copy that keeps restarting under
-        writes, ends in STORAGE_BUSY after backup_timeout_seconds.
+        It reads through a connection of its own, in one step (WAL lets writers go on; a paged
+        copy would restart after every commit). A destination that stays locked ends in
+        STORAGE_BUSY after backup_timeout_seconds. A file this call created is removed if the
+        backup fails.
         """
         backups = (self.root / "backups").resolve()
         dest = Path(dest_path).resolve()
@@ -52,16 +53,23 @@ class AdminMixin:
         deadline = time.monotonic() + timeout
 
         def progress(status: int, remaining: int, total: int) -> None:
-            if time.monotonic() > deadline:
+            # Also called after the last step: a finished copy is never too late.
+            if status != _SQLITE_DONE and time.monotonic() > deadline:
                 raise StorageBusyError(f"backup did not finish within {timeout} s: {dest}")
 
+        existed = dest.exists()
         try:
-            # timeout=0: a locked destination makes each step return at once, so the
-            # deadline is checked between retries instead of waiting in SQLite.
-            with closing(sqlite3.connect(self._db_path, timeout=0)) as source, \
-                    closing(sqlite3.connect(dest, timeout=0)) as target:
-                source.backup(target, pages=_BACKUP_PAGES, progress=progress, sleep=0.05)
-        except sqlite3.DatabaseError as error:
-            if error.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
-                raise
-            raise ValueError(f"backup destination is not a database: {dest}") from None
+            try:
+                # timeout=0: a locked destination makes each step return at once, so the
+                # deadline is checked between retries instead of waiting in SQLite.
+                with closing(sqlite3.connect(self._db_path, timeout=0)) as source, \
+                        closing(sqlite3.connect(dest, timeout=0)) as target:
+                    source.backup(target, pages=-1, progress=progress, sleep=0.05)
+            except sqlite3.DatabaseError as error:
+                if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB:
+                    raise
+                raise ValueError(f"backup destination is not a database: {dest}") from None
+        except BaseException:
+            if not existed:
+                dest.unlink(missing_ok=True)
+            raise

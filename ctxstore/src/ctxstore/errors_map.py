@@ -43,6 +43,8 @@ def _map(error: BaseException) -> StorageError:
             str(error).startswith(("UNIQUE constraint failed", "PRIMARY KEY")))
         cls = StorageConflictError if unique else StorageInvalidArgument
         return cls(str(error))
+    if isinstance(error, sqlite3.DataError):  # e.g. a string or blob too big
+        return StorageInvalidArgument(str(error))
     if isinstance(error, sqlite3.OperationalError):
         code = _sqlite_code(error)
         primary = None if code is None else code & 0xFF

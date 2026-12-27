@@ -36,6 +36,43 @@ def _mapped(fn: Callable[[], Any]) -> Callable[[], Any]:
     return run
 
 
+class _ReadJob:
+    """One read on a reader thread, which a timed-out caller can interrupt."""
+
+    def __init__(self, manager: StorageManager, fn: Callable[[], Any]):
+        self._manager = manager
+        self._fn = fn
+        # Held while interrupting, so that the thread's next job is never interrupted.
+        self._lock = threading.Lock()
+        self._connections: tuple = ()
+
+    def run(self) -> Any:
+        connections = (self._manager._conn(), self._manager._query_only_conn())
+        with self._lock:
+            self._connections = connections
+        try:
+            return self._fn()
+        finally:
+            with self._lock:
+                self._connections = ()
+            # An interrupted COMMIT would leave this thread reading an old snapshot.
+            for conn in connections:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+
+    def interrupt(self) -> None:
+        with self._lock:
+            for conn in self._connections:
+                conn.interrupt()
+
+
+def _interrupt_until_done(job: _ReadJob, future: Future) -> None:
+    # interrupt() only stops statements running right now, and the job may be between two.
+    if not future.done():
+        job.interrupt()
+        asyncio.get_running_loop().call_later(0.05, _interrupt_until_done, job, future)
+
+
 class Executor:
     def __init__(
         self,
@@ -82,7 +119,11 @@ class Executor:
         self.manager.writer_queue_depth_source = self.queue_depth
 
     def stop(self) -> None:
-        """Run what is already queued, then end the threads; calls after this are refused."""
+        """Run what is already queued, then end the threads; calls after this are refused.
+
+        Blocks until then, running backups included: on an event loop, use
+        ``await asyncio.to_thread(executor.stop)``.
+        """
         with self._state_lock:
             if not self._running:
                 return
@@ -107,8 +148,9 @@ class Executor:
     async def call(self, name: str, args: dict) -> Any:
         """Run one method. The timeout counts time spent in the queue.
 
-        A call that times out while queued never runs; one that has started runs to its
-        commit or rollback whatever the caller does.
+        A call that times out while queued normally never runs. A write that has started runs
+        to its commit or rollback whatever the caller does; a read that has started is
+        interrupted, to free its thread.
         """
         spec = self.registry.get(name)
         if name == "backup":
@@ -118,8 +160,15 @@ class Executor:
             # Looked up now, not when the executor was built (R6).
             return self.registry.dispatch(self.manager, name, args)
 
-        submit = self._submit_read if spec.kind == "read" else self._submit_write
-        return await self._wait(submit(_mapped(run)))
+        if spec.kind != "read":
+            return await self._wait(self._submit_write(_mapped(run)), write=True)
+        job = _ReadJob(self.manager, run)
+        future = self._submit_read(_mapped(job.run))
+        try:
+            return await self._wait(future)
+        except StorageTimeoutError:
+            _interrupt_until_done(job, future)
+            raise
 
     async def batch(self, ops: list[dict], max_ops: int = 500) -> list[Any]:
         """Run write ops in order in one transaction on the writer thread.
@@ -138,7 +187,7 @@ class Executor:
                         raise to_storage_error(error, op_index=index) from error
             return results
 
-        return await self._wait(self._submit_write(_mapped(run)))
+        return await self._wait(self._submit_write(_mapped(run)), write=True)
 
     async def backup(self, dest_path: str) -> None:
         """Back up on a thread of its own: not a reader slot, and not the call timeout.
@@ -188,13 +237,16 @@ class Executor:
                     f"write queue is full ({self._queue.maxsize} waiting)") from None
         return future
 
-    async def _wait(self, future: Future) -> Any:
+    async def _wait(self, future: Future, *, write: bool = False) -> Any:
         try:
             # On timeout, wait_for cancels the wrapper, which cancels the future if it has
             # not started.
             return await asyncio.wait_for(asyncio.wrap_future(future), self._timeout)
         except TimeoutError:
-            raise StorageTimeoutError(f"no result within {self._timeout} s") from None
+            message = f"no result within {self._timeout} s"
+            if write:
+                message += "; the write may still complete"
+            raise StorageTimeoutError(message) from None
 
     def _write_loop(self) -> None:
         while True:

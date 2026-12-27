@@ -369,3 +369,60 @@ async def test_backup_has_its_own_thread_and_no_call_timeout(make_executor, mana
     release.set()
     assert await task is None
     assert threads == ["ctxstore-backup"]
+
+
+# --- timeouts (Y2, Y5) ---
+
+async def test_write_timeout_says_the_write_may_still_complete(slow_executor_timeout_01):
+    with pytest.raises(StorageTimeoutError, match="the write may still complete"):
+        await slow_executor_timeout_01.call("save_json", {"name": "x", "data": {}})
+
+
+async def test_batch_timeout_says_the_write_may_still_complete(slow_executor_timeout_01, gate):
+    ex = slow_executor_timeout_01
+    first = asyncio.create_task(ex.call("save_json", {"name": "a", "data": {}}))
+    await entered(gate.entered)
+    with pytest.raises(StorageTimeoutError, match="the write may still complete"):
+        await ex.batch([msg("a")])
+    with pytest.raises(StorageTimeoutError):
+        await first
+
+
+# Counts for a very long time unless it is interrupted.
+SLOW_SQL = ("SELECT count(*) FROM (WITH RECURSIVE c(x) AS "
+            "(SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT x FROM c)")
+
+
+async def pool_is_free(ex):
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            return await ex.call("get_messages", {"session_id": "s"})
+        except StorageTimeoutError:
+            assert time.monotonic() < deadline, "the reader thread is still busy"
+
+
+async def test_read_timeout_interrupts_the_query(make_executor):
+    ex = make_executor(pool_size=1, timeout=0.2)
+    with pytest.raises(StorageTimeoutError) as caught:
+        await ex.call("execute_query", {"sql": SLOW_SQL})
+    assert "write" not in caught.value.message
+    assert await pool_is_free(ex) == []
+
+
+async def test_read_timeout_reaches_a_query_that_starts_later(make_executor, manager, monkeypatch):
+    """The timeout fires between statements, where one interrupt() would be lost."""
+    ex = make_executor(pool_size=1, timeout=0.1)
+
+    def job_stats(module=None):
+        with manager._read() as conn:
+            time.sleep(0.2)
+            conn.execute(SLOW_SQL).fetchone()
+
+    monkeypatch.setattr(manager, "job_stats", job_stats)
+    with pytest.raises(StorageTimeoutError):
+        await ex.call("job_stats", {})
+    assert await pool_is_free(ex) == []
+    # The interrupted thread's connection is not left inside the old transaction.
+    await ex.call("save_message", {"session_id": "s", "role": "user", "content": "a"})
+    assert len(await ex.call("get_messages", {"session_id": "s"})) == 1

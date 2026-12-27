@@ -89,7 +89,11 @@ def encode(obj, vectors: Iterable[VectorPath] = ()):
 
 
 def decode(obj):
-    """The reverse of encode for bytes and vectors; a vector comes back as a list."""
+    """The reverse of encode for bytes and vectors; a vector comes back as a list.
+
+    Unlike encode, it does not look at positions: any object that is exactly {"$f32": str}
+    or {"$b64": str} decodes as data, wherever it appears.
+    """
     if isinstance(obj, list):
         return [decode(value) for value in obj]
     if not isinstance(obj, dict):
