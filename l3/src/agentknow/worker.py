@@ -20,10 +20,8 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from pydantic import ValidationError
-
 from agentknow.app.pipeline import Ctx, CtxFactory
-from agentknow.config import ServerConfig, load_config
+from agentknow.config import ServerConfig, load_config, why_invalid
 from agentknow.core.embed import make_embedder
 from agentknow.modules.code.index import handle_index_file, handle_index_repo
 from agentknow.modules.db.adapters import make_adapters
@@ -225,14 +223,6 @@ async def _serve(config: ServerConfig) -> int:
             signal.signal(signum, handler)
 
 
-def _why(error: Exception) -> str:
-    """A config error without the values in it, which may be secrets put there by mistake."""
-    if not isinstance(error, ValidationError):
-        return f"{type(error).__name__}: {error}"
-    return "; ".join(f"{'.'.join(map(str, detail['loc']))}: {detail['msg']}"
-                     for detail in error.errors())
-
-
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -244,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load_config(args.config)
     except Exception as error:
-        print(f"agentknow.worker: invalid config {args.config}: {_why(error)}", file=sys.stderr)
+        print(f"agentknow.worker: invalid config {args.config}: {why_invalid(error)}", file=sys.stderr)
         return _EXIT_BAD_CONFIG
     return asyncio.run(_serve(config))
 

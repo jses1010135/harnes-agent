@@ -15,8 +15,10 @@ dependencies = [
     "pypdf",
     "psycopg[binary]",
     "httpx",
+    "httpx2",
     "pyyaml",
     "pydantic>=2",
+    "uvicorn",
 ]
 
 [project.optional-dependencies]

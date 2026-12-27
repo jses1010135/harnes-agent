@@ -2,7 +2,10 @@
 
 import asyncio
 import dataclasses
+import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 
@@ -171,6 +174,31 @@ def l3_server(cfg):
     yield start
     for server in servers:
         server.stop()
+
+
+@pytest.fixture
+def l3_full_server(l3_server, cfg):
+    """A server with every tool, as `python -m agentknow.server` has."""
+    return l3_server(build_registry(cfg))
+
+
+@pytest.fixture
+def process():
+    """process(*args, **env) starts python with args; whatever still runs is killed."""
+    started = []
+
+    def process(*args, **env):
+        child = subprocess.Popen(
+            [sys.executable, *map(str, args)], stderr=subprocess.PIPE, text=True,
+            env={**os.environ, **env})
+        started.append(child)
+        return child
+
+    yield process
+    for child in started:
+        if child.poll() is None:
+            child.kill()
+        child.communicate()
 
 
 class _JobsInTests:

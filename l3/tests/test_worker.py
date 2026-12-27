@@ -6,13 +6,9 @@ import logging
 import os
 import signal
 import sqlite3
-import subprocess
-import sys
-import threading
 import time
 
 import pytest
-import yaml
 
 from agentknow import worker
 from agentknow.config import DatabaseConfig
@@ -24,8 +20,7 @@ from ctxstore_client import (
     StorageUnavailableError,
     StorageVersionError,
 )
-
-TIMEOUT = 20
+from procs import TIMEOUT, read_until, write_config
 
 
 async def wait_for(read, done, timeout=TIMEOUT):
@@ -427,47 +422,6 @@ async def slow(ctx, payload):
 worker.HANDLERS["index_doc"] = slow
 raise SystemExit(worker.main(sys.argv[1:]))
 """
-
-
-def write_config(tmp_path, url, dim=4, **more):
-    path = tmp_path / "server.yaml"
-    path.write_text(yaml.safe_dump(
-        {"storage_url": url, "embedding": {"provider": "hash", "dim": dim}, **more}))
-    return path
-
-
-@pytest.fixture
-def process():
-    """process(*args, **env) starts python with args; whatever still runs is killed."""
-    started = []
-
-    def process(*args, **env):
-        child = subprocess.Popen(
-            [sys.executable, *map(str, args)], stderr=subprocess.PIPE, text=True,
-            env={**os.environ, **env})
-        started.append(child)
-        return child
-
-    yield process
-    for child in started:
-        if child.poll() is None:
-            child.kill()
-        child.communicate()
-
-
-def read_until(child, text):
-    """The lines of stderr up to the one holding text."""
-    lines = []
-    silent = threading.Timer(TIMEOUT, child.kill)  # ends a readline that would never return
-    silent.start()
-    try:
-        while line := child.stderr.readline():
-            lines.append(line)
-            if text in line:
-                return "".join(lines)
-    finally:
-        silent.cancel()
-    raise AssertionError(f"the worker ended without {text!r}:\n{''.join(lines)}")
 
 
 def test_main_refuses_another_version(l4, tmp_path, caplog):

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 _DATABASE_TYPES = ("sqlite", "postgres")
@@ -106,3 +106,12 @@ def load_config(path: Path) -> ServerConfig:
         source.path = base / source.path
     config.allowed_roots = [base / root for root in config.allowed_roots]
     return config
+
+
+def why_invalid(error: Exception) -> str:
+    """Why load_config failed, without the values in the file, which may be secrets put
+    there by mistake."""
+    if not isinstance(error, ValidationError):
+        return f"{type(error).__name__}: {error}"
+    return "; ".join(f"{'.'.join(map(str, detail['loc']))}: {detail['msg']}"
+                     for detail in error.errors())
