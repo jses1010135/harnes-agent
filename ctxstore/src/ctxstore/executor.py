@@ -10,6 +10,7 @@ import concurrent.futures
 import logging
 import queue
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
@@ -34,6 +35,41 @@ def _mapped(fn: Callable[[], Any]) -> Callable[[], Any]:
             raise to_storage_error(error) from error
 
     return run
+
+
+class Timing:
+    """How long one call waited for a thread and ran on it, for the caller's log."""
+
+    def __init__(self):
+        self._submitted = self._started = self._finished = None
+
+    def wrap(self, fn: Callable[[], Any]) -> Callable[[], Any]:
+        """fn, timed from now."""
+        self._submitted = time.monotonic()
+
+        def run():
+            self._started = time.monotonic()
+            try:
+                return fn()
+            finally:
+                self._finished = time.monotonic()
+
+        return run
+
+    @property
+    def queued_ms(self) -> float:
+        return _ms(self._submitted, self._started)
+
+    @property
+    def run_ms(self) -> float:
+        return _ms(self._started, self._finished)
+
+
+def _ms(start: float | None, end: float | None) -> float:
+    """Milliseconds from start to end (now, if not ended); 0 if not started."""
+    if start is None:
+        return 0.0
+    return round(((time.monotonic() if end is None else end) - start) * 1000, 3)
 
 
 class _ReadJob:
@@ -145,7 +181,7 @@ class Executor:
 
     # --- calls ---
 
-    async def call(self, name: str, args: dict) -> Any:
+    async def call(self, name: str, args: dict, *, timing: Timing | None = None) -> Any:
         """Run one method. The timeout counts time spent in the queue.
 
         A call that times out while queued normally never runs. A write that has started runs
@@ -153,24 +189,27 @@ class Executor:
         interrupted, to free its thread.
         """
         spec = self.registry.get(name)
+        timing = timing or Timing()
         if name == "backup":
-            return await self.backup(**spec.validate(args))
+            return await self.backup(**spec.validate(args), timing=timing)
 
         def run():
             # Looked up now, not when the executor was built (R6).
             return self.registry.dispatch(self.manager, name, args)
 
         if spec.kind != "read":
-            return await self._wait(self._submit_write(_mapped(run)), write=True)
+            return await self._wait(self._submit_write(timing.wrap(_mapped(run))), write=True)
         job = _ReadJob(self.manager, run)
-        future = self._submit_read(_mapped(job.run))
+        future = self._submit_read(timing.wrap(_mapped(job.run)))
         try:
             return await self._wait(future)
         except StorageTimeoutError:
             _interrupt_until_done(job, future)
             raise
 
-    async def batch(self, ops: list[dict], max_ops: int = 500) -> list[Any]:
+    async def batch(
+        self, ops: list[dict], max_ops: int = 500, *, timing: Timing | None = None
+    ) -> list[Any]:
         """Run write ops in order in one transaction on the writer thread.
 
         If op i fails, everything is rolled back and its error is raised with op_index=i.
@@ -187,9 +226,10 @@ class Executor:
                         raise to_storage_error(error, op_index=index) from error
             return results
 
-        return await self._wait(self._submit_write(_mapped(run)), write=True)
+        timing = timing or Timing()
+        return await self._wait(self._submit_write(timing.wrap(_mapped(run))), write=True)
 
-    async def backup(self, dest_path: str) -> None:
+    async def backup(self, dest_path: str, *, timing: Timing | None = None) -> None:
         """Back up on a thread of its own: not a reader slot, and not the call timeout.
 
         The manager's backup_timeout_seconds bounds it instead (R17).
@@ -197,6 +237,7 @@ class Executor:
         self.registry.get("backup").validate({"dest_path": dest_path})
         future: Future = Future()
         run = _mapped(lambda: self.registry.dispatch(self.manager, "backup", {"dest_path": dest_path}))
+        run = (timing or Timing()).wrap(run)
 
         def thread_main():
             try:
