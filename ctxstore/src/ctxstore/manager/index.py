@@ -27,10 +27,16 @@ class IndexMixin:
     @method("idempotent")
     def upsert_item(self, item: dict) -> None:
         """Insert or wholly replace an item; optional keys that are absent become empty."""
+        if not isinstance(item, dict):
+            raise ValueError(f"item must be an object, not {type(item).__name__}")
         missing = [key for key in _REQUIRED if not item.get(key)]
         unknown = [key for key in item if key not in _COLUMNS]
         if missing or unknown:
             raise ValueError(f"invalid item: missing {missing}, unknown {unknown}")
+        if not isinstance(item["uri"], str):
+            raise ValueError("uri must be a string")
+        if item.get("metadata") is not None and not isinstance(item["metadata"], dict):
+            raise ValueError("metadata must be an object")
         values = {key: item.get(key) for key in _COLUMNS}
         if values["span"] is not None:
             values["span"] = json.dumps(values["span"], ensure_ascii=False, allow_nan=False)

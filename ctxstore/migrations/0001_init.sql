@@ -118,6 +118,7 @@ CREATE TABLE jobs(
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE UNIQUE INDEX jobs_dedupe ON jobs(dedupe_key) WHERE status IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, priority, id);
 
 CREATE TABLE checkpoints(
     thread_id            TEXT NOT NULL,

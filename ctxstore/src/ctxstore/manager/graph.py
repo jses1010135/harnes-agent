@@ -15,20 +15,33 @@ _TOUCHES = {
 }
 
 
+def _edge_rows(edges: list[dict]) -> list[tuple]:
+    if not isinstance(edges, list):
+        raise ValueError(f"edges must be a list, not {type(edges).__name__}")
+    return [_edge_row(edge) for edge in edges]
+
+
 def _edge_row(edge: dict) -> tuple:
+    if not isinstance(edge, dict):
+        raise ValueError(f"each edge must be an object, not {type(edge).__name__}")
     missing = [key for key in _REQUIRED if not edge.get(key)]
     unknown = [key for key in edge if key not in (*_REQUIRED, "metadata")]
     if missing or unknown:
         raise ValueError(f"invalid edge: missing {missing}, unknown {unknown}")
-    metadata = json.dumps(edge.get("metadata") or {}, ensure_ascii=False, allow_nan=False)
-    return (*(edge[key] for key in _REQUIRED), metadata)
+    if not all(isinstance(edge[key], str) for key in _REQUIRED):
+        raise ValueError(f"invalid edge: {', '.join(_REQUIRED)} must be strings")
+    metadata = edge.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError("edge metadata must be an object")
+    text = json.dumps(metadata or {}, ensure_ascii=False, allow_nan=False)
+    return (*(edge[key] for key in _REQUIRED), text)
 
 
 class GraphMixin:
     @method("idempotent")
     def add_edges(self, edges: list[dict]) -> None:
         """Insert edges; one that already exists gets the new metadata."""
-        rows = [_edge_row(edge) for edge in edges]
+        rows = _edge_rows(edges)
         with self._write() as conn:
             conn.executemany(
                 "INSERT INTO edges(src_uri, dst_uri, rel, metadata) VALUES (?, ?, ?, ?)"
@@ -39,8 +52,8 @@ class GraphMixin:
     @method("idempotent")
     def replace_edges_from(self, src_uri_prefix: str, edges: list[dict]) -> None:
         """Delete every edge starting under the prefix, then add the given ones."""
-        if not src_uri_prefix:
-            raise ValueError("src_uri_prefix must not be empty")
+        if not isinstance(src_uri_prefix, str) or not src_uri_prefix:
+            raise ValueError("src_uri_prefix must be a non-empty string")
         with self._write() as conn:
             # Literal prefix match (plan D11).
             conn.execute(

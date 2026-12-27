@@ -70,3 +70,41 @@ def test_replace_edges_from_rolls_back(store):
     with pytest.raises(ValueError):
         store.replace_edges_from("f#", [{"src_uri": "f#2"}])
     assert _pairs(store.get_neighbors("f#1")) == [("f#1", "x")]
+
+
+@pytest.mark.parametrize("edges", [
+    None,
+    "ab",
+    ["ab"],
+    [None],
+    [{"src_uri": 1, "dst_uri": "b", "rel": "r"}],
+    [{"src_uri": "a", "dst_uri": b"b", "rel": "r"}],
+    [{"src_uri": "a", "dst_uri": "b", "rel": ["r"]}],
+    [{"src_uri": "a", "dst_uri": "b", "rel": "r", "metadata": [1]}],
+    [{"src_uri": "a", "dst_uri": "b", "rel": "r", "metadata": ""}],
+])
+def test_bad_edge_types_are_rejected(store, edges):
+    store.add_edges([_e("f#1", "x", "calls")])
+    with pytest.raises(ValueError):
+        store.add_edges(edges)
+    with pytest.raises(ValueError):
+        store.replace_edges_from("f#", edges)
+    assert _pairs(store.get_neighbors("x", direction="in")) == [("f#1", "x")]
+
+
+def test_replace_edges_from_rejects_non_string_prefix(store):
+    with pytest.raises(ValueError):
+        store.replace_edges_from(1, [])
+
+
+def test_neighbors_both_with_rel(store):
+    store.add_edges([_e("a", "b", "calls"), _e("c", "a", "calls"), _e("a", "d", "imports"),
+                     _e("e", "a", "imports")])
+    assert _pairs(store.get_neighbors("a", direction="both", rel="calls")) == [
+        ("a", "b"), ("c", "a")]
+
+
+def test_neighbors_in_depth_two(store):
+    store.add_edges([_e("a", "b", "calls"), _e("b", "c", "calls"), _e("z", "a", "calls"),
+                     _e("c", "d", "calls")])
+    assert _pairs(store.get_neighbors("c", direction="in", depth=2)) == [("b", "c"), ("a", "b")]

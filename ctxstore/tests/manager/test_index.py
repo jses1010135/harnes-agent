@@ -59,3 +59,18 @@ def test_delete_items_removes_contents_and_edges(store):
     assert [tuple(r) for r in store._conn().execute("select src_uri, dst_uri from edges")] == [("x", "y")]
     with pytest.raises(ValueError):
         store.delete_items("")
+
+
+@pytest.mark.parametrize("item", [
+    None,
+    "doc://a",
+    ["uri"],
+    {"uri": 1, "module": "docs", "kind": "file"},
+    {"uri": "doc://a", "module": "docs", "kind": "file", "metadata": [1]},
+    {"uri": "doc://a", "module": "docs", "kind": "file", "metadata": "x"},
+    {"uri": "doc://a", "module": "docs", "kind": "file", "metadata": []},
+])
+def test_upsert_item_rejects_bad_types(store, item):
+    with pytest.raises(ValueError):
+        store.upsert_item(item)
+    assert store.get_item("doc://a") is None
