@@ -83,6 +83,10 @@ async def _call(registry: ToolRegistry, ctx: Ctx, name: str, args: dict) -> dict
 
 
 def _validate(spec: ToolSpec, args: dict):
+    # pydantic would drop these silently, and a mistyped name would get the default.
+    unknown = args.keys() - {f.alias or name for name, f in spec.params.model_fields.items()}
+    if unknown:
+        raise ToolError("INVALID_ARGUMENT", f"unknown arguments: {', '.join(sorted(unknown))}")
     try:
         return spec.params.model_validate(args)
     except ValidationError as error:

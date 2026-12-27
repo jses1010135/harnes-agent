@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 PROFILES = frozenset({"agent", "state", "admin_only"})
 MODULES = frozenset({"code", "docs", "db", "memory", "state"})
 # Endpoint -> the profile whose tools it shows; None shows every tool.
-_ENDPOINTS = {"mcp": "agent", "state-mcp": "state", "admin-mcp": None}
+ENDPOINTS = {"mcp": "agent", "state-mcp": "state", "admin-mcp": None}
 
 
 @dataclass(frozen=True)
@@ -46,7 +46,7 @@ class ToolRegistry:
 
     def for_endpoint(self, endpoint: Literal["mcp", "state-mcp", "admin-mcp"]) -> list[ToolSpec]:
         """The endpoint's tools, in the order they were registered."""
-        if endpoint not in _ENDPOINTS:
+        if endpoint not in ENDPOINTS:
             raise ValueError(f"unknown endpoint: {endpoint}")
-        profile = _ENDPOINTS[endpoint]
+        profile = ENDPOINTS[endpoint]
         return [s for s in self._specs.values() if profile is None or profile in s.profiles]

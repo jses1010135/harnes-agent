@@ -1,5 +1,6 @@
 """Fixtures: a real L4 Gateway on a thread, and what a tool call needs around it."""
 
+import asyncio
 import socket
 import threading
 import time
@@ -7,6 +8,7 @@ import time
 import pytest
 import uvicorn
 
+from agentknow.adapters.mcp import build_app
 from agentknow.app.pipeline import Ctx, run_tool
 from agentknow.config import ServerConfig
 from agentknow.core.embed import make_embedder
@@ -115,3 +117,50 @@ def call(cfg, make_ctx):
         return await run_tool(registry, make_ctx, name, args)
 
     return call
+
+
+class L3Server:
+    """The MCP app for `registry`, served on a thread with a storage client of its own."""
+
+    def __init__(self, registry, config):
+        storage = AsyncStorageClient(config.storage_url, embedding_dim=config.embedding.dim)
+        ctx = Ctx(request_id="", storage=storage, config=config, embedder=make_embedder(config))
+        self._sock = _listen(0)
+        self.port = self._sock.getsockname()[1]
+        self._server = uvicorn.Server(uvicorn.Config(
+            build_app(registry, lambda: ctx), log_config=None, access_log=False,
+            lifespan="on", ws="none", timeout_graceful_shutdown=WAIT))
+
+        async def serve():
+            async with storage:
+                await self._server.serve(sockets=[self._sock])
+
+        self._thread = threading.Thread(target=asyncio.run, args=(serve(),), daemon=True)
+        self._thread.start()
+        deadline = time.monotonic() + WAIT
+        while not self._server.started:
+            assert self._thread.is_alive() and time.monotonic() < deadline, "L3 did not start"
+            time.sleep(0.01)
+
+    def url(self, endpoint: str) -> str:
+        return f"http://127.0.0.1:{self.port}/{endpoint}"
+
+    def stop(self) -> None:
+        self._server.should_exit = True
+        self._thread.join(WAIT)
+        assert not self._thread.is_alive()
+        self._sock.close()
+
+
+@pytest.fixture
+def l3_server(cfg):
+    """l3_server(registry) starts a server; all are stopped after the test."""
+    servers = []
+
+    def start(registry) -> L3Server:
+        servers.append(L3Server(registry, cfg))
+        return servers[-1]
+
+    yield start
+    for server in servers:
+        server.stop()

@@ -268,3 +268,9 @@ def test_for_endpoint():
     assert registry.get("nope") is None
     with pytest.raises(ValueError):
         registry.for_endpoint("other")
+
+
+async def test_unknown_argument_refused(registry_with_echo, make_ctx):
+    with pytest.raises(ToolError) as e:
+        await run_tool(registry_with_echo, make_ctx, "echo", {"n": 1, "m": 2})
+    assert (e.value.code, e.value.message) == ("INVALID_ARGUMENT", "unknown arguments: m")
