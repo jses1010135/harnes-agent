@@ -121,3 +121,44 @@ def test_chunk_without_embedding_is_fts_only(store):
     store.upsert_item({"uri": "doc://a", "module": "code", "kind": "file"})
     assert store.delete_items("doc://a") == 1
     assert store.search_fts("alpha") == []
+
+
+def _crowded(store):
+    """100 out-of-scope chunks that outrank the single in-scope one."""
+    _item(store, "doc://other/x", "apple", emb=[1, 0, 0, 0], n_chunks=100)
+    _item(store, "doc://scope/y", "apple banana cherry date elder fig grape", emb=[0, 1, 0, 0])
+
+
+def test_fts_prefix_finds_hit_behind_many_out_of_scope(store):          # FR2
+    _crowded(store)
+    hits = store.search_fts("apple", uri_prefix="doc://scope/", limit=10)
+    assert [h["item_uri"] for h in hits] == ["doc://scope/y"]
+    assert len(store.search_fts("apple", uri_prefix="doc://", limit=10)) == 10
+
+
+def test_vector_prefix_finds_hit_behind_many_out_of_scope(store):       # FR2
+    _crowded(store)
+    hits = store.search_vector([1, 0, 0, 0], uri_prefix="doc://scope/", limit=10)
+    assert [h["item_uri"] for h in hits] == ["doc://scope/y"]
+    assert len(store.search_vector([1, 0, 0, 0], uri_prefix="doc://", limit=10)) == 10
+
+
+def test_prefix_wildcards_are_literal(store):                           # FR2
+    _item(store, "doc://a_b/x", "apple", emb=[1, 0, 0, 0])
+    _item(store, "doc://aXb/y", "apple", emb=[1, 0, 0, 0])
+    for prefix in ("doc://a_b/", "doc://a%"):
+        assert {h["item_uri"] for h in store.search_fts("apple", uri_prefix=prefix)} == (
+            {"doc://a_b/x"} if prefix == "doc://a_b/" else set())
+        assert {h["item_uri"] for h in store.search_vector([1, 0, 0, 0], uri_prefix=prefix)} == (
+            {"doc://a_b/x"} if prefix == "doc://a_b/" else set())
+
+
+@manager_only
+def test_vector_prefix_widening_stops_at_ceiling(store, monkeypatch):    # FR2
+    from ctxstore.manager import search
+
+    _crowded(store)
+    monkeypatch.setattr(search, "_VEC_MAX_K", 50)
+    assert store.search_vector([1, 0, 0, 0], uri_prefix="doc://scope/", limit=10) == []
+    monkeypatch.setattr(search, "_VEC_MAX_K", 101)
+    assert len(store.search_vector([1, 0, 0, 0], uri_prefix="doc://scope/", limit=10)) == 1

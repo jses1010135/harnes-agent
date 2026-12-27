@@ -26,20 +26,20 @@ def delete_chunks(conn: sqlite3.Connection, where: str, params: tuple) -> None:
         conn.execute("DELETE FROM chunks WHERE id = ?", (row["id"],))
 
 
-def _hits(rows: list, uri_prefix: str | None, limit: int) -> list[dict]:
-    if uri_prefix is not None:
-        rows = [row for row in rows if row["item_uri"].startswith(uri_prefix)]
+def _hits(rows: list) -> list[dict]:
     return [
         {**dict(row), "span": json.loads(row["span"]) if row["span"] is not None else None}
-        for row in rows[:limit]
+        for row in rows
     ]
 
 
-def _fetch_count(uri_prefix: str | None, limit: int) -> int:
-    """How many rows to ask for, given that the prefix filter runs afterwards."""
+def _check_limit(limit: int) -> None:
     if limit < 1:
         raise ValueError("limit must be at least 1")
-    return limit if uri_prefix is None else limit * 4
+
+
+# Literal prefix test (no LIKE wildcards); the prefix is bound twice.
+_PREFIX_SQL = "substr(c.item_uri, 1, length(?)) = ?"
 
 
 class SearchMixin:
@@ -110,7 +110,8 @@ class SearchMixin:
         uri_prefix: str | None = None,
         limit: int = 50,
     ) -> list[dict]:
-        count = _fetch_count(uri_prefix, limit)
+        """BM25-ranked chunks matching query; uri_prefix is a literal prefix of item_uri."""
+        _check_limit(limit)
         match = fts_query(query, self._tokenizer)
         if match is None:
             return []
@@ -122,8 +123,11 @@ class SearchMixin:
         if module is not None:
             sql += " AND c.module = ?"
             params.append(module)
+        if uri_prefix is not None:
+            sql += f" AND {_PREFIX_SQL}"
+            params += [uri_prefix, uri_prefix]
         sql += " ORDER BY score DESC, c.id LIMIT ?"
-        return _hits(self._conn().execute(sql, (*params, count)).fetchall(), uri_prefix, limit)
+        return _hits(self._conn().execute(sql, (*params, limit)).fetchall())
 
     @method("read")
     def search_vector(
@@ -134,16 +138,38 @@ class SearchMixin:
         uri_prefix: str | None = None,
         limit: int = 50,
     ) -> list[dict]:
-        count = min(_fetch_count(uri_prefix, limit), _VEC_MAX_K)
+        """The chunks nearest to embedding; uri_prefix is a literal prefix of item_uri.
+
+        sqlite-vec cannot filter by uri, so with a prefix the k nearest neighbours are
+        fetched and filtered, and k grows (x4 per round, starting at 4 x limit) until
+        `limit` hits survive or the index has no more rows. k stops at _VEC_MAX_K (4096,
+        sqlite-vec's ceiling): an in-scope chunk farther away than the 4096 nearest is
+        not found. limit itself is also capped at 4096.
+        """
+        _check_limit(limit)
+        vector = self._pack_vector(embedding)
         knn = "SELECT rowid, distance FROM chunks_vec WHERE embedding MATCH ? AND k = ?"
-        params: list = [self._pack_vector(embedding), count]
         if module is not None:
             knn += " AND module = ?"
-            params.append(module)
-        rows = self._conn().execute(
-            f"WITH knn AS ({knn})"
+        # The LEFT JOIN keeps out-of-scope neighbours (chunk_id NULL), so fewer rows than k
+        # means the index is exhausted. MATERIALIZED stops SQLite pushing the outer ORDER BY
+        # into the vec0 query, which it refuses.
+        sql = (
+            f"WITH knn AS MATERIALIZED ({knn})"
             " SELECT c.id AS chunk_id, c.item_uri, -knn.distance AS score, c.text, c.span"
-            " FROM knn JOIN chunks c ON c.id = knn.rowid ORDER BY knn.distance, c.id",
-            params,
-        ).fetchall()
-        return _hits(rows, uri_prefix, limit)
+            " FROM knn LEFT JOIN chunks c ON c.id = knn.rowid"
+            + ("" if uri_prefix is None else f" AND {_PREFIX_SQL}")
+            + " ORDER BY knn.distance, knn.rowid"
+        )
+        k = min(limit if uri_prefix is None else limit * 4, _VEC_MAX_K)
+        while True:
+            params: list = [vector, k]
+            if module is not None:
+                params.append(module)
+            if uri_prefix is not None:
+                params += [uri_prefix, uri_prefix]
+            rows = self._conn().execute(sql, params).fetchall()
+            hits = [row for row in rows if row["chunk_id"] is not None]
+            if len(hits) >= limit or len(rows) < k or k == _VEC_MAX_K:
+                return _hits(hits[:limit])
+            k = min(k * 4, _VEC_MAX_K)
