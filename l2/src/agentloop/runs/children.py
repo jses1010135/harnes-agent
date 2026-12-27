@@ -233,22 +233,27 @@ class RunChildren(RunDriver):
         process ended between the two commits. StateUnavailable if this is still to be done."""
         if run.children_settled:
             return
-        own = {child.run_id for child in run.children}  # of this process, if tried again
-        children = [Run(record, run) for record in await self._store.run_list(run.session_id)
-                    if record.get("parent_run_id") == run.run_id and record["run_id"] not in own]
-        log_ = await self._hub.stored(run.run_id) if children else []
+        if run.left_over is None:
+            # Once, before the run goes on: later there may be some of this process among them.
+            run.left_over = [
+                Run(record, run) for record in await self._store.run_list(run.session_id)
+                if record.get("parent_run_id") == run.run_id]
+        log_ = await self._hub.stored(run.run_id) if run.left_over else []
         run.children_settled = True
-        for child in children:  # a commit each: one that is refused keeps no other out
+        for child in run.left_over:  # a commit each: one that is refused keeps no other out
+            said = self._statuses(child, log_)
+            if not said or said[-1]["status"] in ACTIVE_STATUSES:
+                self._hub.child_started(run.run_id, child.run_id)  # its last event is to come
             try:
                 with contextlib.suppress(StateUnavailable):  # kept
                     if child.status in ACTIVE_STATUSES:
-                        said = self._statuses(child, log_)
                         await self._end_left_over(child, said[-1] if said else None)
                 with contextlib.suppress(StateUnavailable):  # kept
                     if missing := self._missing_of(child, log_):
                         await self._commit(run, events=missing)
             except Exception as error:
                 log.error("child run %s: its end is refused: %s", child.run_id, error)
+                self._hub.child_ended(child.run_id)  # nobody is to wait for that
                 run.children_settled = False  # tried again with the next request
 
     @staticmethod

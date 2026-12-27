@@ -143,7 +143,7 @@ class RunManager(RunChildren):
         run = Run(record)
         if run.status not in ACTIVE_STATUSES or record.get("parent_run_id") is not None:
             return run  # a child is settled with its root
-        run.children_settled = False
+        run.left_over, run.children_settled = None, False
         if run.status in _INTERRUPTED:
             await self._restarted(run)
         else:
@@ -352,10 +352,10 @@ class RunManager(RunChildren):
             children = [self._as_known(r) for r in await self._store.run_list(record["session_id"])
                         if r.get("parent_run_id") == run_id]
         except StateUnavailable as error:
-            if run is None:
+            if run is None or run.left_over is None:
                 raise ApiError(503, error.message) from None
             return {"run": dict(run.record), "children": [
-                dict(child.record) for child in run.children]}
+                dict(child.record) for child in [*run.left_over, *run.children]]}
         return {"run": self._as_known(record), "children": children}
 
     def _as_known(self, record: dict) -> dict:
