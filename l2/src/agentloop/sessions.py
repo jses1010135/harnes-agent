@@ -144,6 +144,7 @@ class SessionService:
         """Until the titles being made are done (tests)."""
         while self._titles:
             await asyncio.gather(*self._titles, return_exceptions=True)
+            await asyncio.sleep(0)  # gather does not yield for tasks done already
 
     async def shutdown(self) -> None:
         for task in self._titles:

@@ -181,7 +181,7 @@ async def test_a_call_needing_approval_waits_unrun(client, fake_llm, fake_mcp):
     requested = next(e for e in await all_events(client, rid) if e["type"] == "approval.requested")
     assert requested["data"]["args"] == edit and requested["data"]["server"] == "l3"
     assert (await client.get(f"/runs/{rid}")).json()["run"]["pending_approvals"] == 1
-    assert fake_mcp.calls("code_edit") == []
+    assert fake_mcp.calls("code_edit", dry_run=False) == []
 
 
 async def test_too_large_state_fails_the_run(client, fake_llm, store):

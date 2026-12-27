@@ -531,7 +531,7 @@ async def test_stop_while_awaiting_approval_then_resume_asks_again(client, gated
     await _post(client, rid, "resume")
     await wait_event(client, rid, "approval.requested", nth=2)
     run = await wait_status(client, rid, "awaiting_approval")
-    assert run["pending_approvals"] == 1 and fake_mcp.calls("code_edit") == []
+    assert run["pending_approvals"] == 1 and fake_mcp.calls("code_edit", dry_run=False) == []
 
 
 async def test_edit_while_awaiting_approval(client, gated_llm, fake_mcp):
@@ -545,7 +545,7 @@ async def test_edit_while_awaiting_approval(client, gated_llm, fake_mcp):
     assert [d["approval_id"] for d in await _data(client, rid, "approval.resolved")] == [approval_id]
     run = await _completes(client, gated_llm, rid)
     assert run["pending_approvals"] == 0
-    assert fake_mcp.calls("code_edit") == fake_mcp.calls("search") == []
+    assert fake_mcp.calls("code_edit", dry_run=False) == fake_mcp.calls("search") == []
 
 
 async def test_stop_while_awaiting_approval_then_resume_with_an_edit(client, gated_llm, fake_mcp):
@@ -553,7 +553,7 @@ async def test_stop_while_awaiting_approval_then_resume_with_an_edit(client, gat
     await _post(client, rid, "stop")
     await _post(client, rid, "resume", edit_prompt="不要改")
     await _completes(client, gated_llm, rid)
-    assert fake_mcp.calls("code_edit") == []
+    assert fake_mcp.calls("code_edit", dry_run=False) == []
 
 
 async def test_stop_before_an_approval_is_asked_for(client, gated_llm):
@@ -574,7 +574,7 @@ async def test_a_restart_voids_the_approvals(client, gated_llm, fake_mcp, restar
     await wait_status(client, rid, "awaiting_approval")
     await _post(client, rid, "edit", prompt="算了")
     await _completes(client, gated_llm, rid)
-    assert fake_mcp.calls("code_edit") == []
+    assert fake_mcp.calls("code_edit", dry_run=False) == []
 
 
 # -- LLM errors (decision 1)

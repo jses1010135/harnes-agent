@@ -1,5 +1,9 @@
 """The ReAct loop: agent → (approve) → tools → agent, until the model answers.
 
+The approve node asks for every approval of the turn at once, in one interrupt, which is
+answered once, with every decision. The tools node runs nothing while a call lacks an
+approval that still counts (LoopDeps.approvals): it goes back to approve, which asks again.
+
 The history is only added to (D3). A turn is appended as the model gave it, except that
 before a turn's last fallback block the blocks the API says not to send back are left
 out, and their tool calls are never run.
@@ -14,9 +18,10 @@ from langgraph.types import interrupt
 from agentloop.llm.client import validate_tool_input
 from agentloop.loop.deps import LoopDeps
 from agentloop.loop.state import AgentState, tool_calls, tool_result
-from agentloop.mcp.tool_gateway import ToolInfo
+from agentloop.mcp.tool_gateway import ToolCallError, ToolInfo
 
 TRUNCATED_CALL = "工具呼叫未完成（輸出被截斷）"
+VOIDED_CALL = "核准已作廢，工具未執行"
 _SUMMARY = 200  # characters of arguments or results in a tool event
 
 
@@ -47,6 +52,21 @@ def _text(blocks: list[dict], kind: str) -> str:
 def _summary(value) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return text if len(text) <= _SUMMARY else text[:_SUMMARY] + "…"
+
+
+def _failed(code: str | None, message: str, text: str) -> dict:
+    """Why a call cannot be made, for the state's decisions."""
+    return {"failed": {"code": code, "message": message, "text": text}}
+
+
+def _invalid(problem: str) -> dict:
+    return _failed("INVALID_ARGUMENT", problem,
+                   f"錯誤 INVALID_ARGUMENT: 參數不符合工具的 schema：{problem}")
+
+
+def _file_of(uri: str) -> str:
+    """The path in code://repo/PATH#symbol, as L3 names the file in base_hashes."""
+    return uri.partition("://")[2].partition("#")[0].partition("/")[2]
 
 
 def build_react(deps: LoopDeps) -> StateGraph:
@@ -95,40 +115,99 @@ def build_react(deps: LoopDeps) -> StateGraph:
             return "approve"
         return "tools"
 
-    async def approve(state: AgentState) -> dict:
-        """No side effects: asks for each call that needs it, one interrupt per call."""
+    async def previewed(info: ToolInfo, args: dict) -> dict:
+        """What a dry run of code_edit says of the edit, {preview, send}: send is the call to
+        make once approved, bound to the file as it was seen. Or {failed}."""
+        try:
+            result = await deps.tools.call_raw(
+                info["server"], info["tool"], {**args, "dry_run": True})
+        except ToolCallError as error:
+            text, detail = error.result["text"], error.result["error"] or {}
+            return _failed(detail.get("code"), detail.get("message") or text, text)
+        hashes = result.get("base_hashes") or {}
+        preview = {"diff": result.get("diff"), "files": result.get("files"),
+                   "base_hashes": hashes}
+        if result.get("truncated"):
+            preview["truncated"] = True
+        send = {**args, "dry_run": False}
+        # An undo takes no expected_hash: L3 checks the hashes of the edit it takes back.
+        if args.get("expected_hash") is None and args.get("op") != "undo":
+            send["expected_hash"] = hashes.get(_file_of(args.get("uri") or ""))
+            if send["expected_hash"] is None:
+                message = "預演沒有回傳這個檔案的 base_hash，無法確認要修改的內容"
+                return _failed("INTERNAL", message, f"錯誤 INTERNAL: {message}")
+        return {"preview": preview, "send": send}
+
+    async def to_ask(calls: list[dict]) -> dict:
+        """What the turn needs approvals for (see Approvals). Changes nothing: a call of
+        code_edit is only tried out."""
         infos = listed()
-        decisions = dict(state["decisions"])
-        for call in tool_calls(state["messages"][-1]):
-            if call["id"] in decisions:
+        approvals, failed = [], {}
+        for call in calls:
+            name, args = call["name"], call["input"]
+            if not deps.tools.needs_approval(name, args):
                 continue
-            if not deps.tools.needs_approval(call["name"], call["input"]):
+            info = infos.get(name)
+            problem = None if info is None else validate_tool_input(info["input_schema"], args)
+            if problem is not None:
+                found = _invalid(problem)
+            elif info is not None and info["approval"] == "unless_dry_run":
+                found = await previewed(info, args)
+            else:
+                found = {"send": args}
+            if "failed" in found:
+                failed[call["id"]] = found
                 continue
-            info = infos.get(call["name"])
-            decisions[call["id"]] = interrupt({
-                "approval_id": str(uuid.uuid5(uuid.NAMESPACE_URL, call["id"])),
-                "tool": call["name"],
-                "server": info["server"] if info else call["name"].partition("__")[0],
-                "args": call["input"],
-            })
+            approvals.append({
+                "approval_id": str(uuid.uuid4()), "tool_use_id": call["id"], "tool": name,
+                "server": info["server"] if info else name.partition("__")[0],
+                "args": args, **found})
+        return {"calls": [call["id"] for call in calls], "approvals": approvals,
+                "failed": failed}
+
+    async def approve(state: AgentState) -> dict:
+        """Asks the user. LangGraph runs it from the top again with the answer: what was
+        asked is then taken from the round, not made anew."""
+        calls = tool_calls(state["messages"][-1])
+        ask = deps.approvals.asked([call["id"] for call in calls]) or await to_ask(calls)
+        decisions = dict(ask["failed"])
+        if ask["approvals"]:
+            ids = {a["approval_id"] for a in ask["approvals"]}
+            answer = interrupt(ask)
+            while not (isinstance(answer, dict) and answer.keys() == ids):
+                # An earlier round's, which LangGraph keeps with the checkpoint.
+                answer = interrupt(ask)
+            for a in ask["approvals"]:
+                decisions[a["tool_use_id"]] = {
+                    "approval_id": a["approval_id"], **answer[a["approval_id"]]}
         return {"decisions": decisions}
 
-    async def run_call(call: dict, infos: dict[str, ToolInfo], decision: dict | None) -> dict:
-        name, args = call["name"], call["input"]
-        if deps.tools.needs_approval(name, args):
-            if decision is None:
-                return tool_result(call, "錯誤：這個工具呼叫沒有經過核准", True)
-            if decision.get("decision") != "approve":
-                return tool_result(call, f"使用者拒絕：{decision.get('reason') or ''}", True)
+    def lacks_approval(call: dict, decision: dict) -> bool:
+        return ("failed" not in decision and deps.tools.needs_approval(call["name"], call["input"])
+                and not deps.approvals.holds(decision.get("approval_id"), call))
+
+    async def run_call(call: dict, infos: dict[str, ToolInfo], decision: dict) -> dict:
+        name = call["name"]
+        args = send = call["input"]
         info = infos.get(name)
-        problem = None if info is None else validate_tool_input(info["input_schema"], args)
-        if problem is not None:
-            await deps.emit("tool.error", {"tool": name, "args": _summary(args),
-                                           "code": "INVALID_ARGUMENT", "message": problem})
-            text = f"錯誤 INVALID_ARGUMENT: 參數不符合工具的 schema：{problem}"
-            return tool_result(call, text, True)
+        failed = decision.get("failed")
+        if failed is None and info is not None:
+            problem = validate_tool_input(info["input_schema"], args)
+            failed = None if problem is None else _invalid(problem)["failed"]
+        if failed is not None:
+            await deps.emit("tool.error", {
+                "tool": name, "args": _summary(args), "code": failed["code"],
+                "message": _summary(failed["message"])})
+            return tool_result(call, failed["text"], True)
+        if decision or deps.tools.needs_approval(name, args):
+            used = deps.approvals.use(decision.get("approval_id"), call)
+            if used is None:  # void since the node began
+                return tool_result(call, VOIDED_CALL, True)
+            if used["decision"] != "approve":
+                return tool_result(call, f"使用者拒絕：{used['reason'] or ''}", True)
+            send = used["send"]
         await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
-        result = await deps.tools.call(name, args)
+        result = await deps.tools.call(name, send)
         if result["is_error"]:
             error = result["error"] or {}
             await deps.emit("tool.error", {
@@ -140,14 +219,21 @@ def build_react(deps: LoopDeps) -> StateGraph:
         return tool_result(call, result["text"], result["is_error"])
 
     async def tools(state: AgentState) -> dict:
-        """Every call of the last turn, in order; their results are one user message."""
+        """Every call of the last turn, in order; their results are one user message. None
+        of them, if one lacks an approval: the turn goes back to approve."""
         infos = listed()
         calls = tool_calls(state["messages"][-1])
-        results = [await run_call(call, infos, state["decisions"].get(call["id"]))
+        decisions = state["decisions"]
+        if any(lacks_approval(call, decisions.get(call["id"]) or {}) for call in calls):
+            return {"decisions": {}}
+        results = [await run_call(call, infos, decisions.get(call["id"]) or {})
                    for call in calls]
         names = "、".join(dict.fromkeys(call["name"] for call in calls))
         await deps.emit("progress", {"mode": "activity", "label": f"執行 {names}"})
-        return {"messages": [{"role": "user", "content": results}]}
+        return {"messages": [{"role": "user", "content": results}], "decisions": {}}
+
+    def after_tools(state: AgentState) -> str:
+        return "approve" if tool_calls(state["messages"][-1]) else "agent"
 
     graph = StateGraph(AgentState)
     graph.add_node("agent", agent)
@@ -156,5 +242,5 @@ def build_react(deps: LoopDeps) -> StateGraph:
     graph.add_edge(START, "agent")
     graph.add_conditional_edges("agent", after_agent, ["agent", "approve", "tools", END])
     graph.add_edge("approve", "tools")
-    graph.add_edge("tools", "agent")
+    graph.add_conditional_edges("tools", after_tools, ["approve", "agent"])
     return graph

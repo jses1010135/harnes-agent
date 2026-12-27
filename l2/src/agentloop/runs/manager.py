@@ -17,6 +17,11 @@ only sets it to pausing; its task acts on that when the step under way has ended
 user adds to the prompt is kept in the record (edits) until the commit that holds the
 checkpoint it has gone into (edits_applied), so no stop, outage or restart loses it or
 applies it twice.
+
+A turn's approvals (runs/approvals.py) are collected here, and the graph is given them all
+in one resume when the last is decided: LangGraph keeps every resume value with the
+checkpoint, so one given early would count again later. Any status in which a run rests or
+is about to, other than awaiting_approval, voids those not used.
 """
 
 import asyncio
@@ -28,7 +33,7 @@ from typing import Any
 from weakref import WeakValueDictionary
 
 from langgraph.graph import END, START
-from langgraph.types import StateUpdate
+from langgraph.types import Command, StateUpdate
 from pydantic import ValidationError
 
 from agentloop.config import LimitsConfig
@@ -41,8 +46,9 @@ from agentloop.loop.state import (
     answer_so_far, first_input, further_input, handover, perhaps_run)
 from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.models import (
-    ACTIVE_STATUSES, TRANSIENT, ApiError, CreateRun, EditIn, Event, ResumeIn)
+    ACTIVE_STATUSES, TRANSIENT, ApiError, ApprovalIn, CreateRun, EditIn, Event, ResumeIn)
 from agentloop.runs import limits as run_limits
+from agentloop.runs.approvals import PENDING, Approvals
 from agentloop.runs.committer import PROBE_SECONDS, StepCommitter
 from agentloop.runs.limits import Limits, Usage
 from agentloop.sessions import now
@@ -58,6 +64,8 @@ TOO_LARGE_DETAIL = "state too large"
 _UNDER_WAY = ("queued", "running", "pausing")  # statuses a run does not rest in
 # What a run cannot be once the process that had it is gone (D16).
 _INTERRUPTED = (*_UNDER_WAY, "awaiting_approval")
+# While a run has one of these, what the user approved still counts.
+_KEEPS_APPROVALS = ("queued", "running", "awaiting_approval")
 # Events that announce what a commit would have made true: void if it is refused.
 _ANNOUNCEMENTS = ("run.status", "run.result", "approval.requested")
 
@@ -106,6 +114,7 @@ class _Run:
         self.session_id: str = record["session_id"]
         self.root_id: str = self.run_id
         self.usage = Usage.from_dict(record.get("usage"))
+        self.approvals = Approvals(record.get("approvals"))
         self.pending: list[Event] = []  # events of the step under way
         self.progress: dict | None = record.get("progress")
         self.kept = 0  # commits the committer still has to send
@@ -283,29 +292,56 @@ class RunManager:
             raise
         except Exception:
             if of_step:
-                run.pending = _still_true(events) + run.pending
+                run.pending = self._left_of(run, events) + run.pending
             raise
         if fields:
             run.record.update(fields)
         for ev, seq in zip(events, seqs):
             self._hub.publish(run.root_id, {**ev, "seq": seq})
 
+    @staticmethod
+    def _left_of(run: _Run, events: list[Event]) -> list[Event]:
+        """_still_true, for a run whose commit is refused. The approvals it asked for in
+        that commit are not asked for."""
+        run.approvals.withdraw([ev["data"]["approval_id"] for ev in events
+                                if ev["type"] == "approval.requested"])
+        return _still_true(events)
+
+    def _void(self, run: _Run) -> list[Event]:
+        """Void the approvals not used: approval.resolved for each (D10)."""
+        return [self._event(run, "approval.resolved", {
+            "approval_id": approval_id, "run_id": run.run_id, "decision": "void",
+            "by": "system"}) for approval_id in run.approvals.void()]
+
     async def _set_status(
         self, run: _Run, status: str, reason: str | None = None, *, cp: dict | None = None,
         detail: str | None = None, fields: dict | None = None,
-        events: list[Event] | None = None,
+        events: list[Event] | None = None, void: bool = False,
     ) -> None:
-        """Given events, a request's commit: the step's under way are left to the step."""
+        """Given events, a request's commit: the step's under way are left to the step.
+        void: the approvals not used are void, whatever the status."""
+        approvals = run.approvals.saved()
+        # Void before the commit, not after: nothing may be run on them meanwhile.
+        voided = self._void(run) if void or status not in _KEEPS_APPROVALS else []
         data = {"status": status, "pause_reason": reason}
         if detail is not None:
             data["detail"] = detail
         event = self._event(run, "run.status", data)
-        if events is None:
-            run.pending.append(event)
+        of_request = events is not None
+        if of_request:
+            events = [*voided, *events, event]
         else:
-            events = [*events, event]
-        await self._commit(
-            run, {"status": status, "pause_reason": reason, **(fields or {})}, cp, events)
+            run.pending += [*voided, event]
+        fields = {"status": status, "pause_reason": reason, **run.approvals.fields(),
+                  **(fields or {})}
+        try:
+            await self._commit(run, fields, cp, events)
+        except StateUnavailable:
+            raise  # kept
+        except Exception:
+            if of_request:  # it has not happened
+                run.approvals.restore(approvals)
+            raise
         await self._services.sessions.publish(run.session_id)
 
     def _on_unavailable(self, root_run_id: str) -> None:
@@ -333,7 +369,7 @@ class RunManager:
         async with self._lock(run.run_id):
             run.kept, run.unsaved = 0, {}
             if run.status != "failed":
-                run.pending = _still_true(events) + run.pending
+                run.pending = self._left_of(run, events) + run.pending
                 await self._failed(run, _refusal(error))
             elif run.bare_failure:
                 log.error("run %s: its failure cannot be stored: %s", run.run_id, error)
@@ -359,7 +395,8 @@ class RunManager:
 
         return LoopDeps(
             llm=_MeteredLLM(self._services.llm, run.count), tools=self._services.tools,
-            emit=emit, system=SYSTEM_PROMPT, limits_check=limits_check)
+            emit=emit, system=SYSTEM_PROMPT, limits_check=limits_check,
+            approvals=run.approvals)
 
     def _graph(self, run: _Run, spec: LoopSpec | None = None, args: dict | None = None):
         """The run's graph; that of another loop, if spec is given."""
@@ -479,6 +516,8 @@ class RunManager:
         # A run that has not got through a step yet may have no checkpoint to go on from.
         begun = await self.checkpointer.aget_tuple(config) is not None
         graph_input = None if begun else first_input(run.record["prompt"])
+        if (answer := run.approvals.answer()) is not None:
+            graph_input = Command(resume=answer)
         interrupts: list[Any] = []
         # "custom" has to stay among the modes, used or not: with "updates" alone
         # LangGraph hands a chunk over before the node's writes have reached the
@@ -504,8 +543,9 @@ class RunManager:
         run.usage.steps += 1
         self._add(run, "usage.updated",
                   {"used": run.usage.to_dict(), "limits": run.limits.to_dict()})
-        await self._commit(run, {"usage": run.usage.to_dict(), "progress": run.progress},
-                           self.checkpointer.take(run.thread_id))
+        fields = {"usage": run.usage.to_dict(), "progress": run.progress,
+                  **run.approvals.fields()}
+        await self._commit(run, fields, self.checkpointer.take(run.thread_id))
 
     async def _pause(self, run: _Run, reason: str, *, cp: dict | None = None,
                      detail: str | None = None) -> None:
@@ -531,12 +571,15 @@ class RunManager:
             self._add(run, "limit.reached", {"kind": limit.removeprefix("limit_")})
             await self._pause(run, limit, cp=cp)
             return
-        for value in values:
-            self._add(run, "approval.requested", {**value, "run_id": run.run_id})
+        [ask] = values  # one node asks, for the whole turn
+        run.pending += self._void(run)
+        run.approvals.ask(ask)
+        for request in ask["approvals"]:
+            data = {key: request[key] for key in ("approval_id", "tool", "server", "args",
+                                                  "preview") if key in request}
+            self._add(run, "approval.requested", {**data, "run_id": run.run_id})
         await self._set_status(run, "awaiting_approval", cp=cp,
-                               fields={"pending_approvals": len(values),
-                                       "approval_ids": [v["approval_id"] for v in values],
-                                       "usage": run.usage.to_dict()})
+                               fields={"usage": run.usage.to_dict()})
 
     async def _completed(self, run: _Run, final: str | None, cp: dict) -> None:
         text = final or ""
@@ -592,8 +635,9 @@ class RunManager:
 
     @contextlib.asynccontextmanager
     async def _requested(self, run_id: str, *statuses: str) -> AsyncIterator[_Run]:
-        """The run, under its lock, if it is in one of statuses: else 409. A 503 says that
-        nothing was done; a request whose own commit is kept by the committer is done."""
+        """The run, under its lock, if it is in one of statuses (any, if none are given):
+        else 409. A 503 says that nothing was done; a request whose own commit is kept by
+        the committer is done."""
         async with self._lock(run_id):
             if self.committer.unavailable:
                 raise ApiError(503, "the state store is unavailable")
@@ -602,7 +646,7 @@ class RunManager:
                 raise ApiError(404, f"no run: {run_id}")
             if run.record.get("parent_run_id") is not None:
                 raise ApiError(409, "a child run follows its root run")
-            if run.status not in statuses:
+            if statuses and run.status not in statuses:
                 raise ApiError(409, f"the run is {run.status}")
             yield run
 
@@ -622,30 +666,25 @@ class RunManager:
         return run
 
     async def _restarted(self, run: _Run) -> None:
-        fields = {"pending_approvals": 0, "approval_ids": []}
+        fields: dict = {}
         if run.status in ("running", "pausing"):
             fields["cut_off"] = True  # maybe in the middle of a tool
         if run.record.get("parent_run_id") is not None:
             # Its events belong in the root's log, whose own pause says what happened.
-            fields = {**fields, "status": "paused", "pause_reason": "server_restart"}
+            run.approvals.void()
+            fields = {**fields, **run.approvals.fields(),
+                      "status": "paused", "pause_reason": "server_restart"}
             await self.committer.commit(run.run_id, run_fields=fields)
             run.record.update(fields)
             return
         self._runs[run.run_id] = run
         try:
-            await self._set_status(run, "paused", "server_restart", fields=fields,
-                                   events=self._voided(run))
+            await self._set_status(run, "paused", "server_restart", fields=fields, events=[])
         except StateUnavailable:
             pass  # kept, and the run rests
         except Exception:
             del self._runs[run.run_id]
             raise
-
-    def _voided(self, run: _Run) -> list[Event]:
-        """approval.resolved for every approval the run waits for (D10)."""
-        return [self._event(run, "approval.resolved", {
-            "approval_id": approval_id, "run_id": run.run_id, "decision": "void",
-            "by": "system"}) for approval_id in run.record.get("approval_ids") or []]
 
     async def _remember(self, run: _Run, text: str, message_kind: str) -> None:
         """Keep what the user said in L3's memory (D15), once the run has it."""
@@ -664,10 +703,9 @@ class RunManager:
             if run.status == "pausing" and run.record["pause_reason"] == "user_stop":
                 raise ApiError(409, "the run is stopping already")
             queued = run.status == "queued"
-            fields = {} if at_work else {"pending_approvals": 0, "approval_ids": []}
             try:
-                await self._set_status(run, "pausing" if at_work else "paused", "user_stop",
-                                       fields=fields, events=self._voided(run))
+                await self._set_status(
+                    run, "pausing" if at_work else "paused", "user_stop", events=[])
             except StateUnavailable:
                 pass  # kept
             if queued:  # only now: a run whose stop is refused still needs its task
@@ -679,8 +717,8 @@ class RunManager:
             edits = [*run.edits, body.prompt]
             if run.status == "awaiting_approval":  # its step has ended: it goes on at once
                 cp = await self._add_edits(run, edits)
-                await self._resumed(run, self._voided(run),
-                                    {"edits": edits, "edits_applied": len(edits)}, cp)
+                await self._resumed(run, [], {"edits": edits, "edits_applied": len(edits)}, cp,
+                                    void=True)
             else:
                 try:
                     await self._set_status(run, "pausing", "edit_pending",
@@ -731,17 +769,17 @@ class RunManager:
                 "loop_history": history}, cp
 
     async def _resumed(
-        self, run: _Run, events: list[Event], fields: dict, cp: dict | None
+        self, run: _Run, events: list[Event], fields: dict, cp: dict | None, *,
+        void: bool = False,
     ) -> None:
         """Commit that a resting run runs again, or waits for a slot to, and start it."""
         has_slot = not self._semaphore.locked()
         if has_slot:
             await self._semaphore.acquire()  # at once
         started = False
-        fields = {"pending_approvals": 0, "approval_ids": [], "detail": None, **fields}
         try:
             await self._set_status(run, "running" if has_slot else "queued", events=events,
-                                   fields=fields, cp=cp)
+                                   fields={"detail": None, **fields}, cp=cp, void=void)
             self._start(run, has_slot=has_slot)
             started = True
         except StateUnavailable:  # kept: it is paused behind that
@@ -749,6 +787,33 @@ class RunManager:
         finally:
             if has_slot and not started:
                 self._semaphore.release()
+
+    async def approve(self, run_id: str, approval_id: str, body: ApprovalIn) -> dict:
+        """The user's decision on one approval. The run goes on with the last of them."""
+        async with self._requested(run_id) as run:
+            state = run.approvals.state(approval_id)
+            if state is None:
+                raise ApiError(404, f"no approval: {approval_id}")
+            if state != PENDING or run.status != "awaiting_approval":
+                raise ApiError(409, "the approval is decided or void")
+            data = {"approval_id": approval_id, "run_id": run.run_id,
+                    "decision": body.decision, "by": "user"}
+            if body.reason is not None:
+                data["reason"] = body.reason
+            event = self._event(run, "approval.resolved", data)
+            run.approvals.decide(approval_id, body.decision, body.reason)
+            try:
+                if run.approvals.decided:
+                    await self._resumed(run, [event], {}, None)
+                else:
+                    await self._commit(run, run.approvals.fields(), events=[event])
+                    await self._services.sessions.publish(run.session_id)
+            except StateUnavailable:
+                pass  # kept
+            except Exception:
+                run.approvals.undecide(approval_id)
+                raise
+            return run.summary
 
     async def abort(self, run_id: str) -> dict:
         async with self._requested(run_id, "paused") as run:
@@ -827,6 +892,7 @@ class RunManager:
         """Until no run's task is working (tests)."""
         while self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+            await asyncio.sleep(0)  # gather does not yield for tasks done already
 
     async def shutdown(self) -> None:
         """Stop every run where it is, committing nothing more: as the process ending."""

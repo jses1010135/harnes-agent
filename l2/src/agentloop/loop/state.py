@@ -33,7 +33,9 @@ class AgentState(TypedDict):
     messages: Annotated[list[dict], append_only]  # Anthropic messages, as sent
     plan: list[str] | None
     final: str | None  # the answer, once there is one
-    decisions: dict[str, dict]  # approval answers by tool_use id
+    # By tool_use id, for the last turn's calls: {approval_id, decision, reason}, or {failed}
+    # if a call cannot be made. Whether an approval counts, LoopDeps.approvals says.
+    decisions: dict[str, dict]
     round: int
 
 
@@ -68,7 +70,7 @@ def further_input(
     unrun = [tool_result(call, OUTCOME_UNKNOWN if call["id"] in unknown else UNEXECUTED, True)
              for call in tool_calls(history[-1])]
     message = {"role": "user", "content": [*unrun, *_text_blocks(texts)]}
-    return {"messages": [message], "final": None}
+    return {"messages": [message], "final": None, "decisions": {}}
 
 
 def perhaps_run(values: dict, needs_approval: Callable[[str, dict], bool]) -> list[str]:

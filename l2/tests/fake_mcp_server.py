@@ -32,7 +32,8 @@ def _error(code: str, message: str, hint: str = "") -> ToolError:
 class FakeMcpServer(LoopbackMcpServer):
     def __init__(self):
         super().__init__()
-        self.files = {"app.py": "def f():\n    return 1\n"}
+        self.files = {name: f"def f():\n    return {n}\n"
+                      for n, name in enumerate(("app.py", "a.py", "b.py"), 1)}
         self.edits: list[str] = []  # the files changed, one entry per applied edit
         self.stall = None  # a coroutine function every call waits for first
         self._calls: list[tuple[str, dict]] = []
@@ -69,7 +70,7 @@ class FakeMcpServer(LoopbackMcpServer):
         async def code_edit(
                 uri: str, op: str, dry_run: bool = False, new_code: str | None = None,
                 expected_hash: str | None = None) -> dict:
-            path = uri.removeprefix("code://repo/").partition("#")[0]
+            path = uri.removeprefix("code://").partition("#")[0].partition("/")[2]
             if path not in self.files:
                 raise _error("NOT_FOUND", f"no such file: {path}")
             before = self.files[path]
