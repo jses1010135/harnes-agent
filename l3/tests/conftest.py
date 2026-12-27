@@ -185,3 +185,23 @@ def cfg_with_config_docs(cfg, tmp_path):
     (tmp_path / "configured").mkdir()
     cfg.docs = [DocsConfig(collection="configured", path=tmp_path / "configured")]
     return cfg
+
+
+@pytest.fixture
+def repo_factory(tmp_path):
+    """repo_factory(files) writes {relative path: bytes} into a new folder under tmp_path
+    (so under allowed_roots) and returns the folder."""
+    count = 0
+
+    def make(files: dict[str, bytes]):
+        nonlocal count
+        count += 1
+        root = tmp_path / f"repo{count}"
+        root.mkdir()
+        for relative, data in files.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        return root
+
+    return make

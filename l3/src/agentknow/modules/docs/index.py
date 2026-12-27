@@ -1,58 +1,20 @@
 """The index_docs and index_doc jobs."""
 
 import hashlib
-import logging
-import os
 from pathlib import Path, PurePosixPath
 
 from agentknow.app.pipeline import Ctx
-from agentknow.modules import sources
+from agentknow.modules import indexing, sources
 from agentknow.modules.docs.parse import SUPPORTED, Section, parse_document
-
-log = logging.getLogger(__name__)
 
 _CHUNK = 800
 _OVERLAP = 100
-_EMBED_BATCH = 32
-# One L4 batch: it takes 500 ops and 32 MB of JSON.
-_MAX_OPS = 400
-_MAX_BYTES = 16_000_000  # as estimated by _size
 
 
 def chunk_texts(body: str) -> list[str]:
     """Windows of 800 characters, each starting 100 before the end of the one before."""
     starts = range(0, max(len(body) - _OVERLAP, 1), _CHUNK - _OVERLAP)
     return [chunk for start in starts if (chunk := body[start:start + _CHUNK]).strip()]
-
-
-def _scan(root: Path) -> list[str]:
-    """Every file under root (resolved). Left out: hidden names, links that lead out of root,
-    and names that cannot be part of a URI."""
-    found = []
-    for folder, folders, files in os.walk(root):  # does not follow links to folders
-        folders[:] = [name for name in folders if not name.startswith(".")]
-        for name in files:
-            path = Path(folder, name)
-            relative = str(path.relative_to(root))
-            if name.startswith("."):
-                continue
-            if "#" in relative or relative.encode("utf-8", "replace").decode() != relative:
-                log.warning("not indexed, the name cannot be in a URI: %r", str(path))
-            elif path.is_file() and path.resolve().is_relative_to(root):
-                found.append(str(path))
-    return found
-
-
-def _root(ctx: Ctx, source: dict) -> Path:
-    """The collection's folder, resolved. A missing one is an error, not an empty folder:
-    an unmounted drive must not delete the index."""
-    if source["origin"] == "tool":  # allowed_roots may have changed since it was added
-        root = sources.check_allowed(ctx, Path(source["path"]))
-    else:
-        root = Path(source["path"]).resolve()
-    if not root.is_dir():
-        raise FileNotFoundError(f"no such folder: {root}")
-    return root
 
 
 async def _enqueue_doc(ctx: Ctx, file_id: str) -> None:
@@ -90,8 +52,8 @@ async def handle_index_docs(ctx: Ctx, payload: dict) -> None:
                 await _enqueue_doc(ctx, file_id)
         return
 
-    root = _root(ctx, source)
-    changes = await ctx.storage.detect_changes(collection, _scan(root))
+    root = indexing.source_root(ctx, source)
+    changes = await ctx.storage.detect_changes(collection, indexing.scan_folder(root))
     parent = sources.doc_uri(collection)
     ours = await _documents(ctx, collection)
     deleted = [entry["file_id"] for entry in changes["deleted"] if entry["file_id"] in ours]
@@ -122,7 +84,7 @@ async def _locate(ctx: Ctx, info: dict) -> tuple[str, str] | None:
         return None
     for source in collections:
         if source["collection"] == info["collection"] and "path" in source:
-            path, root = Path(info["file_path"]), _root(ctx, source)
+            path, root = Path(info["file_path"]), indexing.source_root(ctx, source)
             if info["category"] == "doc" and path.is_relative_to(root):
                 return source["collection"], path.relative_to(root).as_posix()
     return None
@@ -138,13 +100,6 @@ async def _sections_under(ctx: Ctx, uri: str) -> list[str]:
             return found
 
 
-async def _embed(ctx: Ctx, texts: list[str]) -> list[list[float]]:
-    vectors = []
-    for start in range(0, len(texts), _EMBED_BATCH):
-        vectors += await ctx.embedder.embed(texts[start:start + _EMBED_BATCH])
-    return vectors
-
-
 def _l0(name: str, sections: list[Section]) -> str:
     """The first heading, or the file's name."""
     if name.lower().endswith(".md"):
@@ -156,25 +111,6 @@ def _size(ctx: Ctx, body: str, texts: list[str]) -> int:
     """A generous estimate of a section's bytes in a batch: the body and the chunks' texts
     in UTF-8, and each vector as base64 float32."""
     return 8 * len(body) + 6 * ctx.embedder.dim * len(texts)
-
-
-async def _write(ctx: Ctx, groups: list[tuple[int, list[tuple[str, tuple]]]]) -> None:
-    """(size, calls) groups, in order, in as few batches as fit; a group is never split."""
-    pending: list[tuple[str, tuple]] = []
-    total = 0
-
-    async def flush():
-        async with ctx.storage.batch() as batch:
-            for method, args in pending:
-                getattr(batch, method)(*args)
-
-    for size, calls in groups:
-        if pending and (len(pending) + len(calls) > _MAX_OPS or total + size > _MAX_BYTES):
-            await flush()
-            pending, total = [], 0
-        pending += calls
-        total += size
-    await flush()
 
 
 async def handle_index_doc(ctx: Ctx, payload: dict) -> None:
@@ -194,7 +130,7 @@ async def handle_index_doc(ctx: Ctx, payload: dict) -> None:
     content_hash = hashlib.sha256(data).hexdigest()
     sections = parse_document(name, data)
     chunks = [chunk_texts(section["body"]) for section in sections]
-    vectors = iter(await _embed(ctx, [text for texts in chunks for text in texts]))
+    vectors = iter(await indexing.embed_texts(ctx, [text for texts in chunks for text in texts]))
 
     parent = sources.doc_uri(collection)
     uri = f"{parent}/{relative}"
@@ -223,4 +159,4 @@ async def handle_index_doc(ctx: Ctx, payload: dict) -> None:
     # Last, so that a failure before this leaves the previous sections readable.
     groups += [(0, [("delete_items", (old,))]) for old in stale]
     groups.append((0, [("update_file_status", (file_id, "indexed", content_hash))]))
-    await _write(ctx, groups)
+    await indexing.write_batches(ctx, groups)

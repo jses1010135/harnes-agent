@@ -5,7 +5,7 @@ import pytest
 from pypdf import PdfWriter
 
 from agentknow.app.errors import ToolError
-from agentknow.modules import sources
+from agentknow.modules import indexing, sources
 from agentknow.modules.docs import index
 from agentknow.modules.docs.parse import parse_document
 
@@ -111,7 +111,7 @@ async def test_reindex_a_modified_file_drops_old_sections(ctx, call, tmp_path, r
 
 async def test_a_large_document_is_written_in_several_batches(
         ctx, call, tmp_path, run_jobs, monkeypatch):
-    monkeypatch.setattr(index, "_MAX_OPS", 10)
+    monkeypatch.setattr(indexing, "MAX_OPS", 10)
     text = "".join(f"# h{n}\nword{n}\n" for n in range(20))
     await add_folder(ctx, call, run_jobs, tmp_path / "hr", {"a.md": text})
     assert await uris(call, "word19", mode="exact") == ["doc://hr/a.md#s20"]
@@ -120,7 +120,7 @@ async def test_a_large_document_is_written_in_several_batches(
 
 async def test_a_failed_batch_keeps_the_previous_sections(
         ctx, call, tmp_path, run_jobs, monkeypatch):
-    monkeypatch.setattr(index, "_MAX_OPS", 10)
+    monkeypatch.setattr(indexing, "MAX_OPS", 10)
     d = tmp_path / "hr"
     old = "".join(f"# h{n}\nold{n}\n" for n in range(1, 13))
     await add_folder(ctx, call, run_jobs, d, {"a.md": old})
@@ -146,7 +146,7 @@ async def test_a_failed_batch_keeps_the_previous_sections(
 @pytest.mark.parametrize("before, after", [(25, 2), (25, 12), (3, 0)])
 async def test_stale_sections_are_removed_after_the_new_ones(
         ctx, call, tmp_path, run_jobs, monkeypatch, before, after):
-    monkeypatch.setattr(index, "_MAX_OPS", 10)
+    monkeypatch.setattr(indexing, "MAX_OPS", 10)
     d = tmp_path / "hr"
     await add_folder(ctx, call, run_jobs, d, {
         "a.md": "".join(f"# h{n}\nx\n" for n in range(before))})
