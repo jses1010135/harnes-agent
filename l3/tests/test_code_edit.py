@@ -6,7 +6,12 @@ import pytest
 
 from agentknow.app.errors import ToolError
 from agentknow.tools import build_registry
-from ctxstore_client import AsyncBatchBuilder, StorageBusyError
+from ctxstore_client import (
+    AsyncBatchBuilder,
+    StorageBusyError,
+    StorageTimeoutError,
+    StorageUnavailableError,
+)
 from samples import SRC, UTIL
 
 U = "code://billing/src/invoice.py#Invoice.sum"
@@ -258,16 +263,119 @@ async def test_undo_dry_run(indexed_billing, ctx, call):
     assert (await ctx.storage.get_code_edit(r["edit_id"]))["status"] == "applied"
 
 
-async def test_undo_restores_if_l4_fails(indexed_billing, ctx, call, monkeypatch):
+async def test_a_failed_undo_batch_restores_and_leaves_the_edit_applied(  # Ruling L24
+        indexed_billing, ctx, call, monkeypatch):
     r = await call("code_edit", uri=U, op="delete")
     after = indexed_billing.read(INVOICE)
-
-    async def down(edit_id):
-        raise StorageBusyError("busy")
-
-    monkeypatch.setattr(ctx.storage, "mark_code_edit_undone", down)
+    monkeypatch.setattr(AsyncBatchBuilder, "__aexit__", _raise_storage_busy)
     assert await error(call, "code_edit", uri=U, op="undo", edit_id=r["edit_id"]) == "SOURCE_UNAVAILABLE"
     assert indexed_billing.read(INVOICE) == after
+    monkeypatch.undo()
+    assert (await ctx.storage.get_code_edit(r["edit_id"]))["status"] == "applied"
+
+
+# --- Ruling L22: a running job does not swallow the reindex ---
+
+async def test_a_running_index_job_does_not_swallow_the_reindex(indexed_billing, ctx, call):
+    file_id = (await ctx.storage.get_item("code://billing/src/invoice.py"))["file_id"]
+    await ctx.storage.enqueue_job("code", "index_file", {"file_id": file_id},
+                                  dedupe_key=f"index_file:{file_id}")
+    running = await ctx.storage.claim_job("t")  # reading the old bytes, say
+    assert running["payload"] == {"file_id": file_id}
+    r = await call("code_edit", uri=U, op="replace_body", new_code="return 2")
+    assert r["reindex"] == "queued"
+    job = await ctx.storage.claim_job("t")
+    assert (job["kind"], job["payload"], job["priority"]) == ("index_file", {"file_id": file_id}, 0)
+    u = await call("code_edit", uri=U, op="undo", edit_id=r["edit_id"])  # while that one runs
+    assert u["reindex"] == "queued" and (await ctx.storage.claim_job("t"))["payload"] == {"file_id": file_id}
+
+
+# --- Ruling L23: a batch whose outcome is unknown ---
+
+def _sent_then(error):
+    """__aexit__ that sends the batch, then fails as if the answer were lost."""
+    real = AsyncBatchBuilder.__aexit__
+
+    async def aexit(self, exc_type, exc, traceback):
+        await real(self, exc_type, exc, traceback)
+        raise error
+
+    return aexit
+
+
+def _lost_before_sending(error):
+    async def aexit(self, exc_type, exc, traceback):
+        raise error
+
+    return aexit
+
+
+@pytest.mark.parametrize("failure", [
+    StorageTimeoutError("no response in time"),
+    StorageUnavailableError("cannot reach L4; the write may have completed"),
+])
+async def test_an_edit_l4_took_although_the_answer_was_lost_stands(
+        indexed_billing, ctx, call, monkeypatch, failure):
+    monkeypatch.setattr(AsyncBatchBuilder, "__aexit__", _sent_then(failure))
+    r = await call("code_edit", uri=U, op="replace_body", new_code="return 2")
+    monkeypatch.undo()
+    assert r["reindex"] == "queued" and b"return 2" in indexed_billing.read(INVOICE)
+    assert (await ctx.storage.get_code_edit(r["edit_id"]))["status"] == "applied"
+    assert (await ctx.storage.job_stats("code"))["queued"] == 1
+
+
+@pytest.mark.parametrize("failure", [
+    StorageTimeoutError("no response in time"),
+    StorageUnavailableError("cannot reach L4; the write may have completed"),
+    StorageUnavailableError("cannot reach L4"),
+])
+async def test_an_edit_l4_did_not_take_is_restored(indexed_billing, ctx, call, monkeypatch,
+                                                   failure):
+    monkeypatch.setattr(AsyncBatchBuilder, "__aexit__", _lost_before_sending(failure))
+    assert await error(call, "code_edit", uri=U, op="delete") == "SOURCE_UNAVAILABLE"
+    monkeypatch.undo()
+    assert indexed_billing.read(INVOICE) == SRC
+    assert await ctx.storage.list_code_edits(repo="billing") == []
+
+
+async def test_an_edit_whose_outcome_cannot_be_checked_is_restored(indexed_billing, ctx, call,
+                                                                   monkeypatch):
+    monkeypatch.setattr(AsyncBatchBuilder, "__aexit__",
+                        _lost_before_sending(StorageTimeoutError("no response in time")))
+
+    async def down(edit_id):
+        raise StorageUnavailableError("cannot reach L4")
+
+    monkeypatch.setattr(ctx.storage, "get_code_edit", down)
+    assert await error(call, "code_edit", uri=U, op="delete") == "SOURCE_UNAVAILABLE"
+    assert indexed_billing.read(INVOICE) == SRC
+
+
+async def test_an_undo_l4_took_although_the_answer_was_lost_stands(indexed_billing, ctx, call,
+                                                                  monkeypatch):
+    r = await call("code_edit", uri=U, op="delete")
+    monkeypatch.setattr(AsyncBatchBuilder, "__aexit__",
+                        _sent_then(StorageTimeoutError("no response in time")))
+    u = await call("code_edit", uri=U, op="undo", edit_id=r["edit_id"])
+    monkeypatch.undo()
+    assert u["reindex"] == "queued" and indexed_billing.read(INVOICE) == SRC
+    assert (await ctx.storage.get_code_edit(r["edit_id"]))["status"] == "undone"
+
+
+async def test_an_undo_l4_did_not_take_is_restored(indexed_billing, ctx, call, monkeypatch):
+    r = await call("code_edit", uri=U, op="delete")
+    after = indexed_billing.read(INVOICE)
+    monkeypatch.setattr(AsyncBatchBuilder, "__aexit__",
+                        _lost_before_sending(StorageTimeoutError("no response in time")))
+    assert await error(call, "code_edit", uri=U, op="undo", edit_id=r["edit_id"]) == "SOURCE_UNAVAILABLE"
+    monkeypatch.undo()
+    assert indexed_billing.read(INVOICE) == after
+    assert (await ctx.storage.get_code_edit(r["edit_id"]))["status"] == "applied"
+
+
+async def test_the_description_warns_about_rename(cfg):
+    description = build_registry(cfg).get("code_edit").description
+    assert "dry_run" in description and "same name" in description
 
 
 async def test_a_bom_is_kept(indexed, call):

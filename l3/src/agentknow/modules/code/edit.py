@@ -21,6 +21,7 @@ import textwrap
 import uuid
 import weakref
 from pathlib import Path
+from collections.abc import Awaitable, Callable
 from typing import Literal
 
 import tree_sitter
@@ -33,6 +34,7 @@ from agentknow.core.uri import parse_uri
 from agentknow.modules import generic, indexing, sources
 from agentknow.modules.code import index
 from agentknow.modules.code.parse import Symbol, parse_python
+from ctxstore_client import StorageTimeoutError, StorageUnavailableError
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +43,7 @@ _BOM = b"\xef\xbb\xbf"
 _LINE = re.compile(r"\r\n|\r|\n")
 _RENAME_RELS = ("calls", "references")  # into the symbol; imports go into its file
 _EDGES = 1000
+_MAY_HAVE_COMPLETED = "the write may have completed"  # ctxstore_client's wording
 
 Op = Literal["replace", "replace_body", "insert_before", "insert_after", "delete", "rename",
              "undo"]
@@ -402,13 +405,65 @@ def _l4_failed(files: list[_File], content: str, error: BaseException) -> ToolEr
     return ToolError("SOURCE_UNAVAILABLE", message, "請確認 L4 Storage Gateway 已啟動")
 
 
+def _enqueue_args(file: _File, content: str) -> tuple[tuple, dict]:
+    """The reindex job of a file. Its key has the content's hash (Ruling L22): a job already
+    running on the old bytes must not swallow it, and indexing the same bytes twice is
+    harmless."""
+    return (("code", "index_file", {"file_id": file.file_id}),
+            {"priority": _PRIORITY,
+             "dedupe_key": f"index_file:{file.file_id}:{_sha256(getattr(file, content))}"})
+
+
 def _reindex_calls(batch, files: list[_File], content: str) -> None:
     for file in files:
         parsed = file.parsed
         batch.save_ast(file.file_id, "python", _sha256(getattr(file, content)), parsed["ast"],
                        has_errors=parsed["has_errors"], node_count=parsed["node_count"])
-        batch.enqueue_job("code", "index_file", {"file_id": file.file_id}, priority=_PRIORITY,
-                          dedupe_key=f"index_file:{file.file_id}")
+        args, kwargs = _enqueue_args(file, content)
+        batch.enqueue_job(*args, **kwargs)
+
+
+def _outcome_unknown(error: Exception) -> bool:
+    """Whether L4 may have committed the batch although the call failed (Ruling L23)."""
+    return isinstance(error, StorageTimeoutError) or (
+        isinstance(error, StorageUnavailableError) and _MAY_HAVE_COMPLETED in error.message)
+
+
+async def _requeue(ctx: Ctx, files: list[_File], content: str) -> str | None:
+    """The reindex jobs again, outside a batch; their keys make this a no-op if they exist."""
+    try:
+        for file in files:
+            args, kwargs = _enqueue_args(file, content)
+            await ctx.storage.enqueue_job(*args, **kwargs)
+    except Exception:
+        log.exception("could not queue the reindex")
+        return None
+    return "queued"
+
+
+async def _commit(ctx: Ctx, files: list[_File], written: list[_File], content: str,
+                  fill: Callable, took_effect: Callable[[], Awaitable[bool]]) -> str | None:
+    """Send the batch fill() makes; returns reindex. If it fails, the written files get their
+    other content back, unless the failure leaves its outcome unknown and took_effect() says
+    L4 has the batch after all: then the edit stands."""
+    other = "before" if content == "after" else "after"
+    try:
+        async with ctx.storage.batch() as batch:
+            fill(batch)
+        return "queued"
+    except Exception as error:
+        if _outcome_unknown(error):
+            try:
+                applied = await took_effect()
+            except Exception:
+                log.exception("could not tell whether L4 took the batch; restoring the files")
+                applied = False
+            if applied:
+                return await _requeue(ctx, files, content)
+        raise _l4_failed(written, other, error) from error
+    except BaseException:  # cancelled (the tool's deadline): put the files back too
+        _restore(written, other)
+        raise
 
 
 def _result(edit_id: str | None, op: str, dry_run: bool, files: list[_File], content: str,
@@ -428,18 +483,18 @@ async def _edit(ctx: Ctx, params: CodeEditParams) -> dict:
         return _result(None, params.op, True, files, "after", None)
     edit_id = uuid.uuid4().hex
     written = _write_all(files, "after")
-    try:
-        async with ctx.storage.batch() as batch:
-            batch.record_code_edit(edit_id, repo=repo, uri=params.uri, op=params.op, files=[
-                {"path": f.relative, "before_hash": f.before_hash, "after_hash": f.after_hash,
-                 "before_content": f.before, "diff": _diff([f])} for f in files])
-            _reindex_calls(batch, files, "after")
-    except Exception as error:
-        raise _l4_failed(written, "before", error) from error
-    except BaseException as error:  # cancelled (the tool's deadline): put the files back too
-        _restore(written, "before")
-        raise
-    return _result(edit_id, params.op, False, files, "after", "queued")
+
+    def fill(batch):
+        batch.record_code_edit(edit_id, repo=repo, uri=params.uri, op=params.op, files=[
+            {"path": f.relative, "before_hash": f.before_hash, "after_hash": f.after_hash,
+             "before_content": f.before, "diff": _diff([f])} for f in files])
+        _reindex_calls(batch, files, "after")
+
+    async def recorded():
+        return await ctx.storage.get_code_edit(edit_id) is not None
+
+    reindex = await _commit(ctx, files, written, "after", fill, recorded)
+    return _result(edit_id, params.op, False, files, "after", reindex)
 
 
 async def _undo(ctx: Ctx, params: CodeEditParams) -> dict:
@@ -467,24 +522,16 @@ async def _undo(ctx: Ctx, params: CodeEditParams) -> dict:
         return _result(None, "undo", True, files, "before", None)
 
     written = _write_all(files, "before")
-    try:
-        undone = await ctx.storage.mark_code_edit_undone(params.edit_id)
-    except Exception as error:
-        raise _l4_failed(written, "after", error) from error
-    except BaseException:
-        _restore(written, "after")
-        raise
-    if not undone:  # undone by someone else meanwhile
-        _restore(written, "after")
-        raise ToolError("CONFLICT", f"edit {params.edit_id} is already undone")
-    reindex = "queued"
-    try:
-        async with ctx.storage.batch() as batch:
-            _reindex_calls(batch, files, "before")
-    except Exception:
-        # The undo itself is done and recorded; the next index_refresh brings the index up.
-        log.exception("could not queue the reindex after undoing %s", params.edit_id)
-        reindex = None
+
+    def fill(batch):  # Ruling L24: the mark goes with the AST and the job
+        batch.mark_code_edit_undone(params.edit_id)
+        _reindex_calls(batch, files, "before")
+
+    async def undone():
+        record = await ctx.storage.get_code_edit(params.edit_id)
+        return record is not None and record["status"] == "undone"
+
+    reindex = await _commit(ctx, files, written, "before", fill, undone)
     return _result(params.edit_id, "undo", False, files, "before", reindex)
 
 
@@ -499,5 +546,7 @@ def register(registry: ToolRegistry) -> None:
         "Change a symbol (code://repo/path.py#Qualified.name) of an editable repo: replace, "
         "replace_body, insert_before, insert_after, delete, rename (also where it is called "
         "or imported), or undo an earlier edit by edit_id. dry_run shows the diff only. "
-        "expected_hash is the SHA-256 of the file as you read it.",
+        "expected_hash is the SHA-256 of the file as you read it. rename goes by name: in "
+        "the files that call or import the symbol, every identifier of that name is renamed, "
+        "unrelated locals and attributes of the same name too; check with dry_run first.",
         CodeEditParams, code_edit, frozenset({"agent"}), "code"))
