@@ -34,8 +34,11 @@ async def make_api(tmp_path):
         executor = Executor(manager, MethodRegistry.from_manager(),
                             timeout=config.call_timeout_seconds)
         executor.start()
+        # The header is for requests with raw content; json= sets its own.
         client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(create_app(executor, config)), base_url="http://gw")
+            transport=httpx.ASGITransport(create_app(executor, config)),
+            base_url=f"http://127.0.0.1:{config.port}",
+            headers={"Content-Type": "application/json"})
         client.manager = manager
         made.append((client, executor, manager))
         return client
@@ -294,3 +297,82 @@ async def test_internal_stack_goes_to_the_log(api, caplog, monkeypatch):
     monkeypatch.setattr(StorageManager, "job_stats", lambda *a, **k: 1 / 0)
     await api.post("/v1/call/job_stats", json={})
     assert any(r.exc_info and r.exc_info[0] is ZeroDivisionError for r in caplog.records)
+
+
+# --- cross-origin and DNS rebinding (R20) ---
+
+def write_request(api, **headers):
+    return api.post("/v1/call/save_message", headers=headers,
+                    content=json.dumps(save("a")["args"]).encode())
+
+
+async def messages(api):
+    return (await api.post("/v1/call/get_messages", json={"session_id": "s"})).json()["result"]
+
+
+@pytest.mark.parametrize("content_type", [
+    "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x",
+    "text/plain; application/json", "application/jsonp", ""])
+async def test_post_must_be_json(api, content_type):
+    r = await write_request(api, **{"Content-Type": content_type})
+    assert r.status_code == 415
+    assert r.json()["error"]["code"] == "INVALID_ARGUMENT"
+    assert r.json()["ok"] is False and r.headers["x-request-id"] == r.json()["request_id"]
+    assert await messages(api) == []
+
+
+@pytest.mark.parametrize("path", ["/v1/call/job_stats", "/v1/batch", "/v1/admin/backup", "/v1/nope"])
+async def test_every_post_needs_a_content_type(api, path):
+    del api.headers["content-type"]
+    r = await api.post(path)
+    assert (r.status_code, r.json()["error"]["code"]) == (415, "INVALID_ARGUMENT")
+
+
+@pytest.mark.parametrize("content_type", ["application/json; charset=utf-8", "Application/JSON"])
+async def test_json_content_type_variants(api, content_type):
+    assert (await write_request(api, **{"Content-Type": content_type})).status_code == 200
+
+
+@pytest.mark.parametrize("host", [
+    "evil.example", "evil.example:8650", "127.0.0.1", "127.0.0.1:80", "127.0.0.1:8651",
+    "127.0.0.1.evil.example:8650", "::1:8650", ""])
+async def test_other_hosts_are_refused(api, host):
+    for r in [await write_request(api, Host=host),
+              await api.get("/v1/health", headers={"Host": host}),
+              await api.get("/v1/methods", headers={"Host": host}),
+              await api.get("/v1/nope", headers={"Host": host})]:
+        assert r.status_code == 403
+        assert r.json()["error"] == {"code": "INVALID_ARGUMENT", "message": "host not allowed"}
+    assert await messages(api) == []
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:8650", "localhost:8650", "LocalHost:8650", "[::1]:8650"])
+async def test_loopback_hosts_are_allowed(api, host):
+    assert (await write_request(api, Host=host)).status_code == 200
+    assert (await api.get("/v1/health", headers={"Host": host})).status_code == 200
+
+
+@pytest.mark.parametrize("port, allowed, refused", [
+    (9000, ["127.0.0.1:9000"], ["127.0.0.1:8650", "127.0.0.1"]),
+    (80, ["127.0.0.1:80", "127.0.0.1", "localhost", "[::1]"], ["127.0.0.1:8650"]),
+])
+async def test_allowed_port_comes_from_the_config(make_api, port, allowed, refused):
+    api = make_api(port=port)
+    for host, status in [(h, 200) for h in allowed] + [(h, 403) for h in refused]:
+        assert (await api.get("/v1/health", headers={"Host": host})).status_code == status, host
+
+
+async def test_no_cors_headers(api):
+    origin = {"Origin": "http://evil.example"}
+    preflight = {**origin, "Access-Control-Request-Method": "POST",
+                 "Access-Control-Request-Headers": "content-type"}
+    responses = [
+        await api.get("/v1/health", headers=origin),
+        await api.post("/v1/call/job_stats", json={}, headers=origin),
+        await write_request(api, **origin, **{"Content-Type": "text/plain"}),
+        await api.options("/v1/call/save_message", headers=preflight),
+        await api.options("/v1/batch", headers=preflight),
+    ]
+    for r in responses:
+        assert not [name for name in r.headers if name.startswith("access-control-") or name == "allow"]
+    assert not responses[-1].is_success and not responses[-2].is_success

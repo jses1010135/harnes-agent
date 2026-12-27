@@ -2,6 +2,11 @@
 
 Every response, errors included, is {"ok", "result" | "error", "request_id"}, and every
 request writes one JSON line to the "ctxstore.http" log.
+
+A web page in a local browser can reach a loopback port, so (R20) a POST must be
+application/json, which a browser sends cross-origin only after a preflight, and we answer
+none (no Access-Control-* headers); and Host must name this loopback port, which a DNS
+rebinding page's requests do not.
 """
 
 import asyncio
@@ -33,6 +38,23 @@ log = logging.getLogger(__name__)
 _Work = Callable[[], Awaitable[Callable[[], Any]]]
 
 
+def _allowed_hosts(port: int) -> frozenset[str]:
+    names = ("127.0.0.1", "localhost", "[::1]")
+    bare = names if port == 80 else ()  # browsers leave out the default port
+    return frozenset((*(f"{name}:{port}" for name in names), *bare))
+
+
+def _refusal(request: Request, hosts: frozenset[str]) -> tuple[int, str] | None:
+    """(status, message) if the request must not be served at all."""
+    if request.headers.get("host", "").lower() not in hosts:
+        return 403, "host not allowed"
+    if request.method == "POST":
+        media_type = request.headers.get("content-type", "").partition(";")[0]
+        if media_type.strip().lower() != "application/json":
+            return 415, "Content-Type must be application/json"
+    return None
+
+
 class _Record:
     """What the request's log line says about the call."""
 
@@ -46,10 +68,15 @@ def _render(body: dict, errors: str = "strict") -> bytes:
     return json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8", errors)
 
 
-async def _serve(request: Request, record: _Record, work: _Work) -> Response:
+async def _serve(
+    request: Request, hosts: frozenset[str], record: _Record, work: _Work
+) -> Response:
     request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
     code, status = "OK", 200
+    refusal = _refusal(request, hosts)
     try:
+        if refusal is not None:
+            raise StorageInvalidArgument(refusal[1])
         wire = await work()
         # A write has committed by now, so a failure here is not the caller's bad argument.
         try:
@@ -58,7 +85,8 @@ async def _serve(request: Request, record: _Record, work: _Work) -> Response:
             raise StorageInternalError(f"cannot send the result: {error}") from error
     except Exception as error:
         mapped = to_storage_error(error)
-        code, status = mapped.code, ERROR_HTTP_STATUS.get(mapped.code, 500)
+        code = mapped.code
+        status = refusal[0] if refusal else ERROR_HTTP_STATUS.get(code, 500)
         body = _error_body(mapped, request_id)
     log.info(json.dumps({
         "request_id": request_id,
@@ -135,6 +163,7 @@ def create_app(executor: Executor, config: StorageConfig) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     registry = executor.registry
     max_bytes = config.max_body_mb * 1024 * 1024
+    hosts = _allowed_hosts(config.port)
 
     async def read_arguments(request: Request) -> dict:
         args = _decode(await _read_object(request, max_bytes))
@@ -159,7 +188,7 @@ def create_app(executor: Executor, config: StorageConfig) -> FastAPI:
             result = await executor.call(method, args, timing=record.timing)
             return lambda: encode_result(method, result)
 
-        return await _serve(request, record, work)
+        return await _serve(request, hosts, record, work)
 
     @app.post("/v1/batch")
     async def batch(request: Request) -> Response:
@@ -173,7 +202,7 @@ def create_app(executor: Executor, config: StorageConfig) -> FastAPI:
             results = await executor.batch(ops, config.batch_max_ops, timing=record.timing)
             return lambda: [encode_result(op["method"], r) for op, r in zip(ops, results)]
 
-        return await _serve(request, record, work)
+        return await _serve(request, hosts, record, work)
 
     @app.get("/v1/methods")
     async def methods(request: Request) -> Response:
@@ -181,7 +210,7 @@ def create_app(executor: Executor, config: StorageConfig) -> FastAPI:
             listed = [m for m in registry.describe() if registry.get(m["name"]).http]
             return lambda: listed
 
-        return await _serve(request, _Record("methods", "read"), work)
+        return await _serve(request, hosts, _Record("methods", "read"), work)
 
     @app.get("/v1/health")
     async def health(request: Request) -> Response:
@@ -193,7 +222,7 @@ def create_app(executor: Executor, config: StorageConfig) -> FastAPI:
             result = await asyncio.to_thread(record.timing.wrap(executor.manager.health))
             return lambda: encode_result("health", result)
 
-        return await _serve(request, record, work)
+        return await _serve(request, hosts, record, work)
 
     @app.post("/v1/admin/backup")
     async def backup(request: Request) -> Response:
@@ -204,15 +233,15 @@ def create_app(executor: Executor, config: StorageConfig) -> FastAPI:
             await executor.backup(**args, timing=record.timing)
             return lambda: None
 
-        return await _serve(request, record, work)
+        return await _serve(request, hosts, record, work)
 
     @app.exception_handler(HTTPException)  # no such path, or the wrong HTTP method for it
     async def no_endpoint(request: Request, error: HTTPException) -> Response:
-        name = f"{request.method} {request.url.path}"
+        name = f"{request.method} {request.scope['path']}"
 
         async def work():
             raise StorageNotFoundError(f"no endpoint: {name}")
 
-        return await _serve(request, _Record(name, None), work)
+        return await _serve(request, hosts, _Record(name, None), work)
 
     return app
