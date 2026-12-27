@@ -325,3 +325,23 @@ async def test_connect_and_a_rediscovery_share_one_listing(fake_mcp, monkeypatch
         assert gateway.status() == {"l3": True, "ext": True}
     finally:
         await gateway.aclose()
+
+
+async def test_a_listing_that_raises_is_logged_and_leaves_others_up(fake_mcp, monkeypatch, caplog):
+    gateway = ToolGateway(_servers(fake_mcp.url), retry_interval=0)
+    discover = gateway._discover
+
+    async def broken(server):
+        if server == "ext":
+            raise RuntimeError("unexpected")
+        await discover(server)
+
+    monkeypatch.setattr(gateway, "_discover", broken)
+    try:
+        await gateway.connect()
+        assert gateway.status() == {"l3": True, "ext": False}
+        assert "l3__search" in _names(gateway.tools())
+        assert any("ext" in r.getMessage() and "unexpected" in r.getMessage()
+                   for r in caplog.records if r.levelname == "ERROR")
+    finally:
+        await gateway.aclose()

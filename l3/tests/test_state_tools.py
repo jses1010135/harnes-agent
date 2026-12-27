@@ -198,3 +198,18 @@ async def test_checkpoint_non_default_fields_roundtrip(call):
         assert checkpoint["type"] == "msgpack"
     [write] = got["pending_writes"]
     assert (write["task_path"], write["type"], write["idx"]) == ("a/b", "bytes", 3)
+
+
+async def test_large_checkpoint_over_mcp(cfg, l3_server):
+    """A long run's checkpoint is bigger than the MCP SDK's 4 MiB default request body."""
+    server = l3_server(build_registry(cfg))
+    blob = base64.b64encode(b"\x07" * (10 * 1024 * 1024)).decode()
+    async with Client(server.url("state-mcp")) as c:
+        sid = (await c.call_tool("state_session_create", {"meta": {}})).structured_content
+        rid = (await c.call_tool(
+            "state_run_create", {"run": {**sid, "status": "running"}})).structured_content
+        done = await c.call_tool("state_commit", {
+            "commit_id": "big", **rid, "checkpoint": _checkpoint(blob)})
+        got = await c.call_tool("state_checkpoint_get", {"thread_id": "t"})
+    assert done.structured_content["seqs"] == []
+    assert got.structured_content["checkpoint"] == blob

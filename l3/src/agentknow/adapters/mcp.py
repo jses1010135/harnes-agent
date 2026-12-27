@@ -16,6 +16,10 @@ from agentknow.app.errors import ToolError
 from agentknow.app.pipeline import CtxFactory, run_tool
 from agentknow.app.registry import ENDPOINTS, ToolRegistry, ToolSpec
 
+# Above the MCP SDK's 4 MiB, for L2's checkpoints of long runs; with base64 in L3's own
+# request to L4, still under L4's 32 MB body limit.
+MAX_REQUEST_BODY = 24 * 1024 * 1024
+
 
 class _PipelineTool(Tool):
     """A ToolSpec as fastmcp sees it.
@@ -78,7 +82,9 @@ def _endpoint_app(endpoint: str, registry: ToolRegistry, make_ctx: CtxFactory) -
     for spec in registry.for_endpoint(endpoint):
         server.add_tool(_tool(spec, registry, make_ctx))
     # "auto": on loopback, refuse foreign Host and Origin headers (DNS rebinding).
-    return server.http_app(path=f"/{endpoint}", host_origin_protection="auto")
+    return server.http_app(
+        path=f"/{endpoint}", host_origin_protection="auto",
+        max_request_body_size=MAX_REQUEST_BODY)
 
 
 def build_app(registry: ToolRegistry, make_ctx: CtxFactory) -> Starlette:

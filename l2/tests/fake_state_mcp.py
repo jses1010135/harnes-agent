@@ -172,6 +172,9 @@ def build_fake_state_mcp(store: InMemoryStateStore) -> FastMCP:
     return server
 
 
+L3_MAX_REQUEST = 24 * 1024 * 1024  # agentknow.adapters.mcp.MAX_REQUEST_BODY
+
+
 class LoopbackMcpServer:
     """A FastMCP server over Streamable HTTP on a loopback port; stop() and start() keep it."""
 
@@ -221,7 +224,8 @@ class FakeStateServer(LoopbackMcpServer):
     path = "/state-mcp"
 
     def __init__(self, store: InMemoryStateStore | None = None, **app_args):
-        super().__init__(**app_args)
+        # As L3 serves /state-mcp.
+        super().__init__(**{"max_request_body_size": L3_MAX_REQUEST, **app_args})
         self.store = store or InMemoryStateStore()
 
     def build(self) -> FastMCP:

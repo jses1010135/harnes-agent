@@ -13,7 +13,7 @@ from agentloop.mcp.state_store import (
     StateNotFound,
     StateUnavailable,
 )
-from fake_state_mcp import FakeStateServer, free_port
+from fake_state_mcp import L3_MAX_REQUEST, FakeStateServer, free_port
 
 
 @pytest.fixture
@@ -45,6 +45,7 @@ async def l3_store_down():
 
 
 EV = [{"type": "progress", "ts": "t", "data": {}}]
+TOO_BIG = b"x" * (L3_MAX_REQUEST * 3 // 4 + 1024)  # more than L3 takes, once in base64
 
 
 async def _run(store, **fields):
@@ -400,11 +401,11 @@ async def test_l3_error_codes(fake_server, code, expected):
 
 
 async def test_request_too_large_is_not_unavailability(fake_server):
-    """L3 takes 4 MiB a request. Retrying cannot help, so it is not L3 being down."""
+    """L3 takes 24 MiB a request. Retrying cannot help, so it is not L3 being down."""
     store = L3StateStore(fake_server.url)
     try:
         _, rid = await _run(store)
-        big = _checkpoint("1", payload=b"x" * 4 * 1024 * 1024)
+        big = _checkpoint("1", payload=TOO_BIG)
         with pytest.raises(StateError) as caught:
             await store.commit("c", rid, checkpoint=big)
         assert type(caught.value) is StateError and caught.value.code == "TOO_LARGE"
@@ -417,7 +418,7 @@ async def test_answers_larger_than_the_request_limit_are_read(fake_server):
     store = L3StateStore(fake_server.url)
     try:
         _, rid = await _run(store)
-        data = {"text": "x" * 3 * 1024 * 1024}
+        data = {"text": "x" * 13 * 1024 * 1024}
         for commit_id in ("a", "b"):
             await store.commit(commit_id, rid, events=[{"type": "progress", "ts": "t", "data": data}])
         assert [e["data"] for e in await store.events_read(rid, 0)] == [data, data]
@@ -456,7 +457,7 @@ async def test_timeout_and_too_large_do_not_break_calls_in_flight(fake_server):
             await store._call("state_session_get", {"session_id": sid}, 0.1)
         assert caught.value.code == "TIMEOUT"
         with pytest.raises(StateError) as caught:
-            await store.commit("c", rid, checkpoint=_checkpoint("1", payload=b"x" * 4 * 1024 * 1024))
+            await store.commit("c", rid, checkpoint=_checkpoint("1", payload=TOO_BIG))
         assert caught.value.code == "TOO_LARGE"
         with pytest.raises(StateNotFound):
             await store.events_read("nope", 0)

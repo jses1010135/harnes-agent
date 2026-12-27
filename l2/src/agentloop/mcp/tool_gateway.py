@@ -139,7 +139,15 @@ class ToolGateway:
         task = self._retries.get(server)
         if task is None or task.done():
             task = self._retries[server] = asyncio.create_task(self._discover(server))
+            task.add_done_callback(lambda done: self._listed(server, done))
         return task
+
+    def _listed(self, server: str, task: asyncio.Task) -> None:
+        """A listing that raised for a reason of its own: the server stays down."""
+        if task.cancelled() or task.exception() is None:
+            return
+        log.error("listing the tools of MCP server %s failed: %r", server, task.exception())
+        self._down(server)
 
     def _rediscovery(self, server: str) -> asyncio.Task | None:
         """The listing of a server that needs one, unless the last was too recent."""

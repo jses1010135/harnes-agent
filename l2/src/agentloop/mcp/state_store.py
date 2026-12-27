@@ -438,7 +438,7 @@ class InMemoryStateStore:
 
 _CALL_TIMEOUT = 60.0  # above L3's own tool timeout, so that its TIMEOUT arrives first
 _PROBE_TIMEOUT = 5.0
-_MAX_REQUEST = 4 * 1024 * 1024  # L3 keeps the MCP SDK's limit on a request body
+_MAX_REQUEST = 24 * 1024 * 1024  # L3's limit on a request body (above the MCP SDK's 4 MiB)
 _ENVELOPE = 1024  # room for the JSON-RPC around the arguments
 _REPLY_CODES = {INVALID_PARAMS: "INVALID_ARGUMENT", METHOD_NOT_FOUND: "METHOD_NOT_FOUND"}
 
