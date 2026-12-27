@@ -108,8 +108,8 @@ class JobsMixin:
     def requeue_stale_jobs(self, timeout_seconds: int = 600, *, max_attempts: int = 3) -> int:
         """Take back the running jobs not updated for that long; returns how many.
 
-        Losing a job counts as an attempt: one that reaches max_attempts fails for good,
-        so that a job which kills its worker does not loop forever.
+        The claim already counted the attempt. A job claimed max_attempts times fails for
+        good, so that one which kills its worker does not loop forever.
         """
         if timeout_seconds < 0:
             raise ValueError("timeout_seconds must not be negative")
@@ -117,9 +117,9 @@ class JobsMixin:
             raise ValueError("max_attempts must be at least 1")
         with self._write() as conn:
             return conn.execute(
-                "UPDATE jobs SET attempts = attempts + 1, claimed_by = NULL, updated_at = :now,"
-                " status = CASE WHEN attempts + 1 >= :max THEN 'failed' ELSE 'queued' END,"
-                " error = CASE WHEN attempts + 1 >= :max THEN 'stale: worker lost' ELSE error END"
+                "UPDATE jobs SET claimed_by = NULL, updated_at = :now,"
+                " status = CASE WHEN attempts >= :max THEN 'failed' ELSE 'queued' END,"
+                " error = CASE WHEN attempts >= :max THEN 'stale: worker lost' ELSE error END"
                 " WHERE status = 'running' AND updated_at < :cutoff",
                 {"now": now_iso(), "max": max_attempts,
                  "cutoff": days_ago_iso(timeout_seconds / 86400)},

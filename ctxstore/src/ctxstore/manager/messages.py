@@ -11,6 +11,14 @@ _TRANSIENT = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRU
 MESSAGE_COLUMNS = "id, session_id, role, content, scope, kind, consolidated, metadata, created_at"
 
 
+def to_json(value) -> str:
+    """JSON text of a caller's value; ValueError if it has no JSON form."""
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, OverflowError) as error:
+        raise ValueError(f"not JSON serialisable: {error}") from None
+
+
 def message_row(row: sqlite3.Row) -> dict:
     return {**dict(row), "metadata": json.loads(row["metadata"])}
 
@@ -33,7 +41,7 @@ class MessagesMixin:
             cursor = conn.execute(
                 "INSERT INTO messages(session_id, role, content, scope, kind, metadata)"
                 " VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, role, content, scope, kind, json.dumps(metadata or {}, ensure_ascii=False)),
+                (session_id, role, content, scope, kind, to_json(metadata or {})),
             )
             return cursor.lastrowid
 

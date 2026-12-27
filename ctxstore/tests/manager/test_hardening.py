@@ -164,7 +164,6 @@ def test_execute_query_transient_codes_propagate(store, monkeypatch, code):     
     lambda s: s.replace_chunks("u", None),
     lambda s: s.replace_chunks("u", [{"text": "t"}]),
     lambda s: s.replace_chunks("u", [{"embedding": [0, 0, 0, 0]}]),
-    lambda s: s.replace_chunks("u", [{"text": "t", "embedding": None}]),
 ])
 def test_bad_search_input_is_value_error(store, call):                   # F11
     with pytest.raises(ValueError):

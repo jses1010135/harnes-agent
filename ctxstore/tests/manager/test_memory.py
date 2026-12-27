@@ -1,6 +1,7 @@
 import pytest
 
 from ctxstore.errors import StorageNotFoundError
+from ctxstore.timeutil import days_ago_iso
 from helpers import backdate
 
 
@@ -56,8 +57,8 @@ def test_fact_defaults(store):
     [fact] = store.get_facts("user:u1")
     assert fact["valid_from"].endswith("Z")
     assert (fact["entities"], fact["source_message_ids"], fact["confidence"]) == ([], [], None)
-    [hit] = store.search_vector([0.0] * 4, module="memory")
-    assert (hit["item_uri"], hit["score"]) == (uri, 0)
+    assert store.search_vector([0.0] * 4, module="memory") == []
+    assert [h["item_uri"] for h in store.search_fts("a", module="memory")] == [uri]
 
 
 def test_get_facts_newest_first_by_scope_and_limit(store):
@@ -79,6 +80,13 @@ def test_get_facts_newest_first_by_scope_and_limit(store):
     {"scope": "s", "statement": "x", "source_message_ids": 1},
     {"scope": "s", "statement": "x", "confidence": "high"},
     {"scope": "s", "statement": "x", "confidence": float("nan")},
+    {"scope": "s", "statement": "x", "confidence": True},
+    {"scope": "s", "statement": "x", "confidence": -0.1},
+    {"scope": "s", "statement": "x", "confidence": 1.1},
+    {"scope": "s", "statement": "x", "confidence": 10**400},
+    {"scope": "s", "statement": "x", "entities": [object()]},
+    {"scope": "s", "statement": "x", "entities": [{(1, 2): 3}]},
+    {"scope": "s", "statement": "x", "source_message_ids": [b"1"]},
     {"scope": "s", "statement": "x", "valid_from": 1},
     {"scope": "s", "statement": "x", "embedding": [1.0]},
 ])
@@ -138,7 +146,7 @@ def test_purge_keeps_recent_and_unconsolidated(store):
     assert store.purge_messages(30) == 1
     assert store.purge_messages(30) == 0
     assert [m["id"] for m in store.list_messages("session:s1")] == [pending, recent]
-    for bad in (-1, 10**9, "30"):
+    for bad in (-1, 10**9, "30", 1.5, True, None):
         with pytest.raises(ValueError):
             store.purge_messages(bad)
 
@@ -171,3 +179,42 @@ def test_method_kinds(store):
         "save_fact": "write", "mark_consolidated": "idempotent", "invalidate_fact": "idempotent",
         "purge_messages": "idempotent", "get_unconsolidated_messages": "read",
         "get_facts": "read", "list_messages": "read"}
+
+
+def test_purge_far_past_cutoff_deletes_nothing(store):
+    store.mark_consolidated([store.save_message("s1", "assistant", "recent")])
+    assert store.purge_messages(400000) == 0
+    assert days_ago_iso(400000).startswith("0")
+
+
+@pytest.mark.parametrize("confidence", [0, 1])
+def test_confidence_bounds_are_allowed(store, confidence):
+    store.save_fact({"scope": "s", "statement": "x", "confidence": confidence})
+    assert store.get_facts("s")[0]["confidence"] == confidence
+
+
+def test_get_facts_orders_by_creation_time(store):
+    a, b = (store.save_fact({"scope": "s", "statement": x}) for x in "ab")
+    backdate(store, "memory_facts", "created_at", days=1, where=f"uri = '{b}'")
+    assert [f["uri"] for f in store.get_facts("s")] == [a, b]
+
+
+def test_invalidated_fact_is_not_searchable(store):
+    vector = [1.0, 0.0, 0.0, 0.0]
+    old = store.save_fact({"scope": "s", "statement": "發票用 UTC", "embedding": vector})
+    new = store.save_fact({"scope": "s", "statement": "發票用台北時間", "embedding": vector})
+    store.invalidate_fact(old)
+    store.invalidate_fact(old)
+    assert [h["item_uri"] for h in store.search_fts("發票")] == [new]
+    assert [h["item_uri"] for h in store.search_vector(vector)] == [new]
+    for table in ("chunks", "chunks_vec"):
+        assert store._conn().execute(f"select count(*) from {table}").fetchone()[0] == 1
+    assert store.get_item(old) is not None
+
+
+def test_unserialisable_message_values(store):
+    for metadata in ({"x": object()}, {(1, 2): 3}):
+        with pytest.raises(ValueError):
+            store.save_message("s1", "user", "x", metadata=metadata)
+    with pytest.raises(ValueError):
+        store.list_messages("session:s1", metadata_filter={"n": 10**400})

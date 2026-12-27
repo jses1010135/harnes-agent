@@ -61,7 +61,10 @@ class SearchMixin:
 
     @method("idempotent")
     def replace_chunks(self, item_uri: str, chunks: list[dict]) -> None:
-        """Replace all chunks of an existing item; each chunk is {text, span, embedding}."""
+        """Replace all chunks of an existing item; each chunk is {text, span, embedding}.
+
+        A chunk whose embedding is None gets no vector row: only search_fts finds it.
+        """
         # Build every row before writing, so a bad chunk leaves the old ones in place.
         if not isinstance(chunks, list):
             raise ValueError(f"chunks must be a list, not {type(chunks).__name__}")
@@ -75,7 +78,7 @@ class SearchMixin:
                 chunk["text"],
                 self._tokenize(chunk["text"]),
                 None if span is None else json.dumps(span, ensure_ascii=False, allow_nan=False),
-                self._pack_vector(chunk["embedding"]),
+                None if chunk["embedding"] is None else self._pack_vector(chunk["embedding"]),
             ))
         with self._write() as conn:
             item = conn.execute("SELECT module FROM items WHERE uri = ?", (item_uri,)).fetchone()
@@ -91,10 +94,11 @@ class SearchMixin:
                 conn.execute(
                     "INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)", (chunk_id, tokens)
                 )
-                conn.execute(
-                    "INSERT INTO chunks_vec(rowid, embedding, module) VALUES (?, ?, ?)",
-                    (chunk_id, vector, item["module"]),
-                )
+                if vector is not None:
+                    conn.execute(
+                        "INSERT INTO chunks_vec(rowid, embedding, module) VALUES (?, ?, ?)",
+                        (chunk_id, vector, item["module"]),
+                    )
 
     @method("read")
     def search_fts(

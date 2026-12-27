@@ -1,12 +1,12 @@
 """Memory: facts with a validity period, and the retention of messages."""
 
 import json
-import math
 import re
 import uuid
 
 from ctxstore.errors import StorageNotFoundError
-from ctxstore.manager.messages import MESSAGE_COLUMNS, message_row
+from ctxstore.manager.messages import MESSAGE_COLUMNS, message_row, to_json
+from ctxstore.manager.search import delete_chunks
 from ctxstore.registry import method
 from ctxstore.timeutil import days_ago_iso, now_iso
 
@@ -30,10 +30,9 @@ def _check_fact(fact: dict) -> None:
     if fact.get("valid_from") is not None and not isinstance(fact["valid_from"], str):
         raise ValueError("fact valid_from must be a string")
     confidence = fact.get("confidence")
-    if confidence is not None and not (
-        isinstance(confidence, (int, float)) and math.isfinite(confidence)
-    ):
-        raise ValueError("fact confidence must be a finite number")
+    # The range comparison also refuses NaN and infinity.
+    if confidence is not None and not (type(confidence) in (int, float) and 0 <= confidence <= 1):
+        raise ValueError("fact confidence must be a number between 0 and 1")
 
 
 def _fact(row) -> dict:
@@ -56,12 +55,8 @@ class MemoryMixin:
         scope, statement = fact["scope"], fact["statement"]
         uri = f"mem://{scope}/f_{uuid.uuid4().hex[:12]}"
         entities, sources = (
-            json.dumps(fact.get(key) or [], ensure_ascii=False, allow_nan=False)
-            for key in ("entities", "source_message_ids")
+            to_json(fact.get(key) or []) for key in ("entities", "source_message_ids")
         )
-        embedding = fact.get("embedding")
-        if embedding is None:
-            embedding = [0.0] * self.embedding_dim
         with self._write() as conn:
             conn.execute(
                 "INSERT INTO memory_facts(uri, scope, statement, entities, valid_from,"
@@ -70,14 +65,17 @@ class MemoryMixin:
                  fact.get("confidence")),
             )
             self.upsert_item({"uri": uri, "module": "memory", "kind": "fact", "l0": statement})
-            self.replace_chunks(uri, [{"text": statement, "embedding": embedding}])
+            self.replace_chunks(uri, [{"text": statement, "embedding": fact.get("embedding")}])
         return uri
 
     @method("idempotent")
     def invalidate_fact(
         self, uri: str, *, at: str | None = None, superseded_by: str | None = None
     ) -> None:
-        """Mark a fact as no longer valid. Without `at`, an earlier time is kept."""
+        """Mark a fact as no longer valid and stop search from finding it.
+
+        Without `at`, an earlier time is kept.
+        """
         if at is not None and not isinstance(at, str):
             raise ValueError("at must be a string")
         with self._write() as conn:
@@ -87,6 +85,7 @@ class MemoryMixin:
             ).rowcount
             if not updated:
                 raise StorageNotFoundError(f"no fact: {uri}")
+            delete_chunks(conn, "item_uri = ?", (uri,))
             if superseded_by is not None:
                 self.add_edges([{"src_uri": superseded_by, "dst_uri": uri, "rel": "supersedes"}])
 
@@ -96,7 +95,7 @@ class MemoryMixin:
         _check_limit(limit)
         rows = self._conn().execute(
             "SELECT * FROM memory_facts WHERE scope = ? AND (? OR invalid_at IS NULL)"
-            " ORDER BY rowid DESC LIMIT ?",
+            " ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (scope, bool(include_invalid), limit),
         ).fetchall()
         return [_fact(row) for row in rows]
@@ -172,5 +171,8 @@ class MemoryMixin:
                     raise ValueError(f"metadata_filter value of {key} must be a string or number")
                 sql += " AND json_extract(metadata, '$.' || ?) = ?"
                 params += (key, value)
-        rows = self._conn().execute(sql + " ORDER BY id LIMIT ?", (*params, limit)).fetchall()
+        try:
+            rows = self._conn().execute(sql + " ORDER BY id LIMIT ?", (*params, limit)).fetchall()
+        except OverflowError as error:
+            raise ValueError(f"number too large: {error}") from None
         return [message_row(row) for row in rows]

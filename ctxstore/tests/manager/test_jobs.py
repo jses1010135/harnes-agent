@@ -64,7 +64,7 @@ def test_requeue_stale(store):
     assert store.requeue_stale_jobs(600) == 0
     assert store.job_stats()["queued"] == 1
     job = store.claim_job("w2")
-    assert (job["id"], job["claimed_by"], job["attempts"]) == (jid, "w2", 3)
+    assert (job["id"], job["claimed_by"], job["attempts"]) == (jid, "w2", 2)
 
 
 def test_fail_waits_before_retry(store):
@@ -140,22 +140,17 @@ def _claim_and_lose(store, worker_id, jid, max_attempts):
     return store.requeue_stale_jobs(600, max_attempts=max_attempts)
 
 
-def test_stale_job_counts_an_attempt_and_fails_at_the_limit(store):
+def test_stale_job_fails_once_its_claims_reach_the_limit(store):
     jid = store.enqueue_job("code", "k", {}, dedupe_key="k")
     assert _claim_and_lose(store, "w1", jid, 2) == 1
+    row = store._conn().execute("select status, attempts, error, claimed_by from jobs").fetchone()
+    assert tuple(row) == ("queued", 1, None, None)
+    assert _claim_and_lose(store, "w2", jid, 2) == 1
     row = store._conn().execute(
         "select status, attempts, error, claimed_by, run_after from jobs").fetchone()
     assert tuple(row) == ("failed", 2, "stale: worker lost", None, None)
-    assert store.claim_job("w2") is None
+    assert store.claim_job("w3") is None
     assert store.enqueue_job("code", "k", {}, dedupe_key="k") is not None
-
-
-def test_job_claimed_and_lost_twice_fails(store):
-    jid = store.enqueue_job("code", "k", {})
-    _claim_and_lose(store, "w1", jid, 3)
-    assert store.job_stats()["queued"] == 1
-    _claim_and_lose(store, "w2", jid, 3)
-    assert store.job_stats() == {"queued": 0, "running": 0, "done": 0, "failed": 1}
 
 
 @pytest.mark.parametrize("finish", [

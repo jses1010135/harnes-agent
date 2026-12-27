@@ -107,3 +107,14 @@ def test_delete_items_prefix_is_literal(store):       # Review Focus 4
     _item(store, "code://axb/f", "x"); _item(store, "code://a_b/f", "y")
     assert store.delete_items("code://a_b/") == 1
     assert store.get_item("code://axb/f")
+
+
+def test_chunk_without_embedding_is_fts_only(store):
+    store.upsert_item({"uri": "doc://a", "module": "docs", "kind": "file"})
+    store.replace_chunks("doc://a", [
+        {"text": "alpha", "embedding": None}, {"text": "beta", "embedding": [1.0, 0, 0, 0]}])
+    assert [h["text"] for h in store.search_vector([1.0, 0, 0, 0])] == ["beta"]
+    assert [h["text"] for h in store.search_fts("alpha")] == ["alpha"]
+    store.upsert_item({"uri": "doc://a", "module": "code", "kind": "file"})
+    assert store.delete_items("doc://a") == 1
+    assert store.search_fts("alpha") == []
