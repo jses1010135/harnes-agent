@@ -1283,6 +1283,14 @@ class _Store(InMemoryStateStore):
     def __init__(self, rnd, refusals):
         super().__init__()
         self._rnd, self._refusals, self.calm = rnd, refusals, False
+        self.refused_ends: set[str] = set()  # children an event of whose end was refused
+
+    def _note_refused(self, events):
+        for data in (ev["data"] for ev in events):
+            if "summary" in data:  # subagent.finished
+                self.refused_ends.add(data["run_id"])
+            elif "_run_id" in data and data.get("status") in ("completed", "failed", "aborted"):
+                self.refused_ends.add(data["_run_id"])
 
     async def commit(self, commit_id, run_id, **kwargs):
         await asyncio.sleep(self._rnd.random() * .001)
@@ -1290,6 +1298,7 @@ class _Store(InMemoryStateStore):
         # Nor the few small events a recovery adds, which come without fields.
         if (holds and kwargs.get("run_fields") and commit_id not in self._commits and not self.calm
                 and self._rnd.random() < self._refusals):
+            self._note_refused(kwargs.get("events") or ())
             raise StateError("TOO_LARGE", "too large")
         seqs = await super().commit(commit_id, run_id, **kwargs)
         if not self.calm and self._rnd.random() < .02:
@@ -1430,8 +1439,17 @@ async def _probe(seed):
             if child["run_id"] in ids:
                 own = [ev for ev in log if ev["run_id"] == child["run_id"]
                        and ev["type"] == "run.status"]
-                assert own[-1]["data"]["status"] == child["status"]
                 about = [ev["type"] for ev in log if ev["data"].get("run_id") == child["run_id"]]
+                said = own[-1]["data"]["status"] if own else None
+                if child["run_id"] in store.refused_ends and (
+                        said in (None, *ACTIVE_STATUSES) or "subagent.finished" not in about):
+                    # Its end was refused, more than once: it is missing in the log, but the
+                    # child is over all the same, and its root was not held up by it.
+                    assert child["status"] not in ACTIVE_STATUSES
+                    assert (await store.run_get(rid))["status"] in ("completed", "failed")
+                    assert about.count("subagent.finished") <= 1
+                    continue
+                assert said == child["status"]
                 assert about.count("subagent.finished") == 1
                 if not refusals:
                     assert about == ["subagent.spawned", "subagent.finished"]
