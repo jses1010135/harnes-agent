@@ -1,6 +1,7 @@
 """The LLM interface of the agent loop, and Claude behind it on the official SDK (D3, D4)."""
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, NotRequired, Protocol, TypedDict
 
@@ -11,11 +12,18 @@ from referencing import Registry
 
 from agentloop.config import LLMConfig
 
+log = logging.getLogger(__name__)
+
 BETAS = ("server-side-fallback-2026-07-01", "compact-2026-01-12")
 _RESENDS = 2
 _MAX_ERROR = 500
 # How the SDK's ValueError for a tool call's input it cannot parse begins.
 _BAD_TOOL_JSON = "Unable to parse tool parameter JSON"
+# The API's 400 for a thinking block whose system prompt, tools or earlier messages are not
+# those it was made with. It has no error code; this sentence is what the API's documentation
+# says to go by. The beta is that of the setting that has such blocks left out.
+_FOREIGN_THINKING = "The block is bound to a different conversation"
+_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 
 OnDelta = Callable[[str, str], Awaitable[None]]  # ("text" | "thinking", fragment)
 
@@ -44,6 +52,10 @@ class LLMRefusal(LLMError):
     def __init__(self, stop_details: dict | None = None):
         super().__init__("the model refused the request")
         self.stop_details = stop_details
+
+
+class _ForeignThinking(LLMError):
+    """The API refused the request for _FOREIGN_THINKING."""
 
 
 class LLMClient(Protocol):
@@ -123,7 +135,16 @@ class AnthropicLLM:
         discarded_usage: list[Usage] = []
         for resends_left in range(_RESENDS, -1, -1):
             try:
-                response = await self._once(request, on_delta, output_schema is not None)
+                try:
+                    response = await self._once(request, on_delta, output_schema is not None)
+                except _ForeignThinking as refused:
+                    if _BINDING_BETA in request["betas"]:
+                        raise
+                    # Better without that thinking than not at all. Only on this request: it
+                    # must not hide that a thread's prefix changes.
+                    log.warning("sent again without the thinking the API refuses: %s", refused)
+                    request = _without_foreign_thinking(request)
+                    response = await self._once(request, on_delta, output_schema is not None)
                 response["usage"] = _total([*discarded_usage, response["usage"]])
                 return response
             except _Discard as discarded:
@@ -198,7 +219,15 @@ class AnthropicLLM:
                        getattr(self._client, "auth_token", None)):
             if secret:
                 text = text.replace(secret, "***")
-        return LLMError(text[:_MAX_ERROR])
+        foreign = (isinstance(error, anthropic.BadRequestError)
+                   and _FOREIGN_THINKING in (error.api_message or ""))
+        return (_ForeignThinking if foreign else LLMError)(text[:_MAX_ERROR])
+
+
+def _without_foreign_thinking(request: dict) -> dict:
+    return {**request, "betas": [*request["betas"], _BINDING_BETA],
+            "thinking": {**request["thinking"],
+                         "block_binding": {"prefix_mismatch_behavior": "drop_block"}}}
 
 
 def _concerns_credentials(error: Exception) -> bool:

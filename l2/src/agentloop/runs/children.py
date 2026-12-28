@@ -94,9 +94,10 @@ class RunChildren(RunDriver):
             run.pending, parent.pending = [*parent.pending, self._event(
                 parent, "subagent.spawned",
                 {"run_id": run.run_id, "task": task, "loop": loop})], []
+            chosen = await self._chosen_tools(run)
             async with self._lock(run.run_id):
                 await self._set_status(run, "running", fields={
-                    "thread_id": run.thread_id, "loop_history": run.loop_history})
+                    "thread_id": run.thread_id, "loop_history": run.loop_history, **chosen})
             run.usage.start()
             status, text = await self._outcome(run)
             detail = None
@@ -213,7 +214,7 @@ class RunChildren(RunDriver):
                     # Its end was refused with the rest; the root's log has it as it was.
                     run.bare_failure = True
                     await self._send(run, {key: run.record.get(key) for key in (
-                        "status", "pause_reason", "detail", "usage")}, None)
+                        "status", "pause_reason", "detail", "usage", "tools")}, None)
                 else:
                     log.error("child run %s: its end cannot be stored: %s", run_id, error)
                 await self._ended(run)
@@ -225,7 +226,7 @@ class RunChildren(RunDriver):
         that got into the log, else aborted. The root starts another, if it goes on."""
         over = said if said and said["status"] not in ACTIVE_STATUSES else {"status": "aborted"}
         await self._send(child, {"status": over["status"], "pause_reason": None,
-                                 "detail": over.get("detail")}, None)
+                                 "detail": over.get("detail"), "tools": None}, None)
 
     async def _settle_children(self, run: Run) -> None:
         """For a root of an earlier process, under its lock: abort the children that were at

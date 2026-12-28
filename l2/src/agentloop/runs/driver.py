@@ -11,10 +11,11 @@ stores the choice, with loop.selected. The Router is asked in the run's task, be
 graph goes on; until then what the user adds is kept in edits only, as the thread it belongs
 in is not known.
 
-A thread's system prompt, with what L3 remembers, is made as the thread begins, and stored in
-the run's record before the first request (_begin_thread). It stays as it is for as long as
-the thread does: another one would not go with the thinking blocks and the cached prefix of
-the requests before. Another loop's thread gets one of its own; sub-agents have their root's.
+A thread's system prompt, with what L3 remembers, and its tool definitions are made as the
+thread begins, and stored in the run's record before the first request (_begin_thread). They
+stay as they are for as long as the thread does: with others the API would refuse the thinking
+blocks of the requests before, and the cached prefix would be lost. Another loop's thread gets
+its own; sub-agents have their root's system prompt, and tool definitions of their own.
 """
 
 import asyncio
@@ -94,7 +95,7 @@ class RunDriver(RunThreads):
                     if not await self._route(run):
                         return
                     continue  # it may have been stopped or edited meanwhile
-                if run.system_prompt is None:
+                if run.system_prompt is None or run.tools is None:
                     await self._begin_thread(run)
                     continue  # likewise
                 graph = graph or self._graph(run)
@@ -198,12 +199,19 @@ class RunDriver(RunThreads):
         return run.loop
 
     async def _begin_thread(self, run: Run) -> None:
-        """Make the system prompt of the run's thread, and store it."""
-        memory = await self._remembered(run.session_id)
-        text = system_prompt(memory, [run.record["prompt"], *run.edits])
+        """Make what the run's thread lacks of its system prompt and tool definitions, and
+        store it."""
+        async def prompt() -> dict:
+            memory = await self._remembered(run.session_id)
+            text = system_prompt(memory, [run.record["prompt"], *run.edits])
+            return {"system_prompt": {"thread_id": run.thread_id, "text": text}}
+
+        makers = [prompt()] if run.system_prompt is None else []
+        if run.tools is None:
+            makers.append(self._chosen_tools(run))
+        made = await asyncio.gather(*makers)
         async with self._lock(run.run_id):
-            await self._commit(run, {
-                "system_prompt": {"thread_id": run.thread_id, "text": text}}, events=[])
+            await self._commit(run, {k: v for each in made for k, v in each.items()}, events=[])
 
     async def _remembered(self, session_id: str) -> dict | None:
         """L3's memory_context, or None: a run goes on without it."""

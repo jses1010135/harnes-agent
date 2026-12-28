@@ -106,6 +106,22 @@ def _file_of(uri: str) -> str:
     return uri.partition("://")[2].partition("#")[0].partition("/")[2]
 
 
+def _listed(deps: LoopDeps) -> dict[str, ToolInfo]:
+    """The tools the run may use now, by name."""
+    infos = {t["name"]: t for t in deps.tools.tools(for_subagent=deps.for_subagent)}
+    if deps.spawn is not None:
+        infos[SPAWN] = spawn_tool()
+    return infos
+
+
+def definitions(deps: LoopDeps) -> list[dict]:
+    """The tools as the model is told of them. To be asked for once per thread and kept: the
+    API refuses a thread's thinking blocks if the tools sent before them have changed. They
+    allow nothing: whether a call may run is decided when it is made."""
+    return [{"name": t["name"], "description": t["description"],
+             "input_schema": t["input_schema"]} for t in _listed(deps).values()]
+
+
 def build_react(deps: LoopDeps) -> StateGraph:
     graph = StateGraph(AgentState)
     add_react(graph, deps)
@@ -125,12 +141,6 @@ def add_react(
         if activity:
             await deps.emit("progress", {"mode": "activity", "label": label})
 
-    def listed() -> dict[str, ToolInfo]:
-        infos = {t["name"]: t for t in deps.tools.tools(for_subagent=deps.for_subagent)}
-        if deps.spawn is not None:
-            infos[SPAWN] = spawn_tool()
-        return infos
-
     def barred(name: str) -> bool:
         """Whether this run may not use the tool, whatever the arguments: spawn_subagent where
         none may be started, and for a sub-agent what needs an approval, a dry run of code_edit
@@ -146,9 +156,6 @@ def add_react(
 
     async def agent(state: AgentState) -> dict:
         await stop_at_limit(deps)
-        await deps.tools.refresh()
-        tools = [{"name": t["name"], "description": t["description"],
-                  "input_schema": t["input_schema"]} for t in listed().values()]
         step_id = uuid.uuid4().hex
 
         async def on_delta(kind: str, text: str) -> None:
@@ -156,7 +163,8 @@ def add_react(
             await deps.emit(event, {"step_id": step_id, "text": text, "final": False})
 
         response = await deps.llm.complete(
-            system=deps.system, messages=conversation(state), tools=tools, on_delta=on_delta)
+            system=deps.system, messages=conversation(state), tools=deps.definitions,
+            on_delta=on_delta)
         size = response["context_tokens"]
         if response["compacted"]:
             before = 0 if state["opening"] is not None else state.get("context_tokens")
@@ -187,6 +195,7 @@ def add_react(
             text = TRUNCATED_CALL if cut_off else REPEATED_ID
             results = [tool_result(call, text, True) for call in calls]
             return turn(*added, {"role": "user", "content": results})
+        await deps.tools.refresh()  # what the calls need is decided by what is listed now
         return turn(*added)
 
     def after_agent(state: AgentState) -> str:
@@ -228,7 +237,7 @@ def add_react(
         code_edit is only tried out. A tool not listed is not asked about: how to ask, and
         what to send, is not known."""
         await deps.tools.refresh()
-        infos = listed()
+        infos = _listed(deps)
         approvals, failed = [], {}
         for call in calls:
             name, args = call["name"], call["input"]
@@ -276,7 +285,7 @@ def add_react(
     def sendable_edit(name: str, used: dict) -> bool:
         """An edit that can be previewed is sent only if the user saw one, bound to the file
         as it was then. to_ask sees to that; this is for the case that it did not."""
-        info = listed().get(name)
+        info = _listed(deps).get(name)
         if info is not None and info["approval"] != "unless_dry_run":
             return True
         send = used["send"]
@@ -344,7 +353,7 @@ def add_react(
     async def tools(state: AgentState) -> dict:
         """Every call of the last turn, in order; their results are one user message. None
         of them, if one lacks an approval: the turn goes back to approve."""
-        infos = listed()
+        infos = _listed(deps)
         calls = tool_calls(state["messages"][-1])
         decisions = state["decisions"]
         if any(lacks_approval(call, decisions.get(call["id"]) or {}) for call in calls):

@@ -60,8 +60,8 @@ def TRANSIENT(ev: Event) -> bool:
 
 def shown(run: dict) -> dict:
     """A run's record as the API gives it: without its system prompt, which is long and holds
-    what L3 remembers."""
-    return {key: value for key, value in run.items() if key != "system_prompt"}
+    what L3 remembers, and without its tool definitions, which are the MCP servers' own."""
+    return {key: value for key, value in run.items() if key not in ("system_prompt", "tools")}
 
 
 class ApiError(Exception):

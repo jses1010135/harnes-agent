@@ -21,4 +21,6 @@ class LoopDeps:
     approvals: Approvals = field(default_factory=Approvals)  # the run's; none are given here
     # (task, loop) -> a sub-agent's answer, or SubagentError. None where none may be started.
     spawn: Callable[[str, str], Awaitable[str]] | None = None
+    # The tool definitions of the thread, sent with each of its requests (react.definitions).
+    definitions: list[dict] = field(default_factory=list)
     for_subagent: bool = False  # whether this run is one: it can ask for no approval

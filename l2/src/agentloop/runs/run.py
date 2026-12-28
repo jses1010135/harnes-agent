@@ -1,6 +1,7 @@
 """A run as it stands in memory, read from its record."""
 
 import asyncio
+import json
 
 from agentloop.config import LimitsConfig
 from agentloop.llm.client import Usage as LLMUsage
@@ -84,6 +85,16 @@ class Run:
             return self.parent.system_prompt
         stored = self.record.get("system_prompt") or {}
         return stored.get("text") if stored.get("thread_id") == self.thread_id else None
+
+    @property
+    def tools(self) -> list[dict] | None:
+        """The tool definitions of its present thread, once they are chosen."""
+        stored = self.record.get("tools") or {}
+        return json.loads(stored["json"]) if stored.get("thread_id") == self.thread_id else None
+
+    def tools_field(self, definitions: list[dict]) -> dict:
+        """The field for them. As text: a store may change the order of an object's keys."""
+        return {"tools": {"thread_id": self.thread_id, "json": json.dumps(definitions)}}
 
     @property
     def edits(self) -> list[str]:

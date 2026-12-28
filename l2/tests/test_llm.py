@@ -9,6 +9,7 @@ import anthropic
 import httpx2
 import pytest
 from anthropic import AsyncAnthropic
+from anthropic._error_classes import make_status_error
 from anthropic.lib.credentials import WorkloadIdentityError
 from anthropic.resources.beta.messages.messages import AsyncMessages
 from anthropic.types.beta import BetaMessage
@@ -292,6 +293,54 @@ async def test_sdk_errors_become_llm_errors_without_secrets(sdk, llm, error, say
     assert len(sdk.calls) == 1  # the SDK has done its own retries
 
 
+FOREIGN = (
+    "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a "
+    "different conversation. Remove the block, or set `thinking.block_binding."
+    "prefix_mismatch_behavior` to \"drop_block\". `tools` differs.")
+BINDING_BETA = "thinking-binding-controls-2026-08-01"
+
+
+def _refused(message, status=400):
+    body = {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+    return {"error": make_status_error(
+        f"Error code: {status}", body=body, response=httpx2.Response(status, request=_REQUEST))}
+
+
+async def test_thinking_of_another_conversation_is_left_out_in_one_retry(sdk, llm):
+    sdk.replies = [_refused(FOREIGN)]
+    assert (await _complete(llm, tools=[TOOL]))["stop_reason"] == "end_turn"
+    first, second = sdk.calls
+    assert "block_binding" not in first["thinking"] and BINDING_BETA not in first["betas"]
+    assert second == {**first, "betas": [*first["betas"], BINDING_BETA], "thinking": {
+        **first["thinking"], "block_binding": {"prefix_mismatch_behavior": "drop_block"}}}
+    await _complete(llm, tools=[TOOL])
+    assert sdk.calls[2] == first  # the next request is a normal one again
+
+
+async def test_the_retry_without_that_thinking_is_the_last(sdk, llm):
+    sdk.replies = [_refused(FOREIGN), _refused(FOREIGN), {}]
+    with pytest.raises(LLMError, match="400.*bound to a different conversation"):
+        await _complete(llm)
+    assert len(sdk.calls) == 2
+
+
+async def test_a_response_discarded_after_that_retry_keeps_the_setting(sdk, llm):
+    sdk.replies = [_refused(FOREIGN), DISCARDED["stop_reason"], {}]
+    await _complete(llm)
+    assert ["block_binding" in k["thinking"] for k in sdk.calls] == [False, True, True]
+
+
+@pytest.mark.parametrize("message,status", [
+    ("messages.1.content.0: Invalid `signature` in `thinking` block", 400),
+    ("messages.1.content.0: `thinking` blocks cannot be modified", 400),
+    ("max_tokens: too large", 400), (FOREIGN, 403), (FOREIGN, 500)])
+async def test_no_other_refusal_is_tried_again(sdk, llm, message, status):
+    sdk.replies = [_refused(message, status)]
+    with pytest.raises(LLMError, match=str(status)):
+        await _complete(llm)
+    assert len(sdk.calls) == 1
+
+
 # -- the real SDK over a mock transport
 
 def _start(index, **block):
@@ -345,6 +394,31 @@ async def wire():
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))))
     yield fake
     await fake.llm.aclose()
+
+
+async def test_the_retry_without_foreign_thinking_on_the_wire():
+    """A real 400, and the setting and its beta as the installed SDK sends them."""
+    seen = []
+
+    def handle(request):
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx2.Response(400, json={"type": "error", "error": {
+                "type": "invalid_request_error", "message": FOREIGN}})
+        return httpx2.Response(200, text="".join(
+            f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in _sse(*_text(0, "ok"))),
+            headers={"content-type": "text/event-stream"})
+
+    llm = AnthropicLLM(L2Config().llm, client=AsyncAnthropic(
+        api_key="k", base_url="http://anthropic.test",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))))
+    assert (await _complete(llm))["content"] == [{"type": "text", "text": "ok"}]
+    await llm.aclose()
+    first, second = [(BINDING_BETA in r.headers["anthropic-beta"].split(","),
+                      json.loads(r.content)["thinking"]) for r in seen]
+    plain = {"type": "adaptive", "display": "summarized"}
+    assert first == (False, plain)
+    assert second == (True, {**plain, "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
 
 
 async def test_a_fallback_block_goes_back_with_from(wire):

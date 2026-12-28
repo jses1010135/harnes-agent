@@ -14,6 +14,7 @@ from pydantic import BaseModel, ValidationError
 
 from agentloop.llm.client import LLMClient, LLMResponse
 from agentloop.loop.deps import LoopDeps
+from agentloop.loop.react import definitions
 from agentloop.loop.registry import LoopSpec
 from agentloop.loop.state import answer_so_far, first_input, handover
 from agentloop.loop.system_prompt import SYSTEM_PROMPT
@@ -92,7 +93,15 @@ class RunThreads(RunCommits):
             llm=MeteredLLM(self._services.llm, run.count), tools=self._services.tools,
             # Without one the thread has yet to begin: the graph is only to take its input.
             emit=emit, system=run.system_prompt or SYSTEM_PROMPT, limits_check=limits_check,
-            approvals=run.approvals)
+            approvals=run.approvals, definitions=run.tools or [])
+
+    async def _chosen_tools(self, run: Run) -> dict:
+        """The tool definitions for the run's thread, as the field to store before its first
+        request. A server that is down gets one more chance, within the gateway's time for a
+        listing: what is missing now stays missing for the whole thread."""
+        self._services.tools.retry_now()
+        await self._services.tools.refresh()
+        return run.tools_field(definitions(self._deps(run)))
 
     def _graph(self, run: Run, spec: LoopSpec | None = None, args: dict | None = None):
         """The run's graph; that of another loop, if spec is given."""

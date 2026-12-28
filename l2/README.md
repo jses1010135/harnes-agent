@@ -136,6 +136,12 @@ asks again with a new `approval_id`, and the old one gives 409.
 **Switching loops.** `resume` can switch to `react`, `plan_execute` or `auto` (the Router), but
 not into a graph, which would need `graph_args`: start a new run for that.
 
+**Tools.** A conversation keeps the tools it began with, as the model's thinking is bound to them:
+a server that comes up or changes later is seen by the next run, a sub-agent started afterwards,
+or after a switch of the loop. A server that is down when a run begins is tried once more first.
+If a tool goes away, calls to it fail and the model is told so. What is hidden or needs approval
+always goes by the present configuration.
+
 **Memory.** What the user says and a summary of each completed run's result (its first 2,000
 characters) are kept in L3's memory of the session. A run gets what is known when it begins; later
 additions reach the next run. `memory.error` says that something was not kept: with

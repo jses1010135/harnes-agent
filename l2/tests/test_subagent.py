@@ -1206,6 +1206,9 @@ class _Tools:
     async def refresh(self):
         pass
 
+    def retry_now(self):
+        pass
+
     def status(self):
         return {}
 

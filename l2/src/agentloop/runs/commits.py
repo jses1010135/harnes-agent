@@ -194,8 +194,10 @@ class RunCommits:
             run.pending += [*voided, event, *then]
         fields = {"status": status, "pause_reason": reason, **run.approvals.fields(),
                   **(fields or {})}
-        if status not in ACTIVE_STATUSES and run.parent is None:
-            fields["system_prompt"] = None  # long, and of no more use
+        if status not in ACTIVE_STATUSES:  # long, and of no more use
+            fields["tools"] = None
+            if run.parent is None:
+                fields["system_prompt"] = None
         try:
             await self._commit(run, fields, cp, events)
         except StateUnavailable:
