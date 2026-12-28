@@ -72,6 +72,35 @@ async def test_cut_off_turn_runs_no_tool_but_answers_each_call(client, fake_llm,
     assert fake_mcp.calls("search") == []
 
 
+@pytest.mark.parametrize("cut", [{}, {"thinking": "想到一半"}, {"text": "一半"}])
+@pytest.mark.parametrize("reason", [
+    "max_tokens", "model_context_window_exceeded", "pause_turn", "tool_use"])
+async def test_an_answer_that_was_cut_off_is_not_the_result(client, fake_llm, cut, reason):
+    fake_llm.load([{**cut, "stop_reason": reason, "usage": {
+        "input_tokens": 5, "output_tokens": 5}}])
+    _, rid = await start_run(client, "q")
+    run = await wait_status(client, rid, "paused", reason="llm_error")
+    assert run["detail"] == f"output truncated ({reason})" and run["usage"]["tokens"] == 10
+    events = await all_events(client, rid)
+    assert events[-1]["data"]["detail"] == run["detail"]
+    # No text of it is told as final: the request is made again on resume.
+    assert not {"run.result", "llm.token", "llm.thinking"} & {e["type"] for e in events}
+    fake_llm.load([{"text": "全部"}, {"text": "t"}])
+    assert (await client.post(f"/runs/{rid}/resume", json={})).status_code == 200
+    assert (await wait_status(client, rid, "completed"))["result"] == "全部"
+    assert fake_llm.requests[0] == fake_llm.requests[1]
+
+
+@pytest.mark.parametrize("turn", [
+    {"text": "ok", "stop_reason": "stop_sequence"}, {"thinking": "想", "stop_reason": "end_turn"},
+    {"stop_reason": "end_turn"}])
+async def test_an_answer_that_ended_is_the_result_even_if_empty(client, fake_llm, turn):
+    fake_llm.load([turn, {"text": "t"}])
+    _, rid = await run_to_end(client, "q")
+    result = [e["data"] for e in await all_events(client, rid) if e["type"] == "run.result"]
+    assert result == [{"text": turn.get("text", "")}]
+
+
 async def test_invalid_tool_input_is_an_error_result_not_a_call(client, fake_llm, fake_mcp):
     fake_llm.load([{"tool_calls": [{"name": "l3__search", "input": {"query": 5}}]}, {"text": "ok"}, {"text": "t"}])
     _, rid = await run_to_end(client, "q")

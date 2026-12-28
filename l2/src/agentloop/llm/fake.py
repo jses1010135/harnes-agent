@@ -4,7 +4,8 @@ import copy
 import json
 from typing import Any, TypedDict
 
-from agentloop.llm.client import LLMError, LLMRefusal, LLMResponse, OnDelta, Usage
+from agentloop.llm.client import (
+    ENDED, LLMError, LLMRefusal, LLMResponse, OnDelta, Usage, cut_off)
 
 
 class FakeTurn(TypedDict, total=False):
@@ -46,6 +47,8 @@ class FakeLLM:
             raise LLMRefusal()
         if turn.get("stop_reason") == "schema_enforcement_failed":
             raise LLMError("the output did not match the schema")
+        if output_schema is not None and turn.get("stop_reason", "end_turn") not in ENDED:
+            raise cut_off(turn["stop_reason"])
 
         content: list[dict] = []
         if turn.get("compacted"):

@@ -14,6 +14,7 @@ from agentloop.config import LLMConfig
 
 log = logging.getLogger(__name__)
 
+ENDED = ("end_turn", "stop_sequence")  # the stop reasons of an answer that is whole
 BETAS = ("server-side-fallback-2026-07-01", "compact-2026-01-12")
 _RESENDS = 2
 _MAX_ERROR = 500
@@ -52,6 +53,12 @@ class LLMRefusal(LLMError):
     def __init__(self, stop_details: dict | None = None):
         super().__init__("the model refused the request")
         self.stop_details = stop_details
+
+
+def cut_off(stop_reason: str) -> LLMError:
+    """For a response without tool calls whose stop reason is not in ENDED: a fragment, or
+    nothing at all, is not to pass for the answer."""
+    return LLMError(f"output truncated ({stop_reason})")
 
 
 class _ForeignThinking(LLMError):
@@ -293,8 +300,8 @@ def _response(final: Any, wants_json: bool) -> LLMResponse:
         raise LLMRefusal(None if details is None else details.model_dump(exclude_none=True))
     if final.stop_reason == "schema_enforcement_failed":
         raise _Discard("the output did not match the schema", final.usage)
-    if wants_json and final.stop_reason == "max_tokens":
-        raise LLMError("output truncated at max_tokens")  # a resend would be cut too
+    if wants_json and final.stop_reason not in ENDED:
+        raise cut_off(final.stop_reason)  # a resend would be cut too
     # by_alias: the API's own names ("from" of a fallback block, not the SDK's from_).
     content = [block.model_dump(exclude_none=True, by_alias=True) for block in final.content]
     response = LLMResponse(

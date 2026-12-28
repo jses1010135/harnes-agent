@@ -285,7 +285,7 @@ async def test_the_same_plan_again_is_no_update(client, fake_llm):
 
 # -- LLM failures and limits
 
-@pytest.mark.parametrize("failure", ["refusal", "schema_enforcement_failed"])
+@pytest.mark.parametrize("failure", ["refusal", "schema_enforcement_failed", "max_tokens"])
 @pytest.mark.parametrize("at", range(4))
 async def test_an_llm_failure_at_any_node_can_be_resumed(client, fake_llm, failure, at):
     script = [{"json": {"steps": ["a"]}}, {"tool_calls": [SEARCH]}, {"text": "1"},
@@ -294,6 +294,7 @@ async def test_an_llm_failure_at_any_node_can_be_resumed(client, fake_llm, failu
     _, rid = await start_run(client, "q", loop="plan_execute")
     run = await wait_status(client, rid, "paused", reason="llm_error")
     assert (run["detail"] == "refusal") == (failure == "refusal")
+    assert ("output truncated (max_tokens)" == run["detail"]) == (failure == "max_tokens")
     fake_llm.load(script[at:])
     await _post(client, rid, "resume")
     assert (await wait_status(client, rid, "completed"))["result"] == "x"

@@ -20,7 +20,7 @@ import uuid
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from agentloop.llm.client import validate_tool_input
+from agentloop.llm.client import ENDED, cut_off, validate_tool_input
 from agentloop.loop.deps import LoopDeps
 from agentloop.loop.state import AgentState, conversation, tool_calls, tool_result, turn_added
 from agentloop.loop.structured import stop_at_limit
@@ -165,14 +165,17 @@ def add_react(
         response = await deps.llm.complete(
             system=deps.system, messages=conversation(state), tools=deps.definitions,
             on_delta=on_delta)
+        answered = sendable(response["content"])
+        unique = _unique(answered)
+        content = _trimmed(unique)
+        calls = [b for b in content if b["type"] == "tool_use"]
+        if not calls and response["stop_reason"] not in ENDED:
+            raise cut_off(response["stop_reason"])
         size = response["context_tokens"]
         if response["compacted"]:
             before = 0 if state["opening"] is not None else state.get("context_tokens")
             await deps.emit("context.compacted", {
                 "before": before or response.get("context_tokens_before") or 0, "after": size})
-        answered = sendable(response["content"])
-        unique = _unique(answered)
-        content = _trimmed(unique)
         if thinking := _text(answered, "thinking"):
             await deps.emit("llm.thinking", {"step_id": step_id, "text": thinking, "final": True})
         text = _text(content, "text")
@@ -184,15 +187,14 @@ def add_react(
             return {**turn_added(state, list(added)), "context_tokens": size}
 
         added = [{"role": "assistant", "content": content}] if content else []
-        calls = [b for b in content if b["type"] == "tool_use"]
         if not calls:
             return {**turn(*added), "final": text}
-        cut_off = response["stop_reason"] != "tool_use"
-        if cut_off or len(unique) < len(answered):
+        unfinished = response["stop_reason"] != "tool_use"
+        if unfinished or len(unique) < len(answered):
             # Cut off (max_tokens or the like), or ids that do not tell the calls apart: they
             # are not run, but each needs a result for the history to be valid, and the model
             # goes on from there.
-            text = TRUNCATED_CALL if cut_off else REPEATED_ID
+            text = TRUNCATED_CALL if unfinished else REPEATED_ID
             results = [tool_result(call, text, True) for call in calls]
             return turn(*added, {"role": "user", "content": results})
         await deps.tools.refresh()  # what the calls need is decided by what is listed now

@@ -573,9 +573,10 @@ async def test_a_failed_compaction_did_not_compact(sdk, llm):
     assert r["compacted"] is False and r["content"][0]["type"] == "compaction"
 
 
-async def test_truncated_structured_output_is_not_resent(sdk, llm):
-    sdk.replies = [{"final": _message([{"type": "text", "text": '{"loop": '}], "max_tokens")}]
-    with pytest.raises(LLMError, match="output truncated at max_tokens"):
+@pytest.mark.parametrize("reason", ["max_tokens", "model_context_window_exceeded"])
+async def test_truncated_structured_output_is_not_resent(sdk, llm, reason):
+    sdk.replies = [{"final": _message([{"type": "text", "text": '{"loop": '}], reason)}]
+    with pytest.raises(LLMError, match=rf"output truncated \({reason}\)"):
         await _complete(llm, output_schema=SCHEMA)
     assert len(sdk.calls) == 1
 

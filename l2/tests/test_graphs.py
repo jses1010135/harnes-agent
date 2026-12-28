@@ -332,7 +332,7 @@ async def test_a_verdict_bad_every_time_pauses_the_run(bare_client, fake_llm, gr
     assert (await wait_status(bare_client, rid, "completed"))["result"] == "a"
 
 
-@pytest.mark.parametrize("failure", ["refusal", "schema_enforcement_failed"])
+@pytest.mark.parametrize("failure", ["refusal", "schema_enforcement_failed", "max_tokens"])
 @pytest.mark.parametrize("at", range(5))
 @both
 async def test_an_llm_failure_at_any_node_can_be_resumed(client, fake_llm, graph, failure, at):
@@ -342,6 +342,7 @@ async def test_an_llm_failure_at_any_node_can_be_resumed(client, fake_llm, graph
     rid = await _start(client, graph)
     run = await wait_status(client, rid, "paused", reason="llm_error")
     assert (run["detail"] == "refusal") == (failure == "refusal")
+    assert ("output truncated (max_tokens)" == run["detail"]) == (failure == "max_tokens")
     fake_llm.load(script[at:])
     await _post(client, rid, "resume")
     assert (await wait_status(client, rid, "completed"))["result"] == "b"

@@ -343,7 +343,7 @@ async def test_the_roots_limit_ends_the_child_then_pauses_the_root(client, gated
 # -- a child that fails
 
 @pytest.mark.parametrize("failure, detail", [
-    ("refusal", "refusal"), ("error", "壞了"), ("exception", "RuntimeError")])
+    ("refusal", "refusal"), ("max_tokens", "output truncated (max_tokens)"), ("error", "壞了"), ("exception", "RuntimeError")])
 async def test_a_failed_child_does_not_end_its_parent(
         client, gated_llm, monkeypatch, failure, detail):
     complete = gated_llm.complete
@@ -355,7 +355,7 @@ async def test_a_failed_child_does_not_end_its_parent(
                 raise LLMError("壞了")
             if failure == "exception":
                 raise RuntimeError("bug")
-            gated_llm._answer.load([{"stop_reason": "refusal"}])
+            gated_llm._answer.load([{"text": "一半", "stop_reason": failure}])
             return await gated_llm._answer.complete(**kwargs)
         return await complete(**kwargs)
 

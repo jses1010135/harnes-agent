@@ -142,6 +142,11 @@ or after a switch of the loop. A server that is down when a run begins is tried 
 If a tool goes away, calls to it fail and the model is told so. What is hidden or needs approval
 always goes by the present configuration.
 
+**Cut-off answers.** An answer that stopped at `llm.max_tokens` or at the end of the context
+window is no result: the run pauses with `pause_reason: llm_error` and `detail: output truncated
+(…)`, and `resume` asks for it again. If that ends the same way, raise `llm.max_tokens` or ask
+for less with `edit_prompt`. The fragments seen are not in the log.
+
 **Memory.** What the user says and a summary of each completed run's result (its first 2,000
 characters) are kept in L3's memory of the session. A run gets what is known when it begins; later
 additions reach the next run. `memory.error` says that something was not kept: with
