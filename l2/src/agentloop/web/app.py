@@ -12,6 +12,7 @@ from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.models import (
     ApiError, ApprovalIn, CreateRun, EditIn, PatchSession, ResumeIn)
 from agentloop.web import sse
+from agentloop.web.guard import Guard
 
 log = logging.getLogger(__name__)
 
@@ -108,6 +109,8 @@ def _mount_rest(app: FastAPI, services: Services) -> None:
 
 def create_app(services: Services) -> FastAPI:
     app = FastAPI(title="agentloop")
+    app.add_middleware(Guard, port=services.config.listen.port,
+                       allowed_origins=services.config.allowed_origins)
 
     @app.exception_handler(ApiError)
     async def refused(request: Request, error: ApiError) -> JSONResponse:

@@ -51,6 +51,7 @@ Every field is optional; an unknown one is an error. The file in this folder hol
 | Field | Default | |
 |---|---|---|
 | `listen.host`, `listen.port` | `127.0.0.1`, `8700` | loopback only |
+| `allowed_origins` | none | origins of web pages that may use L2, each exactly as the browser sends it, e.g. `http://localhost:3000`. No wildcard, no `null` |
 | `llm.model`, `llm.effort`, `llm.max_tokens` | `claude-opus-5-6`, `medium`, `64000` | `effort`: low, medium, high, xhigh, max |
 | `llm.fallbacks` | `default` | server-side fallback models; `null` turns it off |
 | `llm.compaction` | `true` | the API compacts long conversations |
@@ -86,11 +87,18 @@ from the defaults. `state_store.url` is set separately: change both when L3 move
 | `POST /runs/{id}/approvals/{approval_id}` | `{decision: approve \| reject, reason?}` |
 | `GET /events` | SSE: `session.updated`, first for every session |
 
-Errors are `{detail}`: 404 no such thing, 409 not in this status, 422 bad arguments, 502 the
-state store refused the request, 503 the state store is away. A session has one active run at a
-time, and a `paused` one is active: resume or abort it first.
+Errors are `{detail}`: 403 `Host` or `Origin` not allowed, 404 no such thing, 409 not in this
+status, 415 a body that is not `application/json`, 422 bad arguments, 502 the state store refused
+the request, 503 the state store is away. A session has one active run at a time, and a `paused`
+one is active: resume or abort it first.
 
 ## Notes for clients
+
+**Web pages.** L2 answers only to `127.0.0.1`, `localhost` and `[::1]` with its own port as
+`Host`, so it cannot be reached through a forwarded port of another number or by another name.
+A page of another origin is refused unless `allowed_origins` lists it, and `localhost` and
+`127.0.0.1` are different origins. A listed one gets CORS answers, without credentials (cookies).
+Clients that are not browsers need no `Origin`.
 
 **Events** are `{seq, run_id, type, ts, data}`. `seq` is the SSE `id`; reconnect with
 `Last-Event-ID` and nothing is missed or repeated. Fragments (`llm.token` and `llm.thinking`
@@ -130,8 +138,9 @@ the next start, if its session is among the 50 last used.
   again on resume (or the model is told that their outcome is unknown). Edits are asked for again.
 - One commit to L3 is at most 24 MiB, about 18 MB of checkpoint. A run that outgrows it ends as
   `failed`, `detail: state too large`. The user's own texts count twice.
-- L2 does not check `Origin` or `Host`, and there is no login: whoever reaches the port can
-  approve edits. Do not forward it.
+- There is no login. The checks of `Host` and `Origin` keep web pages out, not programs: every
+  program and user on this machine, and whoever a port is forwarded to, can approve edits. So can
+  every page of a listed origin.
 
 ## Tests
 

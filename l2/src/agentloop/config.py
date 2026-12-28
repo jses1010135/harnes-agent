@@ -1,5 +1,6 @@
 """L2's settings, read from l2.yaml. Every default here is the documented one."""
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -7,6 +8,9 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+# As a browser sends it: scheme://host[:port], in lower case, and nothing after it.
+_ORIGIN = re.compile(r"([a-z][a-z0-9+.-]*)://(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::([1-9][0-9]{0,4}))?")
+_DEFAULT_PORTS = {"http": "80", "https": "443"}  # which a browser leaves out
 
 
 class _Section(BaseModel):
@@ -70,12 +74,25 @@ def _default_mcp_servers() -> dict[str, McpServerConfig]:
 
 class L2Config(_Section):
     listen: ListenConfig = Field(default_factory=ListenConfig)
+    allowed_origins: list[str] = []  # web pages that may use L2, besides its own origin
     llm: LLMConfig = Field(default_factory=LLMConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     max_concurrent_runs: int = Field(4, ge=0)
     subagents: SubagentsConfig = Field(default_factory=SubagentsConfig)
     mcp_servers: dict[str, McpServerConfig] = Field(default_factory=_default_mcp_servers)
     state_store: StateStoreConfig = Field(default_factory=StateStoreConfig)
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _exact_origins(cls, value: list[str]) -> list[str]:
+        for origin in value:
+            found = _ORIGIN.fullmatch(origin)
+            port = found and found[2]
+            if not found or port and (int(port) > 65535 or port == _DEFAULT_PORTS.get(found[1])):
+                raise ValueError(
+                    "each must be an origin as a browser sends it, scheme://host[:port]: lower "
+                    "case, no path, no default port, and no '*' or 'null'")
+        return value
 
     @field_validator("mcp_servers")
     @classmethod

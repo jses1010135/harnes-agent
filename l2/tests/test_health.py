@@ -25,7 +25,7 @@ class _Tools:
 
 async def _health(services):
     transport = httpx.ASGITransport(app=create_app(services))
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8700") as c:
         return (await c.get("/health")).json()
 
 

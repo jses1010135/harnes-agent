@@ -161,7 +161,7 @@ async def client_for():
 
     def make(services: Services) -> httpx.AsyncClient:
         c = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(services)),
-                              base_url="http://test")
+                              base_url=f"http://127.0.0.1:{services.config.listen.port}")
         c.services = services
         opened.append(c)
         return c

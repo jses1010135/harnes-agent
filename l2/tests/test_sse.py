@@ -19,6 +19,8 @@ from agentloop.mcp.state_store import InMemoryStateStore, StateUnavailable
 from agentloop.web import sse
 from agentloop.web.app import Services, create_app
 
+L1 = "http://localhost:3000"
+
 
 class Run:
     """A run whose events are committed to the store and then published, as L2 does."""
@@ -82,9 +84,10 @@ async def two_sessions(store):
 
 @pytest.fixture
 async def sse_client(cfg, store, hub):
-    app = create_app(Services(config=cfg, store=store, events=hub))
     sock = socket.socket(proto=socket.IPPROTO_TCP)
     sock.bind(("127.0.0.1", 0))
+    cfg.listen.port, cfg.allowed_origins = sock.getsockname()[1], [L1]
+    app = create_app(Services(config=cfg, store=store, events=hub))
     sock.listen()
     server = uvicorn.Server(uvicorn.Config(
         app, log_config=None, access_log=False, ws="none", timeout_graceful_shutdown=1))
@@ -308,6 +311,32 @@ async def test_global_events_snapshot_then_live(sse_client, store, hub, two_sess
     assert bodies[2]["data"] == {"session_id": two_sessions[0], "title": "renamed"}
     assert all(b["seq"] is None and b["ts"] for b in bodies)
     assert not any(e.id for e in got)
+
+
+@pytest.mark.parametrize("headers", [
+    {"host": "evil.example"}, {"origin": "http://evil.example"}, {"origin": "null"},
+    {"sec-fetch-site": "cross-site"}])
+async def test_a_foreign_page_gets_no_stream(sse_client, hub, hub_with_run, headers):
+    rid = hub_with_run.run_id
+    await hub_with_run.emit(1)
+    for path in (f"/runs/{rid}/events", "/events"):
+        async with asyncio.timeout(5), sse_client.stream("GET", path, headers=headers) as r:
+            assert r.status_code == 403 and "access-control-allow-origin" not in r.headers
+            assert not hub.listener_count(rid) and not hub.listener_count(None)
+
+
+async def test_a_listed_origin_streams_live(sse_client, hub, hub_with_run):
+    """Unbuffered, and with a reconnecting EventSource's header."""
+    rid = hub_with_run.run_id
+    await hub_with_run.emit(2)
+    headers = {"origin": L1, "sec-fetch-site": "cross-site", "last-event-id": "1"}
+    async with asyncio.timeout(5), aconnect_sse(
+            sse_client, "GET", f"/runs/{rid}/events", headers=headers) as es:
+        assert es.response.headers["access-control-allow-origin"] == L1
+        async with contextlib.aclosing(es.aiter_sse()) as events:
+            assert (await anext(events)).id == "2"
+            await hub_with_run.emit(1)
+            assert (await anext(events)).id == "3"
 
 
 async def test_unknown_run_404(sse_client):
