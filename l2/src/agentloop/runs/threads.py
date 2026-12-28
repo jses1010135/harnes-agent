@@ -89,18 +89,24 @@ class RunThreads(RunCommits):
         async def emit(type: str, data: dict) -> None:
             await self._emit(run, type, data)
 
+        async def announce(calls_made: bool) -> None:
+            await self._announce(run, calls_made)
+
         return LoopDeps(
             llm=MeteredLLM(self._services.llm, run.count), tools=self._services.tools,
             # Without one the thread has yet to begin: the graph is only to take its input.
             emit=emit, system=run.system_prompt or SYSTEM_PROMPT, limits_check=limits_check,
-            approvals=run.approvals, definitions=run.tools or [])
+            approvals=run.approvals, announce=announce, definitions=run.tools or [])
 
-    async def _chosen_tools(self, run: Run) -> dict:
-        """The tool definitions for the run's thread, as the field to store before its first
-        request. A server that is down gets one more chance, within the gateway's time for a
-        listing: what is missing now stays missing for the whole thread."""
+    async def _tools_relisted(self) -> None:
+        """Before _chosen_tools. A server that is down gets one more chance, within the
+        gateway's time for a listing: what is missing then stays missing for the thread."""
         self._services.tools.retry_now()
         await self._services.tools.refresh()
+
+    def _chosen_tools(self, run: Run) -> dict:
+        """The tool definitions for the run's thread, as the field to store before its first
+        request."""
         return run.tools_field(definitions(self._deps(run)))
 
     def _graph(self, run: Run, spec: LoopSpec | None = None, args: dict | None = None):

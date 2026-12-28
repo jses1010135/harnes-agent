@@ -113,8 +113,12 @@ Clients that are not browsers need no `Origin`.
 **Events** are `{seq, run_id, type, ts, data}`. `seq` is the SSE `id`; reconnect with
 `Last-Event-ID` and nothing is missed or repeated. Fragments (`llm.token` and `llm.thinking`
 with `final: false`) have no `seq` and are never replayed; the step's end brings the whole text
-with `final: true`. A request sent again to the model streams its fragments again. The events
-of tools come when the step ends, not while a tool runs. `evaluation.round` can begin at 1 again
+with `final: true`. A request sent again to the model streams its fragments again. A
+tool call is told of as it starts: `progress` and `tool.started` are stored first, and only then is
+the tool called. `tool.finished` or `tool.error` comes with the next call or the step's end. A step
+that is run again, after a restart or an outage of L3, starts its calls again: a second
+`tool.started` without an end of the first is right. An approved call that a stop overtakes gets
+`tool.error` with code `WITHDRAWN`: it was not made. `evaluation.round` can begin at 1 again
 after an edit.
 
 **Sub-agents** are child runs. Their events are in the root run's stream, numbered with it: tell

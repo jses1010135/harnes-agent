@@ -76,6 +76,7 @@ class RunChildren(RunDriver):
         if not task.strip() or loop not in CHILD_LOOPS:
             raise SubagentError("task 不可空白，loop 只能是 " + " 或 ".join(CHILD_LOOPS),
                                 "INVALID_ARGUMENT")
+        await self._tools_relisted()
         if parent.status != "running":
             raise SubagentError(STOPPED, "SUBAGENT_STOPPED")
         # The child's graph runs inside a node of the root's: LangGraph (1.3.6) takes it for one
@@ -94,10 +95,10 @@ class RunChildren(RunDriver):
             run.pending, parent.pending = [*parent.pending, self._event(
                 parent, "subagent.spawned",
                 {"run_id": run.run_id, "task": task, "loop": loop})], []
-            chosen = await self._chosen_tools(run)
             async with self._lock(run.run_id):
                 await self._set_status(run, "running", fields={
-                    "thread_id": run.thread_id, "loop_history": run.loop_history, **chosen})
+                    "thread_id": run.thread_id, "loop_history": run.loop_history,
+                    **self._chosen_tools(run)})
             run.usage.start()
             status, text = await self._outcome(run)
             detail = None

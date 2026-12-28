@@ -2,7 +2,8 @@
 
 Each run's graph runs in a task of its own, at most max_concurrent_runs at once. Every node
 that completes is a step: its events, the run's usage and what the checkpointer holds go into
-one commit, and only then are the events published. The task holds the run's lock at the end
+one commit, and only then are the events published. Only a tool call is told of at once: a
+commit of the events so far, with its tool.started, comes before it (_announce). The task holds the run's lock at the end
 of each step and where the run settles. A request to a run at work only sets it to pausing;
 the task acts on that when the step under way has ended.
 
@@ -202,16 +203,21 @@ class RunDriver(RunThreads):
         """Make what the run's thread lacks of its system prompt and tool definitions, and
         store it."""
         async def prompt() -> dict:
+            if run.system_prompt is not None:
+                return {}
             memory = await self._remembered(run.session_id)
             text = system_prompt(memory, [run.record["prompt"], *run.edits])
             return {"system_prompt": {"thread_id": run.thread_id, "text": text}}
 
-        makers = [prompt()] if run.system_prompt is None else []
-        if run.tools is None:
-            makers.append(self._chosen_tools(run))
-        made = await asyncio.gather(*makers)
+        async def tools() -> dict:
+            if run.tools is not None:
+                return {}
+            await self._tools_relisted()
+            return self._chosen_tools(run)
+
+        made = await asyncio.gather(prompt(), tools())
         async with self._lock(run.run_id):
-            await self._commit(run, {k: v for each in made for k, v in each.items()}, events=[])
+            await self._commit(run, made[0] | made[1], events=[])
 
     async def _remembered(self, session_id: str) -> dict | None:
         """L3's memory_context, or None: a run goes on without it."""

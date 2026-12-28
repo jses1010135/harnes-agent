@@ -30,7 +30,8 @@ class Run:
         # Those of an earlier process; None while it is not known which there are.
         self.left_over: list[Run] | None = []
         self.children_settled = True  # whether these are (runs/children.py)
-        self.tools_broken_off = False  # by an outage in a child: calls may have run
+        # By an outage in a child or between two calls: some may have run.
+        self.tools_broken_off = False
         self.kept = 0  # commits the committer still has to send
         self.unsaved: dict = {}  # the fields in them
         self.bare_failure = False  # its failure is being stored without the step's events

@@ -14,7 +14,7 @@ from agentloop.config import L2Config
 from agentloop.llm.client import LLMResponse, Usage
 from agentloop.llm.fake import FakeLLM
 from agentloop.loop.deps import LoopDeps
-from agentloop.loop.react import REPEATED_ID, build_react
+from agentloop.loop.react import REPEATED_ID, VOIDED_CALL, build_react
 from agentloop.loop.state import OUTCOME_UNKNOWN, UNEXECUTED, first_input
 from agentloop.mcp.state_store import InMemoryStateStore, StateError
 from agentloop.mcp.tool_gateway import ToolCallError, ToolGateway
@@ -698,7 +698,9 @@ async def test_a_stop_while_the_server_is_awaited(client, fake_llm, fake_mcp, ga
     assert fake_mcp.edits == [] and fake_mcp.calls("code_edit", dry_run=False) == []
     assert [d["decision"] for d in await _of(client, rid, "approval.resolved")] == [
         "approve", "void"]
-    assert await _of(client, rid, "tool.started") == []
+    assert len(await _of(client, rid, "tool.started")) == 1  # told of before it is sent,
+    [error] = await _of(client, rid, "tool.error")  # and then that it was not
+    assert error["code"] == "WITHDRAWN" and error["message"] == VOIDED_CALL
     assert connection._current is not None  # nothing is wrong with the connection
 
 

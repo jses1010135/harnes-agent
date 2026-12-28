@@ -303,7 +303,10 @@ def add_react(
                 code=error.code, message=text, hint=""))
         return ToolResult(text=truncated(text), is_error=False, error=None)
 
-    async def run_call(call: dict, infos: dict[str, ToolInfo], decision: dict) -> dict:
+    async def run_call(
+        call: dict, infos: dict[str, ToolInfo], decision: dict, calls_made: bool
+    ) -> tuple[dict, bool]:
+        """(the call's result, whether it was made). calls_made: whether one was before it."""
         name, args = call["name"], call["input"]
         info = infos.get(name)
         failed = decision.get("failed")
@@ -317,31 +320,38 @@ def add_react(
             await deps.emit("tool.error", {
                 "tool": name, "args": _summary(args), "code": failed["code"],
                 "message": _summary(failed["message"])})
-            return tool_result(call, failed["text"], True)
+            return tool_result(call, failed["text"], True), False
         approval_id, claim = decision.get("approval_id"), None
         if decision or needs_approval(call):
             if deps.approvals.state(approval_id) == "reject" and (
                     used := deps.approvals.use(approval_id, call)):
-                return tool_result(call, f"使用者拒絕：{used['reason'] or ''}", True)
+                return tool_result(call, f"使用者拒絕：{used['reason'] or ''}", True), False
+            if not deps.approvals.holds(approval_id, call):
+                return tool_result(call, VOIDED_CALL, True), False
 
             async def claim() -> dict:
-                """Uses the approval, unless it is void by now."""
+                """Uses the approval, unless it is void by now: it was still good before
+                tool.started was stored, but only this counts. Awaits nothing, as the call is
+                sent on its return."""
                 used = deps.approvals.use(approval_id, call)
                 if used is None or used["decision"] != "approve":
                     raise CallWithdrawn(VOIDED_CALL)
                 if not sendable_edit(name, used):
                     raise CallWithdrawn(UNSEEN_EDIT)
-                await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
                 return used["send"]
-        else:
-            await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
+        await working(f"執行 {name}")
+        await deps.emit("tool.started", {"tool": name, "args": _summary(args)})
+        await deps.announce(calls_made)
         try:
             if name == SPAWN:
                 result = await spawned(args)
             else:
                 result = await deps.tools.call(name, args, claim=claim)
         except CallWithdrawn as withdrawn:
-            return tool_result(call, str(withdrawn), True)
+            await deps.emit("tool.error", {
+                "tool": name, "args": _summary(args), "code": "WITHDRAWN",
+                "message": str(withdrawn)})
+            return tool_result(call, str(withdrawn), True), False
         if result["is_error"]:
             error = result["error"] or {}
             await deps.emit("tool.error", {
@@ -350,7 +360,7 @@ def add_react(
         else:
             await deps.emit("tool.finished", {
                 "tool": name, "args": _summary(args), "result": _summary(result["text"])})
-        return tool_result(call, result["text"], result["is_error"])
+        return tool_result(call, result["text"], result["is_error"]), True
 
     async def tools(state: AgentState) -> dict:
         """Every call of the last turn, in order; their results are one user message. None
@@ -360,10 +370,12 @@ def add_react(
         decisions = state["decisions"]
         if any(lacks_approval(call, decisions.get(call["id"]) or {}) for call in calls):
             return {"decisions": {}}
-        results = [await run_call(call, infos, decisions.get(call["id"]) or {})
-                   for call in calls]
-        names = "、".join(dict.fromkeys(call["name"] for call in calls))
-        await working(f"執行 {names}")
+        results, calls_made = [], False
+        for call in calls:
+            result, made = await run_call(
+                call, infos, decisions.get(call["id"]) or {}, calls_made)
+            results.append(result)
+            calls_made = calls_made or made
         return {"messages": [{"role": "user", "content": results}], "decisions": {}}
 
     def after_tools(state: AgentState) -> str:

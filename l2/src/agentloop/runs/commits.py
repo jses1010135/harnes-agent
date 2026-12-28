@@ -98,6 +98,16 @@ class RunCommits:
             run.progress = data
         run.pending.append(ev)
 
+    async def _announce(self, run: Run, calls_made: bool) -> None:
+        """LoopDeps.announce: a commit in the middle of a node, without a checkpoint. If the
+        node is run again its calls are announced again."""
+        try:
+            async with self._lock(run.run_id):
+                await self._commit(run, {"progress": run.progress})
+        except StateUnavailable:
+            run.tools_broken_off = run.tools_broken_off or calls_made
+            raise
+
     async def _commit(
         self, run: Run, fields: dict | None = None, cp: dict | None = None,
         events: list[Event] | None = None,
