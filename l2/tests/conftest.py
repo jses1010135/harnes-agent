@@ -139,14 +139,14 @@ async def gateway(cfg, fake_mcp):
 
 @pytest.fixture
 async def services_factory(request, cfg, gateway, app_llm):
-    """services_factory(store) is L2's services over that store; all are shut down after
-    the test."""
+    """services_factory(store) is L2's services over that store, and another gateway if one
+    is given; all are shut down after the test."""
     if "full_semaphore" in request.fixturenames:
         request.getfixturevalue("full_semaphore")
     made: list[Services] = []
 
-    def make(store) -> Services:
-        made.append(Services.assemble(cfg, store=store, tools=gateway, llm=app_llm))
+    def make(store, tools=None) -> Services:
+        made.append(Services.assemble(cfg, store=store, tools=tools or gateway, llm=app_llm))
         return made[-1]
 
     yield make

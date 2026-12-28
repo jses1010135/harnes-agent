@@ -99,10 +99,20 @@ class L2Config(_Section):
         return value
 
 
+def _why_invalid(error: Exception) -> str:
+    """Without the values in the file, which may be secrets put there by mistake."""
+    if isinstance(error, ValidationError):
+        return "; ".join(f"{'.'.join(map(str, detail['loc']))}: {detail['msg']}"
+                         for detail in error.errors(include_input=False, include_url=False))
+    mark = getattr(error, "problem_mark", None)
+    where = "" if mark is None else f" at line {mark.line + 1}, column {mark.column + 1}"
+    return f"not valid YAML{where}"
+
+
 def load_config(path: str | Path) -> L2Config:
     """Read l2.yaml. Raises ValueError for a file that is not a valid configuration."""
     try:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         return L2Config.model_validate({} if data is None else data)
     except (yaml.YAMLError, ValidationError) as exc:
-        raise ValueError(f"{path}: {exc}") from exc
+        raise ValueError(f"{path}: {_why_invalid(exc)}") from None

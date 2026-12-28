@@ -6,6 +6,7 @@ from typing import Any, NotRequired, Protocol, TypedDict
 
 import anthropic
 import jsonschema
+from anthropic.lib.credentials import WorkloadIdentityError
 from referencing import Registry
 
 from agentloop.config import LLMConfig
@@ -75,12 +76,17 @@ class _Discard(Exception):
 
 
 class AnthropicLLM:
+    """Claude, with the credentials the SDK finds: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, or
+    a profile as `ant auth login` leaves one. The client is made with the first call, so that
+    their lack is an LLMError; without any that work it is made anew with the next call."""
+
     def __init__(self, cfg: LLMConfig, client: anthropic.AsyncAnthropic | None = None):
         self._cfg = cfg
-        self._client = client or anthropic.AsyncAnthropic()
+        self._client = client
 
     async def aclose(self) -> None:
-        await self._client.close()
+        if self._client is not None:
+            await self._client.close()
 
     def _request(
         self, system: str, messages: list[dict], tools: list[dict], effort: str | None,
@@ -132,10 +138,15 @@ class AnthropicLLM:
         # Each tool_use block's input as sent, by block index: the SDK repairs bad JSON.
         inputs: dict[int, str] = {}
         try:
+            if self._client is None:
+                self._client = anthropic.AsyncAnthropic()
             manager = self._client.beta.messages.stream(**request)
             stream = await manager.__aenter__()
         except Exception as error:
-            raise self._error(error) from None
+            failure = self._error(error)
+            if _concerns_credentials(error):
+                self._client = None  # not closed: another call may still be using it
+            raise failure from None
         try:
             events = aiter(stream)
             while final is None:
@@ -175,13 +186,24 @@ class AnthropicLLM:
                     f"{error.api_message or kind}")
         elif isinstance(error, anthropic.APIStatusError):
             text = f"Anthropic API error {error.status_code}: {error.api_message or kind}"
-        elif "authentication method" in str(error):
-            text = "no Anthropic credentials: set ANTHROPIC_API_KEY"
+        elif isinstance(error, anthropic.CredentialsError):  # says which file, not what is in it
+            text = f"the Anthropic credentials cannot be loaded: {error}"
+        elif isinstance(error, WorkloadIdentityError):  # which may quote the server's answer
+            text = "the Anthropic login is refused: run `ant auth login` again"
+        elif _concerns_credentials(error):
+            text = "no Anthropic credentials: run `ant auth login` or set ANTHROPIC_API_KEY"
         else:
             text = f"the Anthropic API call failed: {kind}"
-        if self._client.api_key:
-            text = text.replace(self._client.api_key, "***")
+        for secret in (getattr(self._client, "api_key", None),
+                       getattr(self._client, "auth_token", None)):
+            if secret:
+                text = text.replace(secret, "***")
         return LLMError(text[:_MAX_ERROR])
+
+
+def _concerns_credentials(error: Exception) -> bool:
+    return (isinstance(error, (anthropic.CredentialsError, WorkloadIdentityError))
+            or isinstance(error, TypeError) and "authentication method" in str(error))
 
 
 def _collect_input(inputs: dict[int, str], event: Any) -> None:

@@ -2,12 +2,14 @@
 
 import inspect
 import json
+import os
 from types import SimpleNamespace
 
 import anthropic
 import httpx2
 import pytest
 from anthropic import AsyncAnthropic
+from anthropic.lib.credentials import WorkloadIdentityError
 from anthropic.resources.beta.messages.messages import AsyncMessages
 from anthropic.types.beta import BetaMessage
 
@@ -614,3 +616,68 @@ async def test_fake_llm_context_size():
     first, second = [await llm.complete(system="", messages=[], tools=[]) for _ in range(2)]
     assert first["context_tokens"] == 9 and "context_tokens_before" not in first
     assert (second["context_tokens"], second["context_tokens_before"]) == (50, 90)
+
+
+# -- credentials, as the installed SDK finds them
+
+@pytest.fixture
+def no_credentials(monkeypatch, tmp_path):
+    for name in [n for n in os.environ if n.startswith("ANTHROPIC_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")  # nothing goes further
+
+
+async def _why(llm) -> str:
+    with pytest.raises(LLMError) as caught:
+        await _complete(llm)
+    return str(caught.value)
+
+
+async def test_credentials_that_come_later_are_found(no_credentials, monkeypatch):
+    """Without them there is an LLM all the same, whose calls say what to do."""
+    llm = AnthropicLLM(L2Config().llm)
+    assert "ant auth login" in await _why(llm) and "ANTHROPIC_API_KEY" in await _why(llm)
+    monkeypatch.setenv("ANTHROPIC_PROFILE", "gone")
+    assert "credentials cannot be loaded" in await _why(llm)
+    monkeypatch.delenv("ANTHROPIC_PROFILE")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-secret")
+    monkeypatch.setattr(anthropic, "DEFAULT_MAX_RETRIES", 0)
+    assert "APIConnectionError" in await _why(llm)  # it got as far as sending
+    await llm.aclose()
+
+
+async def test_a_profile_is_enough(no_credentials, monkeypatch, tmp_path):
+    """As `ant auth login` leaves one."""
+    folder = tmp_path / ".config" / "anthropic"
+    (folder / "configs").mkdir(parents=True)
+    (folder / "credentials").mkdir()
+    (folder / "configs" / "default.json").write_text(json.dumps(
+        {"version": "1.0", "authentication": {"type": "user_oauth"}}))
+    secret = folder / "credentials" / "default.json"
+    secret.write_text(json.dumps({"version": "1.0", "type": "oauth_token",
+                                  "access_token": "sk-test-secret"}))
+    for path in (folder.parent, folder, folder / "configs", folder / "credentials"):
+        path.chmod(0o700)
+    secret.chmod(0o600)
+    seen = []
+
+    def handle(request):
+        seen.append(request.headers.get("authorization"))
+        body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n"
+                       for e in _sse(*_text(0, "ok")))
+        return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+    real = AsyncAnthropic
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda: real(
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))))
+    llm = AnthropicLLM(L2Config().llm)
+    assert (await _complete(llm))["content"][0]["text"] == "ok"
+    assert seen == ["Bearer sk-test-secret"]
+    await llm.aclose()
+
+
+async def test_an_expired_login_says_so_without_quoting_the_answer(sdk, llm):
+    sdk.replies = [{"error": WorkloadIdentityError("refused: sk-test-secret", status_code=400)}]
+    said = await _why(llm)
+    assert "ant auth login" in said and "secret" not in said
