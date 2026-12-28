@@ -334,7 +334,7 @@ class RunManager(RunChildren):
     async def _finish_ended(self) -> None:
         """In the latest sessions: write the summaries still to be written, and delete the
         threads of aborted runs. If the store goes away, the rest is left to the next
-        recover()."""
+        recover(); if only one call gets no answer, just what that was about."""
         try:
             for session in (await self._store.session_list())[:_SESSIONS_LOOKED_AT]:
                 await self._finish_ended_of(session["session_id"])
@@ -348,31 +348,33 @@ class RunManager(RunChildren):
                 ("completed", "summary_left", self._recover_summary),
                 ("aborted", "threads_left", self._delete_threads)):
             left = []
-            with self._passing_over(f"the {status} runs of session {session_id}"):
+            async with self._passing_over(f"the {status} runs of session {session_id}"):
                 left = [run for run in await self._store.run_list(session_id, [status])
                         if run.get(mark) and run.get("parent_run_id") is None]
             for record in left:
-                with self._passing_over(f"what run {record['run_id']} left"):
+                async with self._passing_over(f"what run {record['run_id']} left"):
                     await finish(record)
 
-    @staticmethod
-    @contextlib.contextmanager
-    def _passing_over(what: str):
-        """An error that concerns only this is logged. StateUnavailable concerns the rest too."""
+    @contextlib.asynccontextmanager
+    async def _passing_over(self, what: str):
+        """An error that concerns only this is logged. StateUnavailable concerns the rest too,
+        unless the store still answers: then it was this call that took too long."""
         try:
             yield
-        except StateUnavailable:
-            raise
+        except StateUnavailable as error:
+            if not await self._store.available():
+                raise
+            log.warning("%s: left to the next recovery: %s", what, error)
         except Exception:
             log.exception("%s: not dealt with", what)
 
     async def _recover_summary(self, record: dict) -> None:
         """Of a run whose process ended before its summary was kept, if this one has not
-        done it meanwhile."""
-        async with self._lock(f"summary:{record['run_id']}"):
+        done it, or given it up, meanwhile."""
+        async with self._summary_lock(record["run_id"]):
             record = await self._store.run_get(record["run_id"])
-        if record is not None and record.get("summary_left"):
-            await self._keep_summary(Run(record))
+            if record is not None and record.get("summary_left"):
+                await self._keep_summary(Run(record))
 
     async def _recover_run(self, run_id: str) -> None:
         run = self._runs.get(run_id) or await self._load(run_id)

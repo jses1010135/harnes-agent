@@ -325,28 +325,33 @@ class RunCommits:
 
     async def _summarise(self, run: Run) -> None:
         try:
-            await self._keep_summary(run)
+            async with self._summary_lock(run.run_id):
+                await self._keep_summary(run)
         except StateUnavailable as error:
             log.warning("run %s: its summary is left to the next recovery: %s",
                         run.run_id, error)
 
+    def _summary_lock(self, run_id: str) -> asyncio.Lock:
+        """Held from the look at whether a run's summary is left until that is settled."""
+        return self._lock(f"summary:{run_id}")
+
     async def _keep_summary(self, run: Run) -> None:
-        """Put the result of a completed run in L3's memory, once: summary_left is in the
-        record from its last commit until that is done, or refused for good. If the store goes
-        away (StateUnavailable) or the process ends before, the next recover() sees to it."""
-        async with self._lock(f"summary:{run.run_id}"):
-            kept = await self._services.sessions.save_result(
-                run.session_id, run.run_id, run.record["result"])
-            events = [] if kept else [self._event(run, "memory.error", lost("result"))]
-            try:
-                await self._commit(run, {"summary_left": False}, events=events)
-            except StateUnavailable:
-                raise  # kept
-            except Exception as error:
-                log.warning("run %s: not stored that its summary is dealt with: %s",
-                            run.run_id, error)
-            finally:
-                self._hub.finish(run.root_id)  # as before: an event may have been published
+        """Under its _summary_lock: put the result of a completed run in L3's memory, once.
+        summary_left is in the record from its last commit until that is done, or refused for
+        good. If the store goes away (StateUnavailable) or the process ends before, the next
+        recover() sees to it."""
+        kept = await self._services.sessions.save_result(
+            run.session_id, run.run_id, run.record["result"])
+        events = [] if kept else [self._event(run, "memory.error", lost("result"))]
+        try:
+            await self._commit(run, {"summary_left": False}, events=events)
+        except StateUnavailable:
+            raise  # kept
+        except Exception as error:
+            log.warning("run %s: not stored that its summary is dealt with: %s",
+                        run.run_id, error)
+        finally:
+            self._hub.finish(run.root_id)  # as before: an event may have been published
 
     async def _delete_threads(self, record: dict) -> None:
         """Those of an aborted run and of its children. What cannot be deleted now is left

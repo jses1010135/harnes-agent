@@ -860,7 +860,11 @@ async def test_an_outage_in_the_search_repeats_nothing(services_factory, store, 
         if away and session_id == left[1][0]:  # the third to be looked at
             raise StateUnavailable("away")
 
+    async def available():
+        return not away
+
     listings.on = outage
+    monkeypatch.setattr(store, "available", available)
     services = services_factory(store)
     services.runs.recover_seconds = 0.01
     await services.runs.recover()
@@ -993,3 +997,59 @@ async def test_a_refusal_by_the_store_is_a_502(client, gated_llm, store, monkeyp
                               json={"prompt": "x"} if request_ == "edit" else {})
     assert r.status_code == 502
     assert r.json().keys() == {"detail"} and "secret" not in r.text and len(r.text) < 100
+
+
+@pytest.mark.parametrize("bad", ["run_get", "memory_list", "memory_write", "run_list", "commit"])
+async def test_a_call_that_times_out_does_not_end_the_search(
+        services_factory, store, monkeypatch, bad):
+    """The store still answers: what comes after is not left behind at every start."""
+    left = await _left(store, 3)
+    hit, real = left[1], getattr(store, bad)
+
+    async def slow(*args, **kwargs):
+        if {*hit, f"session:{hit[0]}"} & {a for a in args if isinstance(a, str)}:
+            raise StateUnavailable("no answer in time", code="TIMEOUT")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(store, bad, slow)
+    services = services_factory(store)
+    _fast(services)
+    await services.runs.recover()
+    await services.runs.wait_idle()
+    monkeypatch.setattr(store, bad, real)  # by the next start the store may be quicker
+    kept = [bool(await _summaries(store, sid)) for sid, _ in left]
+    assert kept == [True, bad == "commit", True]
+    if bad != "commit":  # else it is kept behind the one that hangs
+        assert (await store.run_get(left[0][1]))["summary_left"] is False
+    again = services_factory(store)
+    await again.runs.recover()
+    await again.runs.wait_idle()
+    assert [len(await _summaries(store, sid)) for sid, _ in left] == [1] * 3
+
+
+async def test_a_summary_given_up_meanwhile_is_not_tried_again(
+        services_factory, store, monkeypatch):
+    """By the run's own task, between recover()'s look at the record and its writing."""
+    [(sid, rid)] = await _left(store, 1)
+    services = services_factory(store)
+    runs, tried = services.runs, []
+
+    async def refuse(scope, content, kind="event", metadata=None):
+        tried.append(content)
+        raise StateError("INTERNAL", "x")
+
+    monkeypatch.setattr(store, "memory_write", refuse)
+    record, run_get, others = await store.run_get(rid), store.run_get, []
+
+    async def met(run_id):
+        found = await run_get(run_id)
+        if not others:  # the other one comes while the record is on its way
+            others.append(asyncio.create_task(runs._recover_summary(record)))
+            await asyncio.sleep(0)
+        return found
+
+    monkeypatch.setattr(store, "run_get", met)
+    await runs._recover_summary(record)
+    await asyncio.gather(*others)
+    assert tried == ["r0"]
+    assert len(await store.events_read(rid, 0)) == 1  # one memory.error
