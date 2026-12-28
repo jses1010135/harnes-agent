@@ -756,7 +756,8 @@ async def _with_turn(client, content, stop_reason, then):
     async def complete(**kwargs):
         sent.append(kwargs["messages"])
         if len(sent) == 1:
-            return LLMResponse(content=content, stop_reason=stop_reason, compacted=False, context_tokens=1,
+            return LLMResponse(content=content, stop_reason=stop_reason, compacted=False,
+                               context_tokens=1,
                                usage=Usage(input_tokens=1, output_tokens=1), model="fake")
         return await FakeLLM([{"text": then}]).complete(**kwargs)
 
@@ -1017,7 +1018,8 @@ class _Editing:
                                 "input": {"uri": "code://r/p#f", "n": self._made}})
         return LLMResponse(
             content=content or [{"type": "text", "text": "answer"}],
-            stop_reason="tool_use" if content else "end_turn", compacted=False, context_tokens=1, model="x",
+            stop_reason="tool_use" if content else "end_turn", compacted=False,
+            context_tokens=1, model="x",
             usage=Usage(input_tokens=1, output_tokens=1))
 
 

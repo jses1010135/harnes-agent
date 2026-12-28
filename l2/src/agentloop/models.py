@@ -58,6 +58,12 @@ def TRANSIENT(ev: Event) -> bool:
     return ev["type"] in ("llm.token", "llm.thinking") and not ev["data"].get("final")
 
 
+def shown(run: dict) -> dict:
+    """A run's record as the API gives it: without its system prompt, which is long and holds
+    what L3 remembers."""
+    return {key: value for key, value in run.items() if key != "system_prompt"}
+
+
 class ApiError(Exception):
     """A request L2 refuses: the HTTP status and why."""
 

@@ -21,7 +21,7 @@ from collections.abc import AsyncIterator
 from agentloop.loop.state import perhaps_run
 from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.models import (
-    ACTIVE_STATUSES, ApiError, ApprovalIn, CreateRun, EditIn, Event, ResumeIn)
+    ACTIVE_STATUSES, ApiError, ApprovalIn, CreateRun, EditIn, Event, ResumeIn, shown)
 from agentloop.runs.approvals import PENDING
 from agentloop.runs.commits import UNDER_WAY, error_detail, lost
 from agentloop.runs.children import RunChildren
@@ -35,6 +35,9 @@ log = logging.getLogger(__name__)
 AUTO = "auto"  # the loop's name in a request that leaves it to the Router
 # What a run cannot be once the process that had it is gone (D16).
 _INTERRUPTED = (*UNDER_WAY, "awaiting_approval")
+# In how many sessions recover() looks for what ended runs have left undone: the listing of a
+# session's runs holds every result in full.
+_SESSIONS_LOOKED_AT = 50
 
 
 def _to_the_end(request):
@@ -56,6 +59,7 @@ class RunManager(RunChildren):
         self._requests: set[asyncio.Task] = set()  # requests being served
         self.recover_seconds = PROBE_SECONDS  # between tries, while the state store is down
         self._recovery: asyncio.Task | None = None
+        self._leftovers: asyncio.Task | None = None  # what ended runs have left undone
 
     # -- creating
 
@@ -290,7 +294,8 @@ class RunManager(RunChildren):
 
     async def recover(self) -> None:
         """Pause the runs an earlier process left unfinished (D16), and settle the children of
-        those that can go on. While the state store is down it is tried again in the background."""
+        those that can go on. While the state store is down it is tried again in the background.
+        What runs that had ended left undone is then done in the background."""
         try:
             await self._recover_all()
         except StateUnavailable as error:
@@ -323,18 +328,49 @@ class RunManager(RunChildren):
                         raise
                     except Exception:
                         log.exception("run %s is not recovered", run_id)
-        for record in await self._store.run_list(None, ["aborted"]):
-            if record.get("threads_left"):
-                await self._delete_threads(record)
-        for record in await self._store.run_list(None, ["completed"]):
-            if record.get("summary_left"):
-                await self._recover_summary(record["run_id"])
+        if self._leftovers is None or self._leftovers.done():
+            self._leftovers = asyncio.create_task(self._finish_ended())
 
-    async def _recover_summary(self, run_id: str) -> None:
+    async def _finish_ended(self) -> None:
+        """In the latest sessions: write the summaries still to be written, and delete the
+        threads of aborted runs. If the store goes away, the rest is left to the next
+        recover()."""
+        try:
+            for session in (await self._store.session_list())[:_SESSIONS_LOOKED_AT]:
+                await self._finish_ended_of(session["session_id"])
+        except StateUnavailable as error:
+            log.warning("what ended runs left is done at the next recovery: %s", error)
+        except Exception:
+            log.exception("what ended runs left is not looked for")
+
+    async def _finish_ended_of(self, session_id: str) -> None:
+        for status, mark, finish in (
+                ("completed", "summary_left", self._recover_summary),
+                ("aborted", "threads_left", self._delete_threads)):
+            left = []
+            with self._passing_over(f"the {status} runs of session {session_id}"):
+                left = [run for run in await self._store.run_list(session_id, [status])
+                        if run.get(mark) and run.get("parent_run_id") is None]
+            for record in left:
+                with self._passing_over(f"what run {record['run_id']} left"):
+                    await finish(record)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _passing_over(what: str):
+        """An error that concerns only this is logged. StateUnavailable concerns the rest too."""
+        try:
+            yield
+        except StateUnavailable:
+            raise
+        except Exception:
+            log.exception("%s: not dealt with", what)
+
+    async def _recover_summary(self, record: dict) -> None:
         """Of a run whose process ended before its summary was kept, if this one has not
         done it meanwhile."""
-        async with self._lock(f"summary:{run_id}"):
-            record = await self._store.run_get(run_id)
+        async with self._lock(f"summary:{record['run_id']}"):
+            record = await self._store.run_get(record["run_id"])
         if record is not None and record.get("summary_left"):
             await self._keep_summary(Run(record))
 
@@ -367,29 +403,30 @@ class RunManager(RunChildren):
             if run is None or run.left_over is None or any(
                     child.status in ACTIVE_STATUSES for child in run.left_over):  # not at work
                 raise ApiError(503, error.message) from None
-            return {"run": dict(run.record), "children": [
-                dict(child.record) for child in [*run.left_over, *run.children]]}
+            return {"run": shown(run.record), "children": [
+                shown(child.record) for child in [*run.left_over, *run.children]]}
         return {"run": self._as_known(record), "children": children}
 
     def _as_known(self, record: dict) -> dict:
-        """A stored record, with what the committer still has to send."""
+        """A stored record as it is shown, with what the committer still has to send."""
         run = self._runs.get(record["run_id"])
-        return record if run is None else {**record, **run.unsaved}
+        return shown(record if run is None else {**record, **run.unsaved})
 
     # -- the end
 
     async def wait_idle(self) -> None:
-        """Until no run's task is working, and the summaries are kept (tests)."""
-        while tasks := [*self._tasks, *self._summaries]:
+        """Until no run's task is working, and nothing of ended runs is being done (tests)."""
+        while tasks := [*self._tasks, *self._summaries, *(
+                [self._leftovers] if self._leftovers and not self._leftovers.done() else [])]:
             await asyncio.gather(*tasks, return_exceptions=True)
             await asyncio.sleep(0)  # gather does not yield for tasks done already
 
     async def shutdown(self) -> None:
         """Stop every run where it is, committing nothing more: as the process ending."""
-        tasks = [*self._tasks, *self._requests, *self._summaries]
-        if self._recovery is not None:
-            tasks.append(self._recovery)
+        await self.committer.aclose()  # first: a kept commit it sends can end a run
+        # _recovery before _leftovers, which it may start: once cancelled it does not.
+        tasks = [*self._tasks, *self._requests, *self._summaries,
+                 *(t for t in (self._recovery, self._leftovers) if t is not None)]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await self.committer.aclose()

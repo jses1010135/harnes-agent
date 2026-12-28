@@ -319,14 +319,21 @@ class RunCommits:
         if run.status == "completed":
             self._services.sessions.start_auto_title(run.session_id, run.record["prompt"])
             if run.record.get("summary_left"):
-                task = asyncio.create_task(self._keep_summary(run))
+                task = asyncio.create_task(self._summarise(run))
                 self._summaries.add(task)
                 task.add_done_callback(self._summaries.discard)
 
+    async def _summarise(self, run: Run) -> None:
+        try:
+            await self._keep_summary(run)
+        except StateUnavailable as error:
+            log.warning("run %s: its summary is left to the next recovery: %s",
+                        run.run_id, error)
+
     async def _keep_summary(self, run: Run) -> None:
         """Put the result of a completed run in L3's memory, once: summary_left is in the
-        record from its last commit until that is done, or has failed. If the process ends
-        before, recover() sees to it."""
+        record from its last commit until that is done, or refused for good. If the store goes
+        away (StateUnavailable) or the process ends before, the next recover() sees to it."""
         async with self._lock(f"summary:{run.run_id}"):
             kept = await self._services.sessions.save_result(
                 run.session_id, run.run_id, run.record["result"])
@@ -334,11 +341,12 @@ class RunCommits:
             try:
                 await self._commit(run, {"summary_left": False}, events=events)
             except StateUnavailable:
-                pass  # kept
+                raise  # kept
             except Exception as error:
                 log.warning("run %s: not stored that its summary is dealt with: %s",
                             run.run_id, error)
-            self._hub.finish(run.root_id)  # as before: the event has been published since
+            finally:
+                self._hub.finish(run.root_id)  # as before: an event may have been published
 
     async def _delete_threads(self, record: dict) -> None:
         """Those of an aborted run and of its children. What cannot be deleted now is left

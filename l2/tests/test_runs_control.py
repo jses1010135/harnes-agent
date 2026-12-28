@@ -431,7 +431,6 @@ async def test_an_edit_memory_would_not_take_is_reported(client, gated_llm, stor
     gated_llm.release(text="y")
     await wait_status(client, rid, "paused")
     await _post(client, rid, "resume", edit_prompt="二")
-    store.fail_memory_write = False  # the result can be kept
     await _completes(client, gated_llm, rid)
     assert await _data(client, rid, "memory.error") == [
         {"user_message_lost": True, "message_kind": "edit"},
@@ -1014,6 +1013,7 @@ async def test_recover_deletes_the_threads_an_abort_could_not(
     store.thread_delete = thread_delete
     assert (await _post(client, rid, "abort"))["status"] == "aborted"
     client = await restart(client)
+    await client.services.runs.wait_idle()
     assert tried == [f"{rid}:0"] * 2 and await store.checkpoint_list(f"{rid}:0")
 
     async def works(thread_id):
@@ -1022,6 +1022,8 @@ async def test_recover_deletes_the_threads_an_abort_could_not(
 
     store.thread_delete = works
     client = await restart(client)
+    await client.services.runs.wait_idle()
     assert await store.checkpoint_list(f"{rid}:0") == []
-    await restart(client)
+    client = await restart(client)
+    await client.services.runs.wait_idle()
     assert len(tried) == 3 and (await store.run_get(rid))["status"] == "aborted"

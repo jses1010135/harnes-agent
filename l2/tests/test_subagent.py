@@ -443,7 +443,8 @@ async def test_a_childs_thread_an_abort_could_not_delete(
     await _post(client, rid, "abort")
     assert store._checkpoints
     monkeypatch.setattr(store, "thread_delete", delete)
-    await restart(client)
+    client = await restart(client)
+    await client.services.runs.wait_idle()
     assert not store._checkpoints
 
 
@@ -1252,7 +1253,8 @@ class _Model:
         usage = Usage(input_tokens=1, output_tokens=1)
         if output_schema is not None:
             return LLMResponse(
-                content=[], stop_reason="end_turn", compacted=False, context_tokens=1, model="x", usage=usage,
+                content=[], stop_reason="end_turn", compacted=False,
+                context_tokens=1, model="x", usage=usage,
                 json={"steps": ["a", "b"]} if "steps" in output_schema["properties"]
                 else {"done": True})
         names = {t["name"] for t in tools}
@@ -1272,7 +1274,8 @@ class _Model:
                                 "input": args})
         return LLMResponse(
             content=content or [{"type": "text", "text": "answer"}],
-            stop_reason="tool_use" if content else "end_turn", compacted=False, context_tokens=1, model="x",
+            stop_reason="tool_use" if content else "end_turn", compacted=False,
+            context_tokens=1, model="x",
             usage=usage)
 
 

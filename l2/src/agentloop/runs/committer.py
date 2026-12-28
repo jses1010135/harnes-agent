@@ -53,6 +53,7 @@ class StepCommitter:
         self._probe_seconds = probe_seconds
         self._kept: list[_Commit] = []
         self._probe: asyncio.Task | None = None
+        self._closed = False
         self.unavailable = False
 
     async def commit(
@@ -93,7 +94,7 @@ class StepCommitter:
 
     def _keep(self, commit: _Commit) -> None:
         self._kept.append(commit)
-        if self._probe is None or self._probe.done():
+        if not self._closed and (self._probe is None or self._probe.done()):
             self._probe = asyncio.create_task(self._recover())
 
     async def _recover(self) -> None:
@@ -146,6 +147,7 @@ class StepCommitter:
 
     async def aclose(self) -> None:
         """Stop probing; kept commits are dropped, as at the end of the process."""
+        self._closed = True
         if self._probe is not None:
             self._probe.cancel()
             await asyncio.gather(self._probe, return_exceptions=True)

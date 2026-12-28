@@ -1,5 +1,6 @@
 """The FastAPI application: REST and SSE over the services it is given."""
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -7,10 +8,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from agentloop.config import L2Config
-from agentloop.mcp.state_store import StateUnavailable
+from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.models import (
     ApiError, ApprovalIn, CreateRun, EditIn, PatchSession, ResumeIn)
 from agentloop.web import sse
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -113,6 +116,12 @@ def create_app(services: Services) -> FastAPI:
     @app.exception_handler(StateUnavailable)
     async def state_unavailable(request: Request, error: StateUnavailable) -> JSONResponse:
         return JSONResponse({"detail": error.message}, status_code=503)
+
+    @app.exception_handler(StateError)
+    async def state_refused(request: Request, error: StateError) -> JSONResponse:
+        log.error("%s %s: the state store refused it: %s",
+                  request.method, request.url.path, error)
+        return JSONResponse({"detail": "the state store refused the request"}, status_code=502)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

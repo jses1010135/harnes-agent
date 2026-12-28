@@ -8,8 +8,8 @@ from datetime import datetime, timezone
 
 from agentloop.events import EventHub
 from agentloop.llm.client import LLMClient
-from agentloop.mcp.state_store import StateStore
-from agentloop.models import ApiError
+from agentloop.mcp.state_store import StateStore, StateUnavailable
+from agentloop.models import ApiError, shown
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +68,8 @@ class SessionService:
 
     async def get(self, session_id: str) -> dict:
         session = await self._session(session_id)
-        return {"session": session, "runs": await self._store.run_list(session_id)}
+        runs = await self._store.run_list(session_id)
+        return {"session": session, "runs": [shown(run) for run in runs]}
 
     async def patch(self, session_id: str, title: str) -> dict:
         session = await self._session(session_id)
@@ -108,13 +109,15 @@ class SessionService:
 
     async def save_result(self, session_id: str, run_id: str, text: str) -> bool:
         """Keep a summary of a run's result (D15), unless that has been done. False if it
-        could not be kept, as far as is known."""
+        cannot be kept. StateUnavailable if that is not known: it is to be tried again."""
         metadata = {"source": "result", "run_id": run_id}
         try:
             if not await self._store.memory_list(
                     _scope(session_id), metadata_filter=metadata, limit=1):
                 await self._store.memory_write(
                     _scope(session_id), text[:_RESULT], metadata=metadata)
+        except StateUnavailable:
+            raise
         except Exception as error:
             log.warning("session %s: the result of run %s was not kept: %s",
                         session_id, run_id, error)

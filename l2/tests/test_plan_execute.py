@@ -116,7 +116,8 @@ class PlannedLLM:
                 content = [{"type": "tool_use", "id": f"tu{self._calls}", **SEARCH}]
         else:
             content = [{"type": "text", "text": "標題"}]
-        response = LLMResponse(content=content, stop_reason=stop, compacted=False, context_tokens=1, model="x",
+        response = LLMResponse(content=content, stop_reason=stop, compacted=False,
+                               context_tokens=1, model="x",
                                usage=Usage(input_tokens=1, output_tokens=1))
         if answer is not None:
             response["json"] = answer
@@ -693,7 +694,8 @@ def _routing_too(complete):
     async def answer(self, **kwargs):
         if "loop" in ((kwargs.get("output_schema") or {}).get("properties") or {}):
             await self.delay()
-            return LLMResponse(content=[], stop_reason="end_turn", compacted=False, context_tokens=1, model="x",
+            return LLMResponse(content=[], stop_reason="end_turn", compacted=False,
+                               context_tokens=1, model="x",
                                usage=Usage(input_tokens=1, output_tokens=1),
                                json={"loop": "plan_execute", "reason": "多步驟"})
         return await complete(self, **kwargs)

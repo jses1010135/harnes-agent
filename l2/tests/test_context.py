@@ -30,8 +30,11 @@ async def test_memory_context_in_system_prompt(client, fake_llm, fake_mcp):
 
 
 async def test_compaction_event(client, fake_llm):
-    fake_llm.load([{"tool_calls": [{"name": "l3__search", "input": {"query": "a"}}], "usage": {"input_tokens": 160000, "output_tokens": 10}},
-                   {"text": "ok", "compacted": True, "usage": {"input_tokens": 20000, "output_tokens": 5}}, {"text": "t"}])
+    fake_llm.load([
+        {"tool_calls": [{"name": "l3__search", "input": {"query": "a"}}],
+         "usage": {"input_tokens": 160000, "output_tokens": 10}},
+        {"text": "ok", "compacted": True, "usage": {"input_tokens": 20000, "output_tokens": 5}},
+        {"text": "t"}])
     _, rid = await run_to_end(client, "q")
     ev = next(e for e in await all_events(client, rid) if e["type"] == "context.compacted")
     assert ev["data"] == {"before": 160000, "after": 20000}
@@ -39,7 +42,8 @@ async def test_compaction_event(client, fake_llm):
 
 async def test_result_summary_written(client, fake_llm, store):
     fake_llm.load([{"text": "最終答案"}, {"text": "t"}]); sid, rid = await run_to_end(client, "q")
-    assert [m["content"] for m in await store.memory_list(f"session:{sid}", metadata_filter={"source": "result"})] == ["最終答案"]
+    assert [m["content"] for m in await store.memory_list(
+        f"session:{sid}", metadata_filter={"source": "result"})] == ["最終答案"]
 
 
 # -- helpers
@@ -324,7 +328,7 @@ async def test_the_router_keeping_the_loop_keeps_the_prompt(client, fake_llm, fa
 
 
 @pytest.mark.parametrize("loop", ["react", "plan_execute"])
-async def test_children_have_their_roots_prompt(client, fake_llm, fake_mcp, loop):
+async def test_children_have_their_roots_prompt(client, fake_llm, fake_mcp, store, loop):
     fake_mcp.memory_context = _memory("第一")
     spawn = {"name": "l2__spawn_subagent", "input": {"task": "x", "loop": loop}}
     child = [{"text": "c"}] if loop == "react" else [
@@ -335,7 +339,7 @@ async def test_children_have_their_roots_prompt(client, fake_llm, fake_mcp, loop
     assert len(asked) == 2 + len(child) and len(set(asked)) == 1
     assert _entries(asked[0]) == ["第一"] and len(fake_mcp.calls("memory_context")) == 1
     [record] = (await client.get(f"/runs/{rid}")).json()["children"]
-    assert not record.get("system_prompt")
+    assert not (await store.run_get(record["run_id"])).get("system_prompt")
 
 
 async def test_a_stop_while_memory_is_read(client, fake_llm, fake_mcp):
@@ -552,10 +556,23 @@ async def test_no_summary_of_a_failed_run(client, fake_llm, store, monkeypatch):
     assert await _summaries(store, sid) == []
 
 
-async def test_a_summary_that_is_not_kept(client, gated_llm, store):
+def _refuse_results(monkeypatch, store, error):
+    """memory_write of a result raises error, until the returned function is called."""
+    write = store.memory_write
+
+    async def refuse(scope, content, kind="event", metadata=None):
+        if metadata["source"] == "result":
+            raise error
+        return await write(scope, content, kind, metadata)
+
+    monkeypatch.setattr(store, "memory_write", refuse)
+    return lambda: monkeypatch.setattr(store, "memory_write", write)
+
+
+async def test_a_summary_that_is_refused(client, gated_llm, store, monkeypatch):
     sid, rid = await start_run(client, "q")
     await gated_llm.wait_called(1)
-    store.fail_memory_write = True
+    accept = _refuse_results(monkeypatch, store, StateError("INTERNAL", "x"))
     gated_llm.release("答案")
     await wait_event(client, rid, "memory.error")
     run = await wait_status(client, rid, "completed")
@@ -564,8 +581,9 @@ async def test_a_summary_that_is_not_kept(client, gated_llm, store):
         {"user_message_lost": False, "message_kind": "result"}]
     await client.services.runs.wait_idle()
     assert rid not in client.services.events.cached_runs()  # it is over
-    store.fail_memory_write = False
+    accept()
     await client.services.runs.recover()  # said to be lost: not tried again
+    await client.services.runs.wait_idle()
     assert await _summaries(store, sid) == []
 
 
@@ -584,7 +602,6 @@ async def test_one_summary_over_stops_and_restarts(client, gated_llm, store, res
     await wait_status(client, rid, "completed")
     await client.services.runs.wait_idle()
     client = await restart(client)
-    await client.services.runs.recover()
     await client.services.runs.wait_idle()
     assert await _summaries(store, sid) == [("二", rid)]
 
@@ -689,3 +706,290 @@ async def test_a_recovery_while_the_summary_is_written(client, fake_llm, store, 
     await recovery
     await _idle(client)
     assert sorted(await _summaries(store, sid)) == sorted([("答案", rid), ("二", later)])
+
+
+async def _outcome(client, store, sid, rid):
+    """(the summaries, the memory.errors, whether one is still to be written)"""
+    return ([text for text, _ in await _summaries(store, sid)],
+            await _events(client, rid, "memory.error"),
+            (await store.run_get(rid))["summary_left"])
+
+
+@pytest.mark.parametrize("written", [False, True])
+async def test_a_summary_the_store_was_away_for_is_left_to_the_next_recovery(
+        client, fake_llm, store, restart, monkeypatch, written):
+    """Whether it was written, and only the answer lost, is not known then."""
+    write, away = store.memory_write, True
+
+    async def lossy(scope, content, kind="event", metadata=None):
+        if metadata["source"] != "result" or not away:
+            return await write(scope, content, kind, metadata)
+        if written:
+            await write(scope, content, kind, metadata)
+        raise StateUnavailable("away")
+
+    monkeypatch.setattr(store, "memory_write", lossy)
+    fake_llm.load([{"text": "答案"}, TITLE])
+    sid, rid = await run_to_end(client, "q")
+    kept = ["答案"] if written else []
+    assert await _outcome(client, store, sid, rid) == (kept, [], True)
+    client = await restart(client)
+    await _idle(client)
+    # With the answer lost it is found there. Else the store is still away: left again.
+    assert await _outcome(client, store, sid, rid) == (kept, [], not written)
+    away = False
+    for _ in range(2):
+        client = await restart(client)
+        await _idle(client)
+        assert await _outcome(client, store, sid, rid) == (["答案"], [], False)
+
+
+# -- finding the summaries left by an earlier process
+
+async def _left(store, sessions, status="completed", **fields):
+    """A run in each of so many sessions, the oldest first, with its summary still to be
+    written: [(session_id, run_id)]."""
+    made = []
+    for n in range(sessions):
+        sid = await store.session_create({"title": "t", "title_source": "user"})
+        rid = await store.run_create({
+            "session_id": sid, "status": status, "result": f"r{n}", "summary_left": True,
+            **fields})
+        made.append((sid, rid))
+        store._sessions[sid]["updated_at"] = f"2026-01-01T00:00:{n:02d}.000Z"
+    return made
+
+
+class _Listings:
+    """Notes the store's run_list calls, and lets on(session_id, status) come before each."""
+
+    def __init__(self, store, monkeypatch):
+        self.calls, self.at_once, self.most = [], 0, 0
+        self.on = None
+        real = store.run_list
+
+        async def run_list(session_id=None, status=None):
+            self.calls.append((session_id, status))
+            self.at_once += 1
+            self.most = max(self.most, self.at_once)
+            try:
+                await asyncio.sleep(0)
+                if self.on is not None:
+                    await self.on(session_id, status)
+                return await real(session_id, status)
+            finally:
+                self.at_once -= 1
+
+        monkeypatch.setattr(store, "run_list", run_list)
+
+    def of_sessions(self, status):
+        return [sid for sid, asked in self.calls if sid is not None and asked == [status]]
+
+
+async def test_only_the_latest_sessions_are_looked_through(services_factory, store, monkeypatch):
+    left = await _left(store, 60)
+    listings = _Listings(store, monkeypatch)
+    services = services_factory(store)
+    await services.runs.recover()
+    await services.runs.wait_idle()
+    latest = [sid for sid, _ in reversed(left)][:50]
+    assert listings.of_sessions("completed") == latest
+    assert listings.of_sessions("aborted") == latest
+    assert listings.most == 1
+    # Of all sessions at once, only what is not over, of which there is little.
+    assert all(status is not None and not {"completed", "aborted", "failed"} & set(status)
+               for sid, status in listings.calls if sid is None)
+    for n, (sid, rid) in enumerate(left):
+        assert await _summaries(store, sid) == ([(f"r{n}", rid)] if n >= 10 else [])
+
+
+async def test_a_childs_record_has_no_summary_to_write(services_factory, store):
+    [(sid, rid)] = await _left(store, 1)
+    await store.run_create({"session_id": sid, "status": "completed", "result": "c",
+                            "parent_run_id": rid, "summary_left": True})
+    services = services_factory(store)
+    await services.runs.recover()
+    await services.runs.wait_idle()
+    assert await _summaries(store, sid) == [("r0", rid)]
+
+
+async def test_recover_does_not_wait_for_the_summaries(services_factory, store, monkeypatch):
+    [(sid, rid)] = await _left(store, 1)
+    active = await store.run_create({"session_id": sid, "status": "running"})
+    listings, gate = _Listings(store, monkeypatch), asyncio.Event()
+
+    async def wait(session_id, status):
+        if status == ["completed"]:
+            await gate.wait()
+
+    listings.on = wait
+    services = services_factory(store)
+    await asyncio.wait_for(services.runs.recover(), 2)
+    assert (await store.run_get(active))["status"] == "paused"
+    await services.runs.recover()  # joins the pass under way
+    idle = asyncio.create_task(services.runs.wait_idle())
+    await asyncio.sleep(0.05)
+    assert not idle.done() and listings.of_sessions("completed") == [sid]
+    gate.set()
+    await idle
+    assert await _summaries(store, sid) == [("r0", rid)]
+
+
+async def test_shutdown_ends_the_search(services_factory, store, monkeypatch):
+    [(sid, _)] = await _left(store, 1)
+    listings, at_it = _Listings(store, monkeypatch), asyncio.Event()
+
+    async def wait(session_id, status):
+        if status == ["completed"]:
+            at_it.set()
+            await _never()
+
+    listings.on = wait
+    services = services_factory(store)
+    await asyncio.wait_for(services.runs.recover(), 2)
+    await asyncio.wait_for(at_it.wait(), 5)
+    await asyncio.wait_for(services.shutdown(), 5)
+    assert listings.at_once == 0 and await _summaries(store, sid) == []
+
+
+async def test_an_outage_in_the_search_repeats_nothing(services_factory, store, monkeypatch):
+    left = await _left(store, 4)
+    listings, away = _Listings(store, monkeypatch), True
+
+    async def outage(session_id, status):
+        if away and session_id == left[1][0]:  # the third to be looked at
+            raise StateUnavailable("away")
+
+    listings.on = outage
+    services = services_factory(store)
+    services.runs.recover_seconds = 0.01
+    await services.runs.recover()
+    await services.runs.wait_idle()
+    asked = list(listings.calls)
+    await asyncio.sleep(0.1)
+    assert listings.calls == asked and left[0][0] not in listings.of_sessions("completed")
+    assert [bool(await _summaries(store, sid)) for sid, _ in left] == [False, False, True, True]
+    away = False
+    await services.runs.recover()
+    await services.runs.wait_idle()
+    assert [len(await _summaries(store, sid)) for sid, _ in left] == [1] * 4
+
+
+@pytest.mark.parametrize("bad", ["run_get", "memory_write", "run_list", "commit"])
+async def test_one_refusal_does_not_end_the_search(services_factory, store, monkeypatch, bad):
+    left = await _left(store, 3)
+    hit, real = left[1], getattr(store, bad)
+
+    async def refuse(*args, **kwargs):
+        if {*hit, f"session:{hit[0]}"} & {a for a in args if isinstance(a, str)}:
+            raise StateError("INTERNAL", "x")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(store, bad, refuse)
+    services = services_factory(store)
+    await services.runs.recover()
+    await services.runs.wait_idle()
+    kept = [bool(await _summaries(store, sid)) for sid, _ in left]
+    assert kept == [True, bad == "commit", True]
+
+
+async def test_no_summary_is_begun_as_the_process_ends(client, fake_llm, store, monkeypatch):
+    """A kept commit that is sent during shutdown() completes the run."""
+    _fast(client.services)
+    runs, commit, down = client.services.runs, store.commit, True
+
+    async def away(commit_id, run_id, *, run_fields=None, **kwargs):
+        if down and (run_fields or {}).get("status") == "completed":
+            raise StateUnavailable("x")
+        return await commit(commit_id, run_id, run_fields=run_fields, **kwargs)
+
+    monkeypatch.setattr(store, "commit", away)
+    fake_llm.load([{"text": "答案"}])
+    await start_run(client, "q")
+    await runs.wait_idle()
+    assert runs.committer.unavailable
+
+    async def slow_to_end():
+        try:
+            await _never()
+        finally:
+            await asyncio.sleep(0.1)
+
+    request = asyncio.create_task(slow_to_end())
+    runs._requests.add(request)
+    await asyncio.sleep(0)
+    write, begun = store.memory_write, []
+
+    async def slow(*args, **kwargs):
+        begun.append(args)
+        await asyncio.sleep(0.3)
+        return await write(*args, **kwargs)
+
+    monkeypatch.setattr(store, "memory_write", slow)
+    down = False
+    before = asyncio.all_tasks()
+    await runs.shutdown()
+    runs._requests.discard(request)
+    assert not [t for t in runs._summaries if not t.done()]
+    assert not {t for t in asyncio.all_tasks() - before if "_keep" in repr(t)}
+
+
+# -- what the API shows
+
+async def test_the_prompt_is_nobodys_answer(client, gated_llm, store, fake_mcp):
+    fake_mcp.memory_context = _memory("第一")
+    sid, rid = await start_run(client, "q")
+    await gated_llm.wait_called(1)
+    child = await store.run_create({"session_id": sid, "status": "completed", "result": "",
+                                    "parent_run_id": rid, "system_prompt": {"text": "第一"}})
+    assert (await store.run_get(rid))["system_prompt"]["text"]
+
+    async def shown():
+        run = (await client.get(f"/runs/{rid}")).json()
+        session = (await client.get(f"/sessions/{sid}")).json()
+        listed = (await client.get("/sessions")).json()
+        assert [c["run_id"] for c in run["children"]] in ([child], [])
+        assert len(session["runs"]) == 2 and session["runs"][0]["prompt"] == "q"
+        return json.dumps([run, session, listed], ensure_ascii=False)
+
+    for text in [await shown(), json.dumps(await all_events(client, rid), ensure_ascii=False)]:
+        assert "system_prompt" not in text and "第一" not in text
+
+    async def away(id):
+        raise StateUnavailable("x")
+
+    real, store.run_get = store.run_get, away
+    run = (await client.get(f"/runs/{rid}")).json()["run"]  # as it is in memory
+    store.run_get = real
+    assert run["prompt"] == "q" and "system_prompt" not in run
+    assert _systems(gated_llm)[0].count("第一") == 1  # it is still used
+    gated_llm.release("ok")
+    await wait_status(client, rid, "completed")
+
+
+@pytest.mark.parametrize("request_", ["create", "stop", "edit", "resume", "abort", "patch"])
+async def test_a_refusal_by_the_store_is_a_502(client, gated_llm, store, monkeypatch, request_):
+    sid, rid = await start_run(client, "q")
+    await gated_llm.wait_called(1)
+    if request_ in ("resume", "abort", "create"):
+        await _post(client, rid, "stop")
+        gated_llm.release(tool_call=("l3__search", {"query": "a"}))
+        await wait_status(client, rid, "paused")
+        await client.services.runs.wait_idle()
+    if request_ == "create":
+        await _post(client, rid, "abort")
+
+    async def refuse(*args, **kwargs):
+        raise StateError("INTERNAL", "Traceback: /secret/path", "hint: secret")
+
+    for name in ("commit", "run_create", "session_update"):
+        monkeypatch.setattr(store, name, refuse)
+    if request_ == "patch":
+        r = await client.patch(f"/sessions/{sid}", json={"title": "x"})
+    elif request_ == "create":
+        r = await client.post(f"/sessions/{sid}/runs", json={"prompt": "x", "loop": "react"})
+    else:
+        r = await client.post(f"/runs/{rid}/{request_}",
+                              json={"prompt": "x"} if request_ == "edit" else {})
+    assert r.status_code == 502
+    assert r.json().keys() == {"detail"} and "secret" not in r.text and len(r.text) < 100
