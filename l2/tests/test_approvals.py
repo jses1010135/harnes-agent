@@ -862,7 +862,7 @@ async def test_a_stale_decision_in_the_state_runs_nothing(gateway, fake_llm, fak
 async def test_an_edit_without_a_preview_or_a_hash_is_not_sent(
         gateway, fake_llm, fake_mcp, send, more):
     """Even if it was asked for and approved so."""
-    from agentloop.runs.approvals import Approvals
+    from agentloop.loop.approvals import Approvals
 
     call = _edit("a.py")
     approvals = Approvals()
@@ -877,7 +877,7 @@ async def test_an_edit_without_a_preview_or_a_hash_is_not_sent(
 
 
 async def test_an_approval_is_for_one_call_and_one_use():
-    from agentloop.runs.approvals import Approvals
+    from agentloop.loop.approvals import Approvals
 
     call = {"id": "t1", "name": "x", "input": {"n": 1, "dry_run": False}}
     ask = {"calls": ["t1", "t2"], "failed": {}, "approvals": [

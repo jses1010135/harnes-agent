@@ -10,7 +10,6 @@ import json
 import re
 import uuid
 from collections.abc import Sequence
-from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from fastmcp import Client
@@ -18,6 +17,7 @@ from mcp import MCPError
 from mcp_types import INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND
 
 from agentloop.mcp.connection import ConnectFailed, McpConnection, is_error_reply, is_timeout
+from agentloop.models import now
 
 
 class StateError(Exception):
@@ -140,11 +140,6 @@ _MEMORY_KINDS = ("event", "fact", "message", "decision", "tool_result")
 _FILTER_KEY = re.compile(r"[A-Za-z0-9_]+")
 
 
-def _now() -> str:
-    now = datetime.now(timezone.utc)
-    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
-
-
 def _title(meta: dict) -> str | None:
     if not isinstance(meta, dict) or not isinstance(meta.get("title"), str | None):
         raise _invalid("session meta must be an object, its title a string")
@@ -224,9 +219,9 @@ class InMemoryStateStore:
 
     async def session_create(self, meta: dict) -> str:
         _title(meta)
-        meta, session_id, now = _accept(meta), str(uuid.uuid4()), _now()
+        meta, session_id, at = _accept(meta), str(uuid.uuid4()), now()
         self._sessions[session_id] = {
-            "session_id": session_id, "meta": meta, "created_at": now, "updated_at": now}
+            "session_id": session_id, "meta": meta, "created_at": at, "updated_at": at}
         return session_id
 
     async def session_get(self, id: str) -> dict | None:
@@ -254,7 +249,7 @@ class InMemoryStateStore:
     async def session_update(self, id: str, meta: dict) -> None:
         _title(meta)
         meta = _accept(meta)
-        self._session(id).update(meta=meta, updated_at=_now())
+        self._session(id).update(meta=meta, updated_at=now())
 
     async def run_create(self, run: dict) -> str:
         fields = _run_fields(run)
@@ -262,11 +257,11 @@ class InMemoryStateStore:
         if missing:
             raise _invalid(f"run is missing {', '.join(missing)}")
         session = self._session(fields["session_id"])
-        run_id, now = str(uuid.uuid4()), _now()
+        run_id, at = str(uuid.uuid4()), now()
         self._runs[run_id] = {
             "parent_run_id": None, "pause_reason": None, "loop": None, "pending_approvals": 0,
-            **fields, "run_id": run_id, "created_at": now, "updated_at": now}
-        session["updated_at"] = now
+            **fields, "run_id": run_id, "created_at": at, "updated_at": at}
+        session["updated_at"] = at
         return run_id
 
     async def run_get(self, id: str) -> dict | None:
@@ -309,15 +304,15 @@ class InMemoryStateStore:
         cp = None if checkpoint is None else _checkpoint_row(checkpoint)
         rows = [_write_row(write) for write in writes]
 
-        now = _now()
-        run.update(fields, updated_at=now)
-        self._session(run["session_id"])["updated_at"] = now
+        at = now()
+        run.update(fields, updated_at=at)
+        self._session(run["session_id"])["updated_at"] = at
         log = self._events.setdefault(run_id, [])
         seqs = list(range(len(log) + 1, len(log) + 1 + len(new_events)))
         log.extend({"seq": seq, **event} for seq, event in zip(seqs, new_events))
         if cp is not None:
             key = (cp["thread_id"], cp["checkpoint_ns"], cp["checkpoint_id"])
-            created = self._checkpoints.get(key, {}).get("created_at", now)
+            created = self._checkpoints.get(key, {}).get("created_at", at)
             self._checkpoints[key] = {**cp, "created_at": created}
         for row in rows:
             key = (row["thread_id"], row["checkpoint_ns"], row["checkpoint_id"],
@@ -410,7 +405,7 @@ class InMemoryStateStore:
             "kind": kind,
             "consolidated": 0,
             "metadata": metadata,
-            "created_at": _now(),
+            "created_at": now(),
         })
         return {"id": message_id}
 

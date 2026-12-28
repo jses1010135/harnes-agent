@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from agentloop.llm.client import LLMClient
 from agentloop.mcp.tool_gateway import ToolGateway
-from agentloop.runs.approvals import Approvals
+from agentloop.loop.approvals import Approvals
 
 Emit = Callable[[str, dict], Awaitable[None]]  # (event type, data)
 

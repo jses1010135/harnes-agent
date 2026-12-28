@@ -4,25 +4,23 @@ from __future__ import annotations  # the method list() is no type
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from weakref import WeakValueDictionary
 
 from agentloop.events import EventHub
 from agentloop.llm.client import LLMClient
 from agentloop.mcp.state_store import StateStore, StateUnavailable
-from agentloop.models import ApiError, shown
+from agentloop.models import ApiError, now, shown
 
 log = logging.getLogger(__name__)
 
 NEW_TITLE = "新對話"
 TITLE_LENGTH = 20
+_PROVISIONAL_LENGTH = 40
+_PROVISIONAL = "title_provisional"  # in the meta, while the title is the prompt's beginning
 _TITLE_SYSTEM = (
     f"為使用者的這個任務取一個 {TITLE_LENGTH} 字以內的標題。只回答標題本身，不加引號或標點。")
 _PAGE = 100
 _RESULT = 2_000  # characters of a result that are kept in the memory
-
-
-def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _scope(session_id: str) -> str:
@@ -35,12 +33,14 @@ class SessionService:
         self._llm = llm
         self._hub = hub
         self._titles: set[asyncio.Task] = set()
+        # Held from reading a session's meta to writing it.
+        self._naming: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def _session(self, session_id: str) -> dict:
         session = await self._store.session_get(session_id)
         if session is None:
             raise ApiError(404, f"no session: {session_id}")
-        return session
+        return {**session, "title": session["meta"].get("title")}  # as in the summaries
 
     async def create(self) -> dict:
         session_id = await self._store.session_create(
@@ -72,11 +72,42 @@ class SessionService:
         return {"session": session, "runs": [shown(run) for run in runs]}
 
     async def patch(self, session_id: str, title: str) -> dict:
-        session = await self._session(session_id)
-        await self._store.session_update(
-            session_id, {**session["meta"], "title": title, "title_source": "user"})
+        await self._name(session_id, title, "user")
         await self.publish(session_id)
         return await self._session(session_id)
+
+    async def _name(self, session_id: str, title: str, source: str = "auto",
+                    *, provisional: bool = False) -> bool:
+        """Set the title. One of L2's own only if the session has none better: False if so."""
+        async with self._naming.setdefault(session_id, asyncio.Lock()):
+            meta = (await self._session(session_id))["meta"]
+            if source == "auto" and not self._untitled(meta, provisional=not provisional):
+                return False
+            named = {**meta, "title": title, "title_source": source, _PROVISIONAL: provisional}
+            if not provisional:
+                del named[_PROVISIONAL]
+            await self._store.session_update(session_id, named)
+            return True
+
+    @staticmethod
+    def _untitled(meta: dict, *, provisional: bool = True) -> bool:
+        """Whether neither the user nor L2 has given it a title. provisional: a provisional
+        one is none either."""
+        return meta.get("title_source") == "auto" and (
+            meta.get("title") == NEW_TITLE or provisional and bool(meta.get(_PROVISIONAL)))
+
+    async def title_from(self, session_id: str, prompt: str) -> None:
+        """The beginning of the first prompt as the title, until auto_title has a better one.
+        Never raises; whoever calls this publishes the session."""
+        line = " ".join(prompt.split())
+        if not line:
+            return
+        if len(line) > _PROVISIONAL_LENGTH:
+            line = line[:_PROVISIONAL_LENGTH] + "…"
+        try:
+            await self._name(session_id, line, provisional=True)
+        except Exception as error:
+            log.warning("session %s: no provisional title: %r", session_id, error)
 
     async def messages(self, session_id: str) -> list[dict]:
         await self._session(session_id)
@@ -130,30 +161,19 @@ class SessionService:
         self._titles.add(task)
         task.add_done_callback(self._titles.discard)
 
-    async def _untitled(self, session_id: str) -> dict | None:
-        """The session's meta while neither the user nor L2 has given it a title."""
-        meta = (await self._session(session_id))["meta"]
-        untitled = meta.get("title_source") == "auto" and meta.get("title") == NEW_TITLE
-        return meta if untitled else None
-
     async def auto_title(self, session_id: str, prompt: str) -> None:
         """A short title for a session that has none yet. Never raises: a title that could
         not be made is left to the session's next completed run."""
         try:
-            if await self._untitled(session_id) is None:
+            if not self._untitled((await self._session(session_id))["meta"]):
                 return
             response = await self._llm.complete(
                 system=_TITLE_SYSTEM, messages=[{"role": "user", "content": prompt}],
                 tools=[], effort="low")
             title = "".join(b["text"] for b in response["content"] if b["type"] == "text")
             title = title.strip().strip("「」\"'").strip()[:TITLE_LENGTH]
-            if not title:
-                return
-            meta = await self._untitled(session_id)
-            if meta is None:
-                return  # named meanwhile
-            await self._store.session_update(session_id, {**meta, "title": title})
-            await self.publish(session_id)
+            if title and await self._name(session_id, title):  # else named meanwhile
+                await self.publish(session_id)
         except asyncio.CancelledError:
             raise
         except Exception as error:  # FakeLLM's used-up script is an AssertionError

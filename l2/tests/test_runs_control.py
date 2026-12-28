@@ -635,6 +635,37 @@ async def test_token_and_time_limits(client, fake_llm, store):
     await wait_status(client, rid, "paused", reason="limit_time")
 
 
+@pytest.mark.parametrize("request_with", [{}, {"json": {}}, {"json": None}])
+async def test_resume_needs_no_body(client, fake_llm, request_with):
+    fake_llm.load([SEARCH])
+    _, rid = await start_run(client, "q", limits={"steps": 1})
+    before = await wait_status(client, rid, "paused", reason="limit_steps")
+    r = await client.post(f"/runs/{rid}/resume", **request_with)
+    assert r.status_code == 200, r.text
+    # The limit is a total: without a higher one the run pauses again at once.
+    run = await wait_status(client, rid, "paused", reason="limit_steps")
+    assert run["usage"]["steps"] == before["usage"]["steps"] and len(fake_llm.requests) == 1
+    assert [d["status"] for d in await _data(client, rid, "run.status")][-3:] == [
+        "paused", "running", "paused"]
+
+
+async def test_the_409_names_the_active_run(client, gated_llm, restart):
+    sid, rid = await start_run(client, "q")
+    await gated_llm.wait_called(1)
+
+    async def refused(client):
+        r = await client.post(f"/sessions/{sid}/runs", json={"prompt": "x"})
+        assert r.status_code == 409
+        return r.json()["detail"]
+
+    assert await refused(client) == f"the session has an active run: {rid} (running)"
+    await _post(client, rid, "stop")
+    assert "(pausing)" in await refused(client)
+    gated_llm.release_turn(SEARCH)
+    await wait_status(client, rid, "paused")
+    assert await refused(client) == f"the session has an active run: {rid} (paused)"
+
+
 async def test_what_is_read_from_the_cache_is_not_counted(client, fake_llm):
     """Of the tokens. What is written to it is, and the size of the context has all of it."""
     used = {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100_000,

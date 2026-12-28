@@ -91,8 +91,8 @@ def _mount_rest(app: FastAPI, services: Services) -> None:
         return await services.runs.stop(run_id)
 
     @app.post("/runs/{run_id}/resume")
-    async def resume_run(run_id: str, body: ResumeIn) -> dict:
-        return await services.runs.resume(run_id, body)
+    async def resume_run(run_id: str, body: ResumeIn | None = None) -> dict:
+        return await services.runs.resume(run_id, body or ResumeIn())
 
     @app.post("/runs/{run_id}/edit")
     async def edit_run(run_id: str, body: EditIn) -> dict:

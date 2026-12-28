@@ -704,7 +704,9 @@ async def _create(client, body):
 async def test_bad_graph_args_are_refused(bare_client, store, graph, args, field):
     r = await _create(bare_client, {"loop": graph, "graph_args": args})
     assert r.status_code == 422
-    assert field in {error["loc"][0] for error in r.json()["detail"]}
+    found = [error["loc"] for error in r.json()["detail"]]
+    assert all(loc[:2] == ["body", "graph_args"] for loc in found)
+    assert field in {loc[2] for loc in found}
     assert await store.run_list() == []
 
 
@@ -820,7 +822,8 @@ async def test_a_graph_cannot_be_switched_to_without_its_args(bare_client, gated
     await wait_status(bare_client, rid, "paused")
     before = await _record(bare_client, rid)
     reply = await _post(bare_client, rid, "resume", 422, loop=graph, **more)
-    assert reply["detail"][0]["loc"] == [next(iter(ARGS[graph]))]
+    assert reply["detail"][0]["loc"] == [
+        "body", "graph_args", next(iter(ARGS[graph]))]
     assert await _record(bare_client, rid) == before
     await _post(bare_client, rid, "resume")
     assert (await wait_status(bare_client, rid, "completed"))["result"] == "一半"

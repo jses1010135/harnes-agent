@@ -6,7 +6,7 @@ import json
 from agentloop.config import LimitsConfig
 from agentloop.llm.client import Usage as LLMUsage
 from agentloop.models import Event
-from agentloop.runs.approvals import Approvals
+from agentloop.loop.approvals import Approvals
 from agentloop.runs.limits import Limits, Usage
 
 DEFAULT_LOOP = "react"

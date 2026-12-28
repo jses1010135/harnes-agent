@@ -69,8 +69,9 @@ class RunThreads(RunCommits):
         try:
             return spec.args_model.model_validate(given or {}).model_dump(mode="json")
         except ValidationError as error:
-            raise ApiError(422, json.loads(error.json(
-                include_url=False, include_input=False))) from None  # NaN is no JSON
+            details = json.loads(error.json(include_url=False, include_input=False))  # no NaN
+            raise ApiError(422, [{**detail, "loc": ["body", "graph_args", *detail["loc"]]}
+                                 for detail in details]) from None
 
     @staticmethod
     def _stored_args(run: Run, spec: LoopSpec) -> BaseModel | None:

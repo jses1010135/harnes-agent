@@ -33,7 +33,7 @@ async def test_plan_execute_progress_and_replan(client, fake_llm):
     sid, rid = await start_run(client, "q", loop="plan_execute")
     events = await wait_run_events(client, rid, until="run.result")
     plans = [e["data"]["plan"] for e in events if e["type"] == "plan.updated"]
-    assert plans == [["查 A", "查 B"], ["查 B", "合併"]]
+    assert plans == [["查 A", "查 B"], ["查 A", "查 B", "合併"]]
     assert [e["data"]["current"] for e in events if e["type"] == "progress"][-1] == 3 and events[-1]["data"]["text"] == "3"
 
 
@@ -192,8 +192,9 @@ async def test_progress_counts_the_steps_of_the_plan(client, fake_llm):
     assert [(p["current"], p["total"]) for p in progress] == [(0, 3), (1, 3), (2, 3), (3, 3)]
     assert [p["label"] for p in progress][:3] == ["a", "b", "d"]
     assert run["progress"] == progress[-1]
-    assert [d["plan"] for d in await _of(client, run["run_id"], "plan.updated")] == [
-        ["a", "b", "c"], ["d"]]
+    # The whole plan each time, and how many of its steps are done.
+    assert await _of(client, run["run_id"], "plan.updated") == [
+        {"plan": ["a", "b", "c"], "completed": 0}, {"plan": ["a", "b", "d"], "completed": 2}]
 
 
 async def test_a_long_result_is_cut_in_the_next_steps_opening(client, fake_llm):
@@ -231,7 +232,8 @@ async def test_a_bad_plan_is_asked_for_again(client, fake_llm, bad):
         {"json": bad}, {"json": {"steps": ["a"]}}, {"text": "1"},
         {"json": {"done": True, "answer": "x"}}])
     assert run["usage"]["tokens"] == 8  # the bad one was paid for
-    assert await _of(client, run["run_id"], "plan.updated") == [{"plan": ["a"]}]
+    assert await _of(client, run["run_id"], "plan.updated") == [
+        {"plan": ["a"], "completed": 0}]
 
 
 async def test_a_plan_bad_every_time_pauses_the_run(client, fake_llm):
@@ -445,7 +447,8 @@ async def test_a_replan_after_an_edit_can_change_the_plan(client, gated_llm):
     await gated_llm.wait_called(5)
     [opening] = gated_llm.requests[4]["messages"]  # b's was never sent
     assert "只做這一步：\nc" in _text(opening) and "\nb" not in _text(opening)
-    assert [d["plan"] for d in await _of(client, rid, "plan.updated")] == [["a", "b"], ["c"]]
+    assert [d["plan"] for d in await _of(client, rid, "plan.updated")] == [
+        ["a", "b"], ["a", "c"]]
 
 
 async def test_a_replan_is_told_which_texts_are_new_to_it(client, gated_llm):
@@ -492,7 +495,8 @@ async def test_an_edit_the_replan_makes_nothing_of_is_the_next_step(client, gate
     gated_llm.release_turn({"json": {"done": False}})  # the edit is taken: now this is the end
     run = await wait_status(client, rid, "completed")
     assert run["result"] == "2" and run["progress"]["current"] == 2
-    assert [d["plan"] for d in await _of(client, rid, "plan.updated")] == [["a"], ["再加 c"]]
+    assert [d["plan"] for d in await _of(client, rid, "plan.updated")] == [
+        ["a"], ["a", "再加 c"]]
 
 
 async def test_an_edit_the_step_has_answered_is_no_step_again(client, gated_llm):

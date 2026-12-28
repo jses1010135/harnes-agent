@@ -24,10 +24,9 @@ from weakref import WeakValueDictionary
 from agentloop.events import EventHub
 from agentloop.loop.checkpointer import CommitCheckpointer
 from agentloop.mcp.state_store import StateError, StateUnavailable
-from agentloop.models import ACTIVE_STATUSES, TRANSIENT, Event
+from agentloop.models import ACTIVE_STATUSES, TRANSIENT, Event, now
 from agentloop.runs.committer import StepCommitter
 from agentloop.runs.run import Run
-from agentloop.sessions import now
 
 log = logging.getLogger(__name__)
 

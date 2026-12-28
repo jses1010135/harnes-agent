@@ -4,12 +4,12 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator
-from datetime import datetime, timezone
 
 from fastapi import FastAPI, Header, HTTPException
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
 from agentloop.mcp.state_store import StateError, StateUnavailable
+from agentloop.models import now
 
 logger = logging.getLogger(__name__)
 
@@ -26,9 +26,8 @@ def _message(event: dict) -> ServerSentEvent:
 
 def _session_updated(summary: dict) -> dict:
     latest = summary.get("latest_run") or {}
-    now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    return {"seq": None, "run_id": latest.get("run_id"), "type": "session.updated", "ts": now,
-            "data": summary}
+    return {"seq": None, "run_id": latest.get("run_id"), "type": "session.updated",
+            "ts": now(), "data": summary}
 
 
 async def _stream(source: AsyncIterator[dict], wrap=None) -> AsyncIterator[ServerSentEvent]:

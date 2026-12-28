@@ -97,7 +97,7 @@ class L2Config(_Section):
     allowed_origins: list[str] = []  # web pages that may use L2, besides its own origin
     llm: LLMConfig = Field(default_factory=LLMConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
-    max_concurrent_runs: int = Field(4, ge=0)
+    max_concurrent_runs: int = Field(4, ge=1)
     subagents: SubagentsConfig = Field(default_factory=SubagentsConfig)
     mcp_servers: dict[str, McpServerConfig] = Field(default_factory=_default_mcp_servers)
     state_store: StateStoreConfig = Field(default_factory=StateStoreConfig)

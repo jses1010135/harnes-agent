@@ -1,6 +1,10 @@
 """Sessions over REST: titles and the user's instructions."""
 
-from agentloop.mcp.state_store import StateUnavailable
+import asyncio
+
+import pytest
+
+from agentloop.mcp.state_store import StateError, StateUnavailable
 from conftest import run_to_end, start_run, wait_status
 
 
@@ -22,6 +26,7 @@ async def test_new_session(client):
     assert r.status_code == 201
     session = r.json()
     assert session["meta"] == {"title": "新對話", "title_source": "auto"}
+    assert session["title"] == "新對話"  # as in the summaries
     got = (await client.get(f"/sessions/{session['session_id']}")).json()
     assert got == {"session": session, "runs": []}
 
@@ -49,7 +54,7 @@ async def test_session_updated_data_is_a_sessions_item(client, fake_llm):
 async def test_title_failure_is_ignored(client, fake_llm):
     fake_llm.load([{"text": "ok"}])  # nothing left for the title
     sid, rid = await run_to_end(client, "q")
-    assert (await client.get(f"/sessions/{sid}")).json()["session"]["meta"]["title"] == "新對話"
+    assert (await client.get(f"/sessions/{sid}")).json()["session"]["meta"]["title"] == "q"
     assert (await client.get(f"/runs/{rid}")).json()["run"]["status"] == "completed"
 
 
@@ -84,7 +89,7 @@ async def test_shutdown_cancels_the_title(client, gated_llm):
     await gated_llm.wait_called(2)  # the title waits for its turn
     await client.services.shutdown()
     await client.services.sessions.wait_idle()
-    assert (await client.get(f"/sessions/{sid}")).json()["session"]["meta"]["title"] == "新對話"
+    assert (await client.get(f"/sessions/{sid}")).json()["session"]["meta"]["title"] == "q"
 
 
 async def test_a_failed_first_run_leaves_the_title_to_the_next(client, fake_llm):
@@ -124,7 +129,7 @@ async def test_a_title_missed_in_an_outage_is_made_by_the_next_run(client, fake_
     store.session_get, store.run_list = session_get, run_list
     sid, _ = await run_to_end(client, "q")
     store.session_get, store.run_list = real_get, real_list
-    assert (await store.session_get(sid))["meta"]["title"] == "新對話"
+    assert (await store.session_get(sid))["meta"]["title"] == "q"
     await _next_run(client, sid)
     assert (await store.session_get(sid))["meta"]["title"] == "第二"
 
@@ -135,3 +140,77 @@ async def test_a_failed_title_is_made_by_the_next_run(client, fake_llm, store):
     fake_llm.load([{"text": "ok"}, {"text": "第二"}])
     await _next_run(client, sid)
     assert (await store.session_get(sid))["meta"]["title"] == "第二"
+
+
+# -- the provisional title
+
+async def _title(client, sid):
+    session = (await client.get(f"/sessions/{sid}")).json()["session"]
+    [listed] = [s for s in (await client.get("/sessions")).json() if s["session_id"] == sid]
+    assert session["title"] == session["meta"]["title"] == listed["title"]
+    return session["title"], session["meta"]["title_source"]
+
+
+@pytest.mark.parametrize("prompt, title", [
+    ("查 A", "查 A"), ("  第一行\n\t第二行 ", "第一行 第二行"), ("字" * 40, "字" * 40),
+    ("字" * 41, "字" * 40 + "…"), (" \n ", "新對話")])
+async def test_the_first_prompt_names_the_session_at_once(client, gated_llm, prompt, title):
+    published = []
+    client.services.events.publish_session = published.append
+    sid, rid = await start_run(client, prompt)
+    assert await _title(client, sid) == (title, "auto")
+    assert {p["title"] for p in published if p["latest_run"]} == {title}
+    gated_llm.release("ok")
+    await wait_status(client, rid, "completed")
+    gated_llm.release("自動")
+    await client.services.runs.wait_idle()
+    await client.services.sessions.wait_idle()
+    meta = (await client.get(f"/sessions/{sid}")).json()["session"]["meta"]
+    assert meta == {"title": "自動", "title_source": "auto"}
+
+
+async def test_a_later_prompt_does_not_name_the_session(client, fake_llm):
+    fake_llm.load([{"text": "ok"}])  # nothing left for the title
+    sid, _ = await run_to_end(client, "第一個")
+    fake_llm.load([{"text": "ok"}])
+    await _next_run(client, sid, "第二個")
+    assert await _title(client, sid) == ("第一個", "auto")
+
+
+async def test_a_title_of_the_users_before_the_first_run_stays(client, fake_llm):
+    sid = (await client.post("/sessions")).json()["session_id"]
+    await client.patch(f"/sessions/{sid}", json={"title": "新對話"})  # even this one
+    fake_llm.load([{"text": "ok"}, {"text": "自動"}])
+    await _next_run(client, sid, "q")
+    assert await _title(client, sid) == ("新對話", "user")
+
+
+@pytest.mark.parametrize("when", ["provisional", "generated"])
+async def test_a_title_given_while_l2_names_the_session_wins(client, fake_llm, store, when):
+    """However the two overlap: here the user's request comes between L2's read and write."""
+    fake_llm.load([{"text": "ok"}, {"text": "自動"}])
+    ours = "q" if when == "provisional" else "自動"
+    real, asked = store.session_update, []
+
+    async def session_update(id, meta):
+        if meta["title"] == ours:
+            asked.append(asyncio.create_task(
+                client.patch(f"/sessions/{id}", json={"title": "我的"})))
+            await asyncio.sleep(0.05)
+        await real(id, meta)
+
+    store.session_update = session_update
+    sid, _ = await run_to_end(client, "q")
+    assert (await asked[0]).status_code == 200
+    await client.services.sessions.wait_idle()
+    assert await _title(client, sid) == ("我的", "user")
+
+
+async def test_a_run_begins_though_the_session_cannot_be_named(client, fake_llm, store):
+    async def refused(id, meta):
+        raise StateError("INVALID_ARGUMENT", "no")
+
+    store.session_update = refused
+    fake_llm.load([{"text": "ok"}, {"text": "自動"}])
+    sid, _ = await run_to_end(client, "q")
+    assert await _title(client, sid) == ("新對話", "auto")

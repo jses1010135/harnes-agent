@@ -116,3 +116,10 @@ def test_an_unknown_field_is_told_apart_by_the_known_ones(tmp_path):
 def test_urls_that_are_taken(tmp_path, url):
     c = load_config(_write(tmp_path, f"mcp_servers: {{l3: {{url: '{url}'}}}}\nstate_store: {{url: '{url}'}}"))
     assert c.mcp_servers["l3"].url == c.state_store.url == url
+
+
+def test_at_least_one_run_at_a_time():
+    """With none every run would stay queued."""
+    with pytest.raises(ValidationError):
+        L2Config(max_concurrent_runs=0)
+    assert L2Config(max_concurrent_runs=1).max_concurrent_runs == 1

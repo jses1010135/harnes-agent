@@ -292,7 +292,8 @@ async def test_a_graph_that_needs_args_cannot_be_chosen_so(
     before = (await client.get(f"/runs/{rid}")).json()["run"]
     client.services.runs._semaphore.release()
     reply = await client.post(f"/runs/{rid}/resume", json={"loop": "graph:x", **more})
-    assert reply.status_code == 422 and reply.json()["detail"][0]["loc"] == ["criteria"]
+    assert reply.status_code == 422
+    assert reply.json()["detail"][0]["loc"] == ["body", "graph_args", "criteria"]
     assert (await client.get(f"/runs/{rid}")).json()["run"] == before
     await _post(client, rid, "resume")  # it can still go on
     await gated_llm.wait_called(1)

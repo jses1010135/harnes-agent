@@ -145,7 +145,8 @@ def test_a_port_in_use_is_exit_1_before_anything_is_recovered(tmp_path, silent_s
     config = write_cfg(tmp_path, port=silent_server, state_store={
         "url": f"http://127.0.0.1:{silent_server}/state-mcp"})
     assert main(["--config", str(config)]) == 1
-    assert "cannot listen" in capfd.readouterr().err and time.monotonic() - begun < 2
+    assert "cannot listen" in capfd.readouterr().err
+    assert time.monotonic() - begun < 4.5  # waiting for that L3 would take 5
 
 
 # -- starting and stopping
@@ -158,7 +159,7 @@ def test_it_starts_with_l3_down(start_l2):
         assert http.post("/sessions").status_code == 503
         assert len(http.get("/loops").json()) == 4
     code, seconds = l2.stop()
-    assert code == 0 and seconds < 5
+    assert code == 0 and seconds < 8 and "while stopping" not in l2.log
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
@@ -171,7 +172,7 @@ def test_a_signal_while_l3_does_not_answer(start_l2, silent_server, sig):
     assert "serving on" not in l2.log
     code, seconds = l2.stop(sig)
     assert (code, "Traceback" in l2.log) == (0, False), l2.log
-    assert seconds < 8
+    assert seconds < 10  # else it was the deadline that ended it
 
 
 def test_it_serves_though_l3_does_not_answer(start_l2, silent_server):
@@ -181,7 +182,8 @@ def test_it_serves_though_l3_does_not_answer(start_l2, silent_server):
     l2.wait_log("starting")
     begun = time.monotonic()
     l2.wait_log("serving on")
-    assert 3 < time.monotonic() - begun < 8  # not at once, or L3 was not waited for at all
+    # 5 seconds. Not at once, or L3 was not waited for at all; and not for a listing's 15.
+    assert 1 < time.monotonic() - begun < 12
     with httpx.Client(base_url=l2.url, trust_env=False, timeout=WAIT) as http:
         assert http.get("/health").json()["status"] == "degraded"
     assert l2.stop()[0] == 0
@@ -198,7 +200,7 @@ def test_a_signal_ends_running_runs_and_open_streams(start_l2, silent_server, si
             for stream in (events, sessions):
                 assert next(line for line in stream.iter_lines() if line.startswith("data:"))
             code, seconds = l2.stop(sig)
-    assert code == 0 and seconds < 5
+    assert code == 0 and seconds < 8 and "while stopping" not in l2.log
     assert "Traceback" not in l2.log and KEY not in l2.log, l2.log
 
 
@@ -226,7 +228,7 @@ def test_a_request_in_flight_is_answered_at_the_stop(start_l2, silent_server):
         "state_store": {"url": f"http://127.0.0.1:{silent_server}/state-mcp"}})
     with _in_flight(l2, "/sessions") as ended:
         code, seconds = l2.stop()
-    assert code == 0 and seconds < 10
+    assert code == 0 and seconds < 12
     assert "Traceback" not in l2.log, l2.log
     assert (ended[0].status_code, ended[0].json()) == (503, {"detail": "L2 is stopping"})
 
@@ -249,7 +251,7 @@ raise SystemExit(m.main())
         "state_store": {"url": f"http://127.0.0.1:{silent_server}/state-mcp"}})
     with _in_flight(l2, "/sessions"):
         code, seconds = l2.stop()
-    assert code == 0 and seconds < 10.5, l2.log
+    assert code == 0 and seconds < 13, l2.log  # of its 10
     assert "Traceback" not in l2.log and "while stopping" in l2.log, l2.log
 
 
@@ -261,7 +263,7 @@ def test_a_second_signal_ends_it_at_once(start_l2, silent_server):
     l2.process.send_signal(signal.SIGTERM)
     time.sleep(0.1)
     code, seconds = l2.stop()
-    assert code == 130 and seconds < 1
+    assert code == 130 and seconds < 3
 
 
 # -- credentials

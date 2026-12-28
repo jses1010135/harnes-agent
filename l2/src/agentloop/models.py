@@ -1,5 +1,6 @@
 """The vocabulary of L2's REST and SSE interface (spec 3.1)."""
 
+from datetime import datetime, timezone
 from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -43,6 +44,11 @@ EVENT_TYPES = frozenset({
     "memory.error",
     "run.result",
 })
+
+
+def now() -> str:
+    """The time as every timestamp of L2 has it: UTC, to the millisecond."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 class Event(TypedDict):

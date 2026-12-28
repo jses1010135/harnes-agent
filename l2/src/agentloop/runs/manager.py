@@ -6,7 +6,7 @@ run.py (Run, one run's record) < commits.py (events, commits, statuses) < thread
 and their input) < driver.py (the run's task, steps, the Router) < children.py (sub-agents) <
 this one (the requests).
 
-A turn's approvals (runs/approvals.py) are collected here, and the graph is given them all
+A turn's approvals (loop/approvals.py) are collected here, and the graph is given them all
 in one resume when the last is decided: LangGraph keeps every resume value with the
 checkpoint, so one given early would count again later. Any status in which a run rests or
 is about to, other than awaiting_approval, voids those not used.
@@ -18,11 +18,11 @@ import functools
 import logging
 from collections.abc import AsyncIterator
 
+from agentloop.loop.approvals import PENDING
 from agentloop.loop.state import perhaps_run
 from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.models import (
     ACTIVE_STATUSES, ApiError, ApprovalIn, CreateRun, EditIn, Event, ResumeIn, shown)
-from agentloop.runs.approvals import PENDING
 from agentloop.runs.commits import UNDER_WAY, error_detail, lost
 from agentloop.runs.children import RunChildren
 from agentloop.runs.committer import PROBE_SECONDS
@@ -78,8 +78,11 @@ class RunManager(RunChildren):
                 if await self._store.session_get(session_id) is None:
                     raise ApiError(404, f"no session: {session_id}")
                 active = await self._store.run_list(session_id, sorted(ACTIVE_STATUSES))
-                if any(r.get("parent_run_id") is None for r in active):
-                    raise ApiError(409, "the session has an active run")
+                for record in active:
+                    if record.get("parent_run_id") is None:
+                        id = record["run_id"]
+                        status = (self._runs[id] if id in self._runs else Run(record)).status
+                        raise ApiError(409, f"the session has an active run: {id} ({status})")
                 fields = {
                     "session_id": session_id, "status": "queued",
                     "loop": None if routed else spec.name, "route": routed,
@@ -96,6 +99,7 @@ class RunManager(RunChildren):
         async with self._lock(run_id):
             if run.status != "queued":  # found and stopped already
                 return run.summary
+            await self._services.sessions.title_from(session_id, body.prompt)
             if not await self._services.sessions.save_instruction(
                     session_id, run_id, body.prompt, "prompt"):
                 self._add(run, "memory.error", lost("prompt"))

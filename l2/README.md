@@ -58,7 +58,7 @@ Every field is optional; an unknown one is an error. The file in this folder hol
 | `llm.fallbacks` | `default` | server-side fallback models; `null` turns it off |
 | `llm.compaction` | `true` | the API compacts long conversations |
 | `limits.steps`, `.tokens`, `.time_seconds` | `50`, `500000`, `1800` | per run; at a limit the run pauses. A request can give its own |
-| `max_concurrent_runs` | `4` | more wait as `queued` |
+| `max_concurrent_runs` | `4` | at least 1; more wait as `queued` |
 | `subagents.max_steps` | `20` | |
 | `mcp_servers.<name>.url` | `http://127.0.0.1:8600/mcp` for `l3` | required for every other server |
 | `mcp_servers.<name>.transport` | `streamable_http` | the only one |
@@ -76,7 +76,8 @@ from the defaults. `state_store.url` is set separately: change both when L3 move
 
 A URL can hold credentials (`http://user:password@…`, `?key=…`, %-encoded where needed).
 Answers, runs and the log show at most its scheme, host and port, and an error in the file is
-told without quoting it.
+told without quoting it. One exception: if a server redirects, the log can show the path of the
+address it redirects to.
 
 ## Endpoints
 
@@ -90,7 +91,7 @@ told without quoting it.
 | `GET /runs/{id}` | `{run, children}` |
 | `GET /runs/{id}/events` | SSE; replays, then goes on live |
 | `POST /runs/{id}/stop` | the step under way is finished first |
-| `POST /runs/{id}/resume` | `{edit_prompt?, loop?, limits?}`, of a `paused` run |
+| `POST /runs/{id}/resume` | `{edit_prompt?, loop?, limits?}` or no body, of a `paused` run |
 | `POST /runs/{id}/edit` | `{prompt}`, of a run at work |
 | `POST /runs/{id}/abort` | of a `paused` run |
 | `POST /runs/{id}/approvals/{approval_id}` | `{decision: approve \| reject, reason?}` |
@@ -99,8 +100,15 @@ told without quoting it.
 Errors are `{detail}`: 400 a `Last-Event-ID` that is not a `seq`, 403 `Host` or `Origin` not
 allowed, 404 no such thing, 409 not in this status, 415 a body that is not `application/json`,
 422 bad arguments, 502 the state store refused the request, 503 the state store is away or L2 is
-stopping. A session has one active run at a time, and a `paused`
-one is active: resume or abort it first.
+stopping. `detail` is a text, or for a field that is wrong a list of `{loc, msg, type}`, where
+`loc` begins with `body` (`["body", "graph_args", "rubric"]`). A session has one active run at a
+time, and a `paused` one is active: the 409 names it and its status; resume or abort it first.
+
+`limits` are totals for the whole run, those given to `resume` too: a run paused at 50 steps goes
+on with `{"limits": {"steps": 80}}` for 30 more. Without a higher limit it pauses again at once.
+
+A session is named after the beginning of its first prompt until its first run completes, and then
+gets a title made by the model. One given with `PATCH` is never replaced.
 
 ## Notes for clients
 
@@ -121,6 +129,9 @@ that is run again, after a restart or an outage of L3, starts its calls again: a
 `tool.error` with code `WITHDRAWN`: it was not made. `evaluation.round` can begin at 1 again
 after an edit.
 
+**Plans.** Every `plan.updated` holds the whole plan in `plan`; the first `completed` of its steps
+are done.
+
 **Sub-agents** are child runs. Their events are in the root run's stream, numbered with it: tell
 them apart by `run_id`.
 - A child has no `run.result`; its answer is in `subagent.finished`.
@@ -133,7 +144,10 @@ them apart by `run_id`.
 
 **Approvals.** `approval.requested` holds the arguments and, for `code_edit`, a `preview` with
 the diff. The edit is bound to the file as it was previewed: if the file changes meanwhile, the
-tool fails with `CONFLICT` and nothing is written. Stopping, editing or restarting voids every
+tool fails with `CONFLICT` and nothing is written. A rename is bound to the file in `uri` only: the
+other files are searched again when it is applied, and one that has changed or appeared meanwhile
+is written without having been shown. `preview.truncated: true` says that the diff is not
+complete. Stopping, editing or restarting voids every
 approval not used yet (`approval.resolved`, `decision: void`), even one already given; the run
 asks again with a new `approval_id`, and the old one gives 409.
 

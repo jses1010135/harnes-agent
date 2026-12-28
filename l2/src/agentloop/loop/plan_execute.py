@@ -137,7 +137,7 @@ def build_plan_execute(deps: LoopDeps) -> StateGraph:
             "每一步都要具體，並能單獨執行。只列出步驟，不要執行。",
             PLAN_SCHEMA, _parse_plan)
         if plan != state["plan"]:
-            await deps.emit("plan.updated", {"plan": plan})
+            await deps.emit("plan.updated", {"plan": plan, "completed": 0})
         await progress(0, plan, plan[0])
         return {"plan": plan, "heard": len(said), "waiting": [], "final": None,
                 "opening": _opening(said, [], plan[0])}
@@ -171,7 +171,8 @@ def build_plan_execute(deps: LoopDeps) -> StateGraph:
             return {**update, "plan": [], "opening": None,
                     "final": completed[-1]["result"] if answer is None else answer}
         if plan != remaining:
-            await deps.emit("plan.updated", {"plan": plan})
+            await deps.emit("plan.updated", {
+                "plan": [*(c["step"] for c in completed), *plan], "completed": len(completed)})
         await progress(len(completed), plan, plan[0])
         return {**update, "plan": plan, "final": None,
                 "opening": _opening(said, completed, plan[0])}
