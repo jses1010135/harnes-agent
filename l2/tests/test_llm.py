@@ -112,6 +112,7 @@ async def test_anthropic_request_shape(sdk, llm):
         "betas": ["server-side-fallback-2026-07-01", "compact-2026-01-12"],
         "fallbacks": "default",
         "context_management": {"edits": [{"type": "compact_20260112"}]},
+        "cache_control": {"type": "ephemeral"},
     }
     assert "eager_input_streaming" not in TOOL  # the caller's dict is left alone
 
@@ -136,6 +137,35 @@ async def test_output_schema_sends_a_format_and_no_tools(sdk, llm):
         "effort": "low", "format": {"type": "json_schema", "schema": SCHEMA}}
     assert "tools" not in k and "tool_choice" not in k
     assert r["json"] == {"loop": "react"}
+
+
+async def test_the_requests_of_an_agent_are_cached(sdk, llm):
+    """The mark is the request's own field, so it follows the conversation as it grows."""
+    await _complete(llm, tools=[TOOL])
+    sdk.replies = [{}, {"final": _message([{"type": "text", "text": '{"loop": "react"}'}])}]
+    await _complete(llm)  # these are made once: a judge's, the router's, a title's
+    await _complete(llm, tools=[TOOL], output_schema=SCHEMA)
+    agent, *others = sdk.calls
+    assert agent["cache_control"] == {"type": "ephemeral"}
+    assert not [k for k in others if "cache_control" in k]
+
+
+async def test_the_clients_timeouts(monkeypatch):
+    """Of the client AnthropicLLM makes for itself."""
+    timeouts, real = [], AsyncAnthropic
+
+    def silent(request):
+        timeouts.append(request.extensions["timeout"])
+        raise httpx2.ReadTimeout("silent", request=request)
+
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda **kwargs: real(
+        api_key="k", base_url="http://anthropic.test", **kwargs,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(silent))))
+    llm = AnthropicLLM(L2Config().llm)
+    with pytest.raises(LLMError):
+        await _complete(llm)
+    await llm.aclose()
+    assert [(t["connect"], t["read"]) for t in timeouts] == [(10, 120)] * 3  # two retries
 
 
 async def test_the_request_on_the_wire():
@@ -182,13 +212,19 @@ async def test_the_request_on_the_wire():
     assert sent["fallbacks"] == "default" and sent["stream"] is True
     assert sent["context_management"] == {"edits": [{"type": "compact_20260112"}]}
     assert sent["output_config"] == {"effort": "medium"}
+    assert sent["cache_control"] == {"type": "ephemeral"}
     assert not {"tool_choice", "temperature", "top_p", "top_k"} & sent.keys()
     assert deltas == [("thinking", "hm")]
     assert r["content"] == [
         {"type": "thinking", "thinking": "hm", "signature": "sig"},
         {"type": "tool_use", "id": "toolu_1", "name": "l3__search", "input": {"q": "x"}}]
     assert r["stop_reason"] == "tool_use"
-    assert r["usage"] == {"input_tokens": 7, "output_tokens": 9}
+    assert r["usage"] == _used(7, 9)
+
+
+def _used(input, output, *, read=0, created=0):
+    return {"input_tokens": input, "output_tokens": output,
+            "cache_read_input_tokens": read, "cache_creation_input_tokens": created}
 
 
 # -- the response
@@ -208,7 +244,7 @@ async def test_deltas_content_and_compaction(sdk, llm):
     r = await _complete(llm, on_delta=on_delta)
     assert deltas == [("thinking", "t"), ("text", "a"), ("text", "b")]
     assert r == {"content": content, "stop_reason": "end_turn", "compacted": True,
-                 "usage": {"input_tokens": 7, "output_tokens": 3}, "context_tokens": 7,
+                 "usage": _used(7, 3), "context_tokens": 7,
                  "model": "claude-opus-5-6"}
 
 
@@ -542,7 +578,7 @@ async def test_usage_includes_the_discarded_responses(sdk, llm):
         {"error": ValueError("Unable to parse tool parameter JSON from model."),
          "snapshot": partial},
     ]
-    assert (await _complete(llm))["usage"] == {"input_tokens": 19, "output_tokens": 7}
+    assert (await _complete(llm))["usage"] == _used(19, 7)
 
 
 async def test_usage_is_summed_over_the_iterations(sdk, llm):
@@ -550,13 +586,15 @@ async def test_usage_is_summed_over_the_iterations(sdk, llm):
     cache = {"cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
     iterations = [
         {"type": "compaction", "input_tokens": 100, "output_tokens": 10, **cache},
-        {"type": "message", "input_tokens": 20, "output_tokens": 2, **cache},
+        {"type": "message", "input_tokens": 20, "output_tokens": 2,
+         "cache_creation_input_tokens": 30, "cache_read_input_tokens": 400},
         {"type": "fallback_message", "model": "claude-opus-5-5",
          "input_tokens": 7, "output_tokens": 3, **cache},
     ]
     sdk.replies = [{"final": _message(
         usage={"input_tokens": 7, "output_tokens": 3, "iterations": iterations})}]
-    assert (await _complete(llm))["usage"] == {"input_tokens": 127, "output_tokens": 15}
+    assert (await _complete(llm))["usage"] == _used(
+        127, 15, read=400, created=30)
 
 
 async def test_another_value_error_from_the_stream_is_not_resent(sdk, llm):
@@ -681,7 +719,7 @@ async def test_the_context_size_without_iterations(sdk, llm):
                                   "cache_creation_input_tokens": 10})}]
     r = await _complete(llm)
     assert r["context_tokens"] == 117 and "context_tokens_before" not in r
-    assert r["usage"] == {"input_tokens": 14, "output_tokens": 6}
+    assert r["usage"] == _used(14, 6, read=100, created=10)
 
 
 async def test_fake_llm_context_size():
@@ -744,8 +782,8 @@ async def test_a_profile_is_enough(no_credentials, monkeypatch, tmp_path):
         return httpx2.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
     real = AsyncAnthropic
-    monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda: real(
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))))
+    monkeypatch.setattr(anthropic, "AsyncAnthropic", lambda **kwargs: real(
+        **kwargs, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))))
     llm = AnthropicLLM(L2Config().llm)
     assert (await _complete(llm))["content"][0]["text"] == "ok"
     assert seen == ["Bearer sk-test-secret"]

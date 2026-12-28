@@ -43,7 +43,10 @@ class Usage:
         return cls(**(data or {}))
 
     def add(self, usage: LLMUsage) -> None:
-        self.tokens += usage["input_tokens"] + usage["output_tokens"]
+        """Input read from the cache is not counted: every step sends the conversation again,
+        and nearly all of it is that. Input written to the cache is counted."""
+        self.tokens += (usage["input_tokens"] + usage.get("cache_creation_input_tokens", 0)
+                        + usage["output_tokens"])
 
     def start(self) -> None:
         if self._since is None:

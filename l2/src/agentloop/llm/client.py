@@ -17,6 +17,10 @@ log = logging.getLogger(__name__)
 ENDED = ("end_turn", "stop_sequence")  # the stop reasons of an answer that is whole
 BETAS = ("server-side-fallback-2026-07-01", "compact-2026-01-12")
 _RESENDS = 2
+# Read: how long the stream may be silent, before its first event too. The SDK's 10 minutes
+# would keep a stop waiting that long for a connection that is dead.
+_TIMEOUT = anthropic.Timeout(120, connect=10)
+_SDK_RETRIES = 2  # of a request that brought no response
 _MAX_ERROR = 500
 # How the SDK's ValueError for a tool call's input it cannot parse begins.
 _BAD_TOOL_JSON = "Unable to parse tool parameter JSON"
@@ -30,8 +34,10 @@ OnDelta = Callable[[str, str], Awaitable[None]]  # ("text" | "thinking", fragmen
 
 
 class Usage(TypedDict):
-    input_tokens: int
+    input_tokens: int  # neither read from the cache nor written to it
     output_tokens: int
+    cache_read_input_tokens: NotRequired[int]
+    cache_creation_input_tokens: NotRequired[int]
 
 
 class LLMResponse(TypedDict):
@@ -125,6 +131,8 @@ class AnthropicLLM:
             output_config["format"] = {"type": "json_schema", "schema": output_schema}
         elif tools:
             request["tools"] = [{**tool, "eager_input_streaming": True} for tool in tools]
+            # An agent's: its next request repeats all of this one. The others are made once.
+            request["cache_control"] = {"type": "ephemeral"}
         if self._cfg.fallbacks is not None:
             request["fallbacks"] = self._cfg.fallbacks
         if self._cfg.compaction:
@@ -167,7 +175,8 @@ class AnthropicLLM:
         inputs: dict[int, str] = {}
         try:
             if self._client is None:
-                self._client = anthropic.AsyncAnthropic()
+                self._client = anthropic.AsyncAnthropic(
+                    timeout=_TIMEOUT, max_retries=_SDK_RETRIES)
             manager = self._client.beta.messages.stream(**request)
             stream = await manager.__aenter__()
         except Exception as error:
@@ -256,9 +265,11 @@ def _usage(usage: Any) -> Usage:
     """What a response cost. The iterations, when reported, also hold what the top-level
     counts leave out: compaction, and the attempts before a fallback."""
     if usage is None:
-        return Usage(input_tokens=0, output_tokens=0)
+        return _total([])
     return _total([
-        Usage(input_tokens=part.input_tokens, output_tokens=part.output_tokens)
+        Usage(input_tokens=part.input_tokens, output_tokens=part.output_tokens,
+              cache_read_input_tokens=part.cache_read_input_tokens or 0,
+              cache_creation_input_tokens=part.cache_creation_input_tokens or 0)
         for part in getattr(usage, "iterations", None) or [usage]])
 
 
@@ -280,8 +291,7 @@ def _context_sizes(usage: Any) -> dict[str, int]:
 
 
 def _total(usages: list[Usage]) -> Usage:
-    return Usage(input_tokens=sum(u["input_tokens"] for u in usages),
-                 output_tokens=sum(u["output_tokens"] for u in usages))
+    return Usage(**{key: sum(u[key] for u in usages) for key in Usage.__annotations__})
 
 
 def _snapshot_usage(stream: Any) -> Any:

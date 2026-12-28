@@ -146,6 +146,15 @@ or after a switch of the loop. A server that is down when a run begins is tried 
 If a tool goes away, calls to it fail and the model is told so. What is hidden or needs approval
 always goes by the present configuration.
 
+**What the token limit counts.** The input sent anew or written to the model's cache, and the
+output; not the input read from the cache. Every step sends the whole conversation again, so
+counting that would stop a long run for what it hardly pays for. `usage.tokens` is the same sum,
+sub-agents and answers that were discarded and asked for again included.
+
+**Stopping waits for the model.** A stop acts when the request under way has been answered. A
+request fails when nothing can be reached for 10 seconds or nothing is heard for 120, and is tried
+twice more, so with a dead connection it can take some minutes. `abort` needs a run at rest.
+
 **Cut-off answers.** An answer that stopped at `llm.max_tokens` or at the end of the context
 window is no result: the run pauses with `pause_reason: llm_error` and `detail: output truncated
 (…)`, and `resume` asks for it again. If that ends the same way, raise `llm.max_tokens` or ask

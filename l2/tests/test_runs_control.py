@@ -635,6 +635,17 @@ async def test_token_and_time_limits(client, fake_llm, store):
     await wait_status(client, rid, "paused", reason="limit_time")
 
 
+async def test_what_is_read_from_the_cache_is_not_counted(client, fake_llm):
+    """Of the tokens. What is written to it is, and the size of the context has all of it."""
+    used = {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100_000,
+            "cache_creation_input_tokens": 200}
+    fake_llm.load([{**SEARCH, "usage": used}, {**SEARCH, "usage": used}])
+    _, rid = await start_run(client, "q", limits={"tokens": 430})
+    run = await wait_status(client, rid, "paused", reason="limit_tokens")
+    assert run["usage"]["tokens"] == 430 and run["usage"]["steps"] == 4
+    assert run["usage"].keys() == {"steps", "tokens", "time_seconds"}
+
+
 async def test_only_running_counts_as_time(client, gated_llm, restart):
     """Decision 13, and the usage goes on from the record after a restart."""
     _, rid = await start_run(client, "q")
