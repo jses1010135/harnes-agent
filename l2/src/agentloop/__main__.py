@@ -12,14 +12,19 @@ import os
 import signal
 import socket
 import sys
+import threading
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import uvicorn
+from starlette.responses import JSONResponse
 
 from agentloop.config import L2Config, load_config
 from agentloop.llm.client import AnthropicLLM
 from agentloop.mcp.state_store import InMemoryStateStore, L3StateStore, StateStore
 from agentloop.mcp.tool_gateway import ToolGateway
+from agentloop.mcp.urls import origin_of
 from agentloop.web.app import Services, create_app
 
 log = logging.getLogger("agentloop")
@@ -31,9 +36,40 @@ _SIGNALS = (signal.SIGINT, signal.SIGTERM)
 
 # How long serving waits for the MCP servers and the recovery of runs, which go on after it.
 _START_SECONDS = 5.0
-# How long, once stopping, for requests to end, and then for each part to close.
+# From the first signal: the process is gone by _STOP_SECONDS, whatever hangs. Within that,
+# requests under way have _DRAIN_SECONDS to end, and the runs then _RUNS_SECONDS to stop, which
+# leaves some time to close the connections, up to _CLOSE_SECONDS.
+_STOP_SECONDS = 10.0
+_CLOSE_SECONDS = 8.0
 _DRAIN_SECONDS = 2
-_CLOSE_SECONDS = 3.0
+_RUNS_SECONDS = 3.0
+
+
+class _Shutdown:
+    """The one deadline of all that is done to stop."""
+
+    def __init__(self):
+        self._begun: float | None = None
+        self._watchdog = threading.Timer(_STOP_SECONDS, self._give_up)
+        self._watchdog.daemon = True
+
+    def begin(self) -> None:
+        if self._begun is None:
+            self._begun = time.monotonic()
+            self._watchdog.start()
+
+    def left(self) -> float:
+        """The seconds until everything should be closed."""
+        self.begin()
+        return max(0.0, self._begun + _CLOSE_SECONDS - time.monotonic())
+
+    def done(self) -> None:
+        self._watchdog.cancel()
+
+    def _give_up(self) -> None:
+        """Nothing is lost: what is stored is as after any end of the process."""
+        log.warning("while stopping: not everything ended within %g s", _STOP_SECONDS)
+        os._exit(0)
 
 
 class _Server(uvicorn.Server):
@@ -44,10 +80,38 @@ class _Server(uvicorn.Server):
     the open event streams when it sees should_exit.
     """
 
+    def __init__(self, app, shutdown: _Shutdown):
+        super().__init__(uvicorn.Config(
+            self._answering(app), log_config=None, access_log=False, lifespan="off", ws="none",
+            timeout_graceful_shutdown=_DRAIN_SECONDS))
+        self._deadline = shutdown
+
     def handle_exit(self, sig, frame) -> None:
         if self.should_exit:
             os._exit(_EXIT_FORCED)
         self.should_exit = True
+        self._deadline.begin()
+
+    def _answering(self, app):
+        """app, whose requests get an answer when uvicorn cancels them at the end of the
+        drain. It would log each as a failure of the app, with a traceback."""
+        async def answering(scope, receive, send):
+            begun = False
+
+            async def sending(message):
+                nonlocal begun
+                begun = True
+                await send(message)
+
+            try:
+                await app(scope, receive, sending)
+            except asyncio.CancelledError:
+                if not self.should_exit:
+                    raise
+                if not begun:
+                    await JSONResponse({"detail": "L2 is stopping"}, 503)(scope, receive, send)
+
+        return answering
 
 
 @contextlib.contextmanager
@@ -103,28 +167,38 @@ async def _wait_for(tasks: list[asyncio.Task], timeout: float) -> None:
     await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
 
 
-async def _close(services: Services) -> None:
-    """Stop the runs where they are, for the next start to recover, and close what is open.
-    One part that hangs or fails does not keep the others, or the process, up."""
-    for part in (services.shutdown, services.tools.aclose, services.store.aclose,
-                 services.llm.aclose):
-        try:
-            async with asyncio.timeout(_CLOSE_SECONDS):
-                await part()
-        except Exception as error:
-            log.warning("while stopping: %r", error)
+async def _end(what: str, part: Callable[[], Awaitable[None]], seconds: float) -> None:
+    """Do part, for so long at most. That it hangs or fails keeps nothing else up."""
+    task = asyncio.ensure_future(part())
+    await asyncio.wait([task], timeout=seconds)
+    if not task.done():
+        log.warning("while stopping: %s did not end in %.1f s", what, seconds)
+        task.cancel()
+    elif not task.cancelled() and (error := task.exception()):
+        log.warning("while stopping: %s: %r", what, error)
 
 
-async def _serve(config: L2Config, sock: socket.socket) -> int:
+async def _close(services: Services, shutdown: _Shutdown) -> None:
+    """Stop the runs where they are, for the next start to recover, and close what is open."""
+    await _end("the runs", services.shutdown, min(_RUNS_SECONDS, shutdown.left()))
+    left = shutdown.left()
+    await asyncio.gather(
+        _end("the MCP connections", services.tools.aclose, left),
+        _end("the state store's connection", services.store.aclose, left),
+        _end("the model's client", services.llm.aclose, left))
+
+
+async def _serve(config: L2Config, sock: socket.socket, shutdown: _Shutdown) -> int:
     services = Services.assemble(
         config, store=_state_store(config), tools=ToolGateway(config.mcp_servers),
         llm=AnthropicLLM(config.llm))
-    server = _Server(uvicorn.Config(
-        create_app(services), log_config=None, access_log=False, lifespan="off", ws="none",
-        timeout_graceful_shutdown=_DRAIN_SECONDS))
+    server = _Server(create_app(services), shutdown)
     stopping = asyncio.Event()
     with _signals_to(server, stopping):
-        log.info("starting: connecting to %s", ", ".join(config.mcp_servers) or "no MCP server")
+        store = config.state_store
+        log.info("starting: connecting to %s; state store %s",
+                 ", ".join(config.mcp_servers) or "no MCP server",
+                 "in memory" if store.type == "memory" else f"at {origin_of(store.url)}")
         starting = asyncio.create_task(_start(services))
         stop = asyncio.create_task(stopping.wait())
         try:
@@ -136,10 +210,10 @@ async def _serve(config: L2Config, sock: socket.socket) -> int:
         finally:
             for task in (starting, stop):
                 task.cancel()
-            [started, _] = await asyncio.gather(starting, stop, return_exceptions=True)
-            if isinstance(started, Exception):
-                log.error("the start did not work out: %r", started)
-            await _close(services)
+            await asyncio.wait([starting, stop], timeout=min(_RUNS_SECONDS, shutdown.left()))
+            if starting.done() and not starting.cancelled() and (error := starting.exception()):
+                log.error("the start did not work out: %r", error)
+            await _close(services, shutdown)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -162,8 +236,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"agentloop: cannot listen on {config.listen.host}:{config.listen.port}: {error}",
               file=sys.stderr)
         return _EXIT_CANNOT_LISTEN
-    with sock:
-        return asyncio.run(_serve(config, sock))
+    shutdown = _Shutdown()
+    try:
+        with sock:
+            return asyncio.run(_serve(config, sock, shutdown))
+    finally:
+        shutdown.done()
 
 
 if __name__ == "__main__":

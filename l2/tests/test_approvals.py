@@ -1114,4 +1114,6 @@ async def _probe(seed, loop="react"):
 @pytest.mark.parametrize("loop", ["react", "plan_execute", *_GRAPH_ARGS])
 async def test_at_random_no_edit_is_made_without_its_approval(loop):
     made = [await _probe(seed, loop) for seed in range(12)]
+    while sum(made) <= 10 and len(made) < 36:  # how many a seed makes depends on the timing
+        made.append(await _probe(len(made), loop))
     assert sum(made) > 10  # else this shows nothing

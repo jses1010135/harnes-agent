@@ -489,7 +489,6 @@ class L3StateStore:
     """
 
     def __init__(self, url: str):
-        self._url = url
         self._connection = McpConnection(url, Client)
         self._closed = False
 
@@ -504,26 +503,24 @@ class L3StateStore:
 
     async def _call(self, tool: str, args: dict, timeout: float | None = None) -> dict:
         size = len(_wire_json(args).encode())  # a bad value is the caller's error
-        failed = f"{tool} at {self._url} failed"
         try:
             result = await self._connection.run(
                 lambda client: client.call_tool(
                     tool, args, timeout=timeout or _CALL_TIMEOUT, raise_on_error=False),
                 keeps=lambda error: _too_large(error, size))
-        except ConnectFailed as error:
-            if self._closed:
+        except Exception as error:  # not raised from it: its text can hold the URL's secrets
+            if self._closed and isinstance(error, ConnectFailed):
                 raise StateUnavailable("the state store is closed") from None
-            raise StateUnavailable(f"{failed}: {error}") from error
-        except Exception as error:
             if _too_large(error, size):
                 raise StateError("TOO_LARGE", f"{tool}: {size} bytes is more than L3 takes",
-                                 "checkpoint 太大") from error
+                                 "checkpoint 太大") from None
+            failed = f"{tool}: the state store failed: {self._connection.explain(error)}"
             if is_timeout(error):
-                raise StateUnavailable(f"{failed}: {error}", code="TIMEOUT") from error
+                raise StateUnavailable(failed, code="TIMEOUT") from None
             if is_error_reply(error):
                 code = _REPLY_CODES.get(error.code, "INTERNAL")
-                raise StateError(code, f"{failed}: {error}") from error
-            raise StateUnavailable(f"{failed}: {error}") from error
+                raise StateError(code, failed) from None
+            raise StateUnavailable(failed) from None
         if result.is_error:
             raise _tool_error("".join(getattr(part, "text", "") for part in result.content))
         return result.structured_content

@@ -76,3 +76,43 @@ def test_the_server_name_l2_is_reserved(tmp_path):
     path.write_text("mcp_servers: {l2: {url: http://127.0.0.1:1/mcp}}")
     with pytest.raises(ValueError, match="l2"):
         load_config(path)
+
+
+@pytest.mark.parametrize("text,says", [
+    ("listen: {host: hunter2}", "listen.host: "),
+    ("listen: {port: hunter2}", "listen.port: "),
+    ("mcp_servers: {hunter2__x: {url: 'http://127.0.0.1:1/mcp'}}", "mcp_servers: "),
+    ("mcp_servers: {hunter2: {trusted: true}}", "mcp_servers.<name>.url: "),
+    ("mcp_servers: {l3: {hunter2: 1}}", "mcp_servers.l3: "),
+    ("mcp_servers: hunter2", "mcp_servers: "),
+    ("llm: {hunter2}", "llm: "),
+    ("llm: {fallbacks: hunter2}", "llm.fallbacks: "),
+    ("hunter2: 1", "unknown field"),
+    ("987654: hunter2", "string"),
+    ("allowed_origins: ['http://ok', hunter2]", "allowed_origins: "),
+    ("state_store: {url: hunter2}", "state_store.url: "),
+    ("state_store: {url: 'http://u:hunter2@[::1/x'}", "state_store.url: "),
+    ("mcp_servers: {l3: {url: 'http://u:hunter2#x@127.0.0.1/mcp'}}", "mcp_servers.l3.url: "),
+    ("mcp_servers: {l3: {url: 'ftp://hunter2/mcp'}}", "mcp_servers.l3.url: "),
+    ("mcp_servers: {l3: {url: 'http:///hunter2'}}", "mcp_servers.l3.url: "),
+    ("limits: {steps: 0b_, hunter2: 1}", ""),
+    ("hunter2: [", "not valid YAML"),
+])
+def test_an_error_quotes_nothing_of_the_file(tmp_path, text, says):
+    """What is wrong there may be a secret in the wrong place."""
+    path = _write(tmp_path, text)
+    with pytest.raises(ValueError) as caught:
+        load_config(path)
+    said = str(caught.value).removeprefix(f"{path}: ")
+    assert "hunter2" not in said and "987654" not in said and says in said, said
+
+
+def test_an_unknown_field_is_told_apart_by_the_known_ones(tmp_path):
+    with pytest.raises(ValueError, match="limits: unknown field; known are steps, tokens, time_seconds"):
+        load_config(_write(tmp_path, "limits: {step: 3}"))
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8600/mcp", "https://u:p@l3.example/mcp?k=v"])
+def test_urls_that_are_taken(tmp_path, url):
+    c = load_config(_write(tmp_path, f"mcp_servers: {{l3: {{url: '{url}'}}}}\nstate_store: {{url: '{url}'}}"))
+    assert c.mcp_servers["l3"].url == c.state_store.url == url

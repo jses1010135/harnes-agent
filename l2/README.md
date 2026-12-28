@@ -28,8 +28,9 @@ L2 also starts while L3 is down: it answers 503 to what needs the state store, `
 unfinished are then `paused` with `pause_reason: server_restart`, to be resumed or aborted. Run
 only one L2 on an L3: a second one, on another port, would take the first one's runs for left over.
 
-Ctrl+C or SIGTERM stops it within a few seconds, running runs and open streams included; a
-second signal ends it at once. Exit codes: 0 stopped by a signal, 1 it cannot listen, 2 bad
+Ctrl+C or SIGTERM stops it, running runs and open streams included, within 10 seconds whatever
+hangs: a request under way has 2 seconds to end, and is answered 503 otherwise. A second signal
+ends it at once. Exit codes: 0 stopped by a signal, 1 it cannot listen, 2 bad
 config (also a `listen.host` that is not loopback, and a bad command line), 130 second signal.
 
 ## Claude credentials
@@ -52,13 +53,17 @@ Every field is optional; an unknown one is an error. The file in this folder hol
 |---|---|---|
 | `listen.host`, `listen.port` | `127.0.0.1`, `8700` | loopback only |
 | `allowed_origins` | none | origins of web pages that may use L2, each exactly as the browser sends it, e.g. `http://localhost:3000`. No wildcard, no `null` |
+| `llm.provider` | `anthropic` | the only one |
 | `llm.model`, `llm.effort`, `llm.max_tokens` | `claude-opus-5-6`, `medium`, `64000` | `effort`: low, medium, high, xhigh, max |
 | `llm.fallbacks` | `default` | server-side fallback models; `null` turns it off |
 | `llm.compaction` | `true` | the API compacts long conversations |
 | `limits.steps`, `.tokens`, `.time_seconds` | `50`, `500000`, `1800` | per run; at a limit the run pauses. A request can give its own |
 | `max_concurrent_runs` | `4` | more wait as `queued` |
 | `subagents.max_steps` | `20` | |
-| `mcp_servers.<name>` | `l3` | `url`, `trusted`, `hidden_tools`, `approval_required_tools` |
+| `mcp_servers.<name>.url` | `http://127.0.0.1:8600/mcp` for `l3` | required for every other server |
+| `mcp_servers.<name>.transport` | `streamable_http` | the only one |
+| `mcp_servers.<name>.trusted` | `false`; `true` for `l3` | |
+| `mcp_servers.<name>.hidden_tools`, `.approval_required_tools` | none; for `l3` as in `l2.yaml` | tool names; `*` at the end matches any rest |
 | `state_store.type`, `.url` | `l3_mcp`, `http://127.0.0.1:8600/state-mcp` | `memory` keeps nothing after the end of the process (development) |
 
 **The L3 server must be named `l3`.** L2 asks that name for what it remembers; under another
@@ -68,6 +73,10 @@ from the defaults. `state_store.url` is set separately: change both when L3 move
 `memory_write`, `memory_list` and `state_*` are hidden from the model on every server, and
 `code_edit` always needs approval, whatever the file says. The tools of a server that is not
 `trusted` all need approval.
+
+A URL can hold credentials (`http://user:password@…`, `?key=…`, %-encoded where needed).
+Answers, runs and the log show at most its scheme, host and port, and an error in the file is
+told without quoting it.
 
 ## Endpoints
 
@@ -87,9 +96,10 @@ from the defaults. `state_store.url` is set separately: change both when L3 move
 | `POST /runs/{id}/approvals/{approval_id}` | `{decision: approve \| reject, reason?}` |
 | `GET /events` | SSE: `session.updated`, first for every session |
 
-Errors are `{detail}`: 403 `Host` or `Origin` not allowed, 404 no such thing, 409 not in this
-status, 415 a body that is not `application/json`, 422 bad arguments, 502 the state store refused
-the request, 503 the state store is away. A session has one active run at a time, and a `paused`
+Errors are `{detail}`: 400 a `Last-Event-ID` that is not a `seq`, 403 `Host` or `Origin` not
+allowed, 404 no such thing, 409 not in this status, 415 a body that is not `application/json`,
+422 bad arguments, 502 the state store refused the request, 503 the state store is away or L2 is
+stopping. A session has one active run at a time, and a `paused`
 one is active: resume or abort it first.
 
 ## Notes for clients

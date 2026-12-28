@@ -43,11 +43,11 @@ def l2_env(home, **env) -> dict:
 class L2Process:
     """python -m agentloop, with its stderr in a file."""
 
-    def __init__(self, folder, config, port, **env):
+    def __init__(self, folder, config, port, program=("-m", "agentloop"), **env):
         self.url, self._log = f"http://127.0.0.1:{port}", folder / f"l2-{time.time_ns()}.log"
         with self._log.open("wb") as log:
             self.process = subprocess.Popen(
-                [sys.executable, "-m", "agentloop", "--config", str(config)],
+                [sys.executable, *program, "--config", str(config)],
                 stderr=log, stdout=log, env=l2_env(folder, **env))
 
     @property
@@ -175,9 +175,13 @@ def test_a_signal_while_l3_does_not_answer(start_l2, silent_server, sig):
 
 
 def test_it_serves_though_l3_does_not_answer(start_l2, silent_server):
-    l2 = start_l2(config={
+    l2 = start_l2(wait=False, config={
         "l3_port": silent_server,
         "state_store": {"url": f"http://127.0.0.1:{silent_server}/state-mcp"}})
+    l2.wait_log("starting")
+    begun = time.monotonic()
+    l2.wait_log("serving on")
+    assert 3 < time.monotonic() - begun < 8  # not at once, or L3 was not waited for at all
     with httpx.Client(base_url=l2.url, trust_env=False, timeout=WAIT) as http:
         assert http.get("/health").json()["status"] == "degraded"
     assert l2.stop()[0] == 0
@@ -196,6 +200,57 @@ def test_a_signal_ends_running_runs_and_open_streams(start_l2, silent_server, si
             code, seconds = l2.stop(sig)
     assert code == 0 and seconds < 5
     assert "Traceback" not in l2.log and KEY not in l2.log, l2.log
+
+
+@contextlib.contextmanager
+def _in_flight(l2, path):
+    """A GET under way; yields what will hold its response, or the error it ended with."""
+    ended = []
+
+    def get():
+        try:
+            ended.append(httpx.get(l2.url + path, trust_env=False, timeout=WAIT))
+        except httpx.HTTPError as error:
+            ended.append(error)
+
+    thread = threading.Thread(target=get)
+    thread.start()
+    time.sleep(0.5)
+    assert not ended, ended
+    yield ended
+    thread.join(WAIT)
+
+
+def test_a_request_in_flight_is_answered_at_the_stop(start_l2, silent_server):
+    l2 = start_l2(config={
+        "state_store": {"url": f"http://127.0.0.1:{silent_server}/state-mcp"}})
+    with _in_flight(l2, "/sessions") as ended:
+        code, seconds = l2.stop()
+    assert code == 0 and seconds < 10
+    assert "Traceback" not in l2.log, l2.log
+    assert (ended[0].status_code, ended[0].json()) == (503, {"detail": "L2 is stopping"})
+
+
+@pytest.mark.parametrize("hang", ["pass", "raise"])
+def test_the_whole_stop_has_one_deadline(start_l2, silent_server, hang):
+    """Whatever hangs in it: here every part, and with "pass" for good."""
+    program = f"""
+import asyncio, agentloop.__main__ as m
+async def hang(self):
+    while True:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            {hang}
+m.ToolGateway.aclose = m.L3StateStore.aclose = m.AnthropicLLM.aclose = m.Services.shutdown = hang
+raise SystemExit(m.main())
+"""
+    l2 = start_l2(program=("-c", program), config={
+        "state_store": {"url": f"http://127.0.0.1:{silent_server}/state-mcp"}})
+    with _in_flight(l2, "/sessions"):
+        code, seconds = l2.stop()
+    assert code == 0 and seconds < 10.5, l2.log
+    assert "Traceback" not in l2.log and "while stopping" in l2.log, l2.log
 
 
 def test_a_second_signal_ends_it_at_once(start_l2, silent_server):

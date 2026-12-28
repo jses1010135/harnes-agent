@@ -100,13 +100,13 @@ def _tool_failure(text: str) -> ToolResult:
     return _failure(str(code), str(message), str(hint))
 
 
-def _call_failure(server: str, error: Exception) -> ToolResult:
-    """For a call that got no result. Exception texts can hold URLs: they go to the log."""
-    log.warning("MCP call to %s failed: %r", server, error)
+def _call_failure(server: str, error: Exception, said: str) -> ToolResult:
+    """For a call that got no result. said is the error's text without the URL's secrets."""
+    log.warning("MCP call to %s failed: %s: %s", server, type(error).__name__, said)
     if is_timeout(error):
         return _failure("TIMEOUT", f"{server} 沒有及時回應", "操作可能已經執行，重試前請先確認")
     if is_error_reply(error):
-        return _failure("INVALID_ARGUMENT", f"{server} 拒絕了這次呼叫：{error}")
+        return _failure("INVALID_ARGUMENT", f"{server} 拒絕了這次呼叫：{said}")
     return _failure("SOURCE_UNAVAILABLE", f"無法呼叫 {server}（{type(error).__name__}）")
 
 
@@ -154,7 +154,9 @@ class ToolGateway:
         """A listing that raised for a reason of its own: the server stays down."""
         if task.cancelled() or task.exception() is None:
             return
-        log.error("listing the tools of MCP server %s failed: %r", server, task.exception())
+        error = task.exception()
+        log.error("listing the tools of MCP server %s failed: %s: %s", server,
+                  type(error).__name__, self._connections[server].explain(error))
         self._down(server)
 
     def _rediscovery(self, server: str) -> asyncio.Task | None:
@@ -190,7 +192,8 @@ class ToolGateway:
             async with asyncio.timeout(_LIST_TIMEOUT):
                 listed = await self._connections[server].run(lambda client: client.list_tools())
         except Exception as error:
-            log.warning("MCP server %s is unreachable: %r", server, error)
+            log.warning("MCP server %s is unreachable: %s: %s", server, type(error).__name__,
+                        self._connections[server].explain(error))
             self._down(server)  # tools listed before stay: a call says it is down
             return
         found: dict[str, ToolInfo] = {}
@@ -289,7 +292,7 @@ class ToolGateway:
         except Exception as error:
             if not (is_timeout(error) or is_error_reply(error)):
                 self._down(server)
-            return None, _call_failure(server, error)
+            return None, _call_failure(server, error, self._connections[server].explain(error))
         return result, _tool_failure(_text(result)) if result.is_error else None
 
     def missing(self, name: str) -> ToolResult:

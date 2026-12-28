@@ -20,6 +20,8 @@ from mcp_types import (
     REQUEST_TIMEOUT,
 )
 
+from agentloop.mcp.urls import without_secrets
+
 CONNECT_TIMEOUT = 5.0
 # The codes the MCP SDK makes up for a broken transport: a closed connection, an HTTP error,
 # an ended session, an unreadable answer. An error reply with any other code is the server's
@@ -59,6 +61,11 @@ class McpConnection:
     @property
     def client(self) -> Client | None:
         return None if self._current is None else self._current.client
+
+    def explain(self, error: BaseException) -> str:
+        """The text of an error of this connection, fit to be shown or logged: it can repeat
+        the URL, credentials included."""
+        return without_secrets(str(error), self._url)
 
     async def run(
         self, operation: Callable[[Client], Awaitable[Any]], *,
