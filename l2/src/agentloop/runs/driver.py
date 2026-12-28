@@ -10,6 +10,11 @@ A run whose loop the Router is to choose has `route` in its record until the com
 stores the choice, with loop.selected. The Router is asked in the run's task, before the
 graph goes on; until then what the user adds is kept in edits only, as the thread it belongs
 in is not known.
+
+A thread's system prompt, with what L3 remembers, is made as the thread begins, and stored in
+the run's record before the first request (_begin_thread). It stays as it is for as long as
+the thread does: another one would not go with the thinking blocks and the cached prefix of
+the requests before. Another loop's thread gets one of its own; sub-agents have their root's.
 """
 
 import asyncio
@@ -22,6 +27,7 @@ from langgraph.types import Command
 from agentloop.llm.client import LLMError, LLMRefusal
 from agentloop.loop.router import ROUTED, route
 from agentloop.loop.state import first_input
+from agentloop.loop.system_prompt import system_prompt
 from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.models import Event
 from agentloop.runs import limits as run_limits
@@ -31,6 +37,7 @@ from agentloop.runs.threads import MeteredLLM, RunThreads, StoredArgsError, thre
 
 log = logging.getLogger(__name__)
 
+MEMORY_TIMEOUT = 5.0  # a run waits no longer than this for what L3 remembers
 USERS_CHOICE = "使用者指定"
 
 
@@ -87,6 +94,9 @@ class RunDriver(RunThreads):
                     if not await self._route(run):
                         return
                     continue  # it may have been stopped or edited meanwhile
+                if run.system_prompt is None:
+                    await self._begin_thread(run)
+                    continue  # likewise
                 graph = graph or self._graph(run)
                 interrupts = await self._stream(run, graph)
         except asyncio.CancelledError:
@@ -186,6 +196,24 @@ class RunDriver(RunThreads):
         except StoredArgsError:
             return None
         return run.loop
+
+    async def _begin_thread(self, run: Run) -> None:
+        """Make the system prompt of the run's thread, and store it."""
+        memory = await self._remembered(run.session_id)
+        text = system_prompt(memory, [run.record["prompt"], *run.edits])
+        async with self._lock(run.run_id):
+            await self._commit(run, {
+                "system_prompt": {"thread_id": run.thread_id, "text": text}}, events=[])
+
+    async def _remembered(self, session_id: str) -> dict | None:
+        """L3's memory_context, or None: a run goes on without it."""
+        try:
+            async with asyncio.timeout(MEMORY_TIMEOUT):
+                return await self._services.tools.call_raw(
+                    "l3", "memory_context", {"session_id": session_id})
+        except Exception as error:
+            log.warning("session %s: no memory to be had: %r", session_id, error)
+            return None
 
     async def _stream(self, run: Run, graph) -> list[Any]:
         """Run the graph on from the thread's checkpoint until it stops, or until the run is

@@ -23,7 +23,7 @@ from agentloop.mcp.state_store import StateError, StateUnavailable
 from agentloop.models import (
     ACTIVE_STATUSES, ApiError, ApprovalIn, CreateRun, EditIn, Event, ResumeIn)
 from agentloop.runs.approvals import PENDING
-from agentloop.runs.commits import UNDER_WAY, error_detail
+from agentloop.runs.commits import UNDER_WAY, error_detail, lost
 from agentloop.runs.children import RunChildren
 from agentloop.runs.committer import PROBE_SECONDS
 from agentloop.runs.limits import Limits, Usage
@@ -35,11 +35,6 @@ log = logging.getLogger(__name__)
 AUTO = "auto"  # the loop's name in a request that leaves it to the Router
 # What a run cannot be once the process that had it is gone (D16).
 _INTERRUPTED = (*UNDER_WAY, "awaiting_approval")
-
-
-def _lost(message_kind: str) -> dict:
-    """memory.error's data for a text of the user's that L3 would not keep (D15)."""
-    return {"user_message_lost": True, "message_kind": message_kind}
 
 
 def _to_the_end(request):
@@ -99,7 +94,7 @@ class RunManager(RunChildren):
                 return run.summary
             if not await self._services.sessions.save_instruction(
                     session_id, run_id, body.prompt, "prompt"):
-                self._add(run, "memory.error", _lost("prompt"))
+                self._add(run, "memory.error", lost("prompt"))
             try:
                 chosen = [] if routed else [self._event(run, *self._selected(spec.name))]
                 await self._set_status(run, "queued", then=chosen, fields={
@@ -169,7 +164,7 @@ class RunManager(RunChildren):
                 run.session_id, run.run_id, text, message_kind):
             return
         try:
-            await self._commit(run, events=[self._event(run, "memory.error", _lost(message_kind))])
+            await self._commit(run, events=[self._event(run, "memory.error", lost(message_kind))])
         except Exception as error:  # kept, or not: the request is done either way
             log.warning("run %s: its memory.error is not stored yet: %s", run.run_id, error)
 
@@ -331,6 +326,17 @@ class RunManager(RunChildren):
         for record in await self._store.run_list(None, ["aborted"]):
             if record.get("threads_left"):
                 await self._delete_threads(record)
+        for record in await self._store.run_list(None, ["completed"]):
+            if record.get("summary_left"):
+                await self._recover_summary(record["run_id"])
+
+    async def _recover_summary(self, run_id: str) -> None:
+        """Of a run whose process ended before its summary was kept, if this one has not
+        done it meanwhile."""
+        async with self._lock(f"summary:{run_id}"):
+            record = await self._store.run_get(run_id)
+        if record is not None and record.get("summary_left"):
+            await self._keep_summary(Run(record))
 
     async def _recover_run(self, run_id: str) -> None:
         run = self._runs.get(run_id) or await self._load(run_id)
@@ -373,14 +379,14 @@ class RunManager(RunChildren):
     # -- the end
 
     async def wait_idle(self) -> None:
-        """Until no run's task is working (tests)."""
-        while self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        """Until no run's task is working, and the summaries are kept (tests)."""
+        while tasks := [*self._tasks, *self._summaries]:
+            await asyncio.gather(*tasks, return_exceptions=True)
             await asyncio.sleep(0)  # gather does not yield for tasks done already
 
     async def shutdown(self) -> None:
         """Stop every run where it is, committing nothing more: as the process ending."""
-        tasks = [*self._tasks, *self._requests]
+        tasks = [*self._tasks, *self._requests, *self._summaries]
         if self._recovery is not None:
             tasks.append(self._recovery)
         for task in tasks:

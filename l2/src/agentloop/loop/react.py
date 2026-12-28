@@ -157,6 +157,11 @@ def add_react(
 
         response = await deps.llm.complete(
             system=deps.system, messages=conversation(state), tools=tools, on_delta=on_delta)
+        size = response["context_tokens"]
+        if response["compacted"]:
+            before = 0 if state["opening"] is not None else state.get("context_tokens")
+            await deps.emit("context.compacted", {
+                "before": before or response.get("context_tokens_before") or 0, "after": size})
         answered = sendable(response["content"])
         unique = _unique(answered)
         content = _trimmed(unique)
@@ -167,10 +172,13 @@ def add_react(
             await deps.emit("llm.token", {"step_id": step_id, "text": text, "final": True})
         await working("思考中")
 
+        def turn(*added: dict) -> dict:
+            return {**turn_added(state, list(added)), "context_tokens": size}
+
         added = [{"role": "assistant", "content": content}] if content else []
         calls = [b for b in content if b["type"] == "tool_use"]
         if not calls:
-            return {**turn_added(state, added), "final": text}
+            return {**turn(*added), "final": text}
         cut_off = response["stop_reason"] != "tool_use"
         if cut_off or len(unique) < len(answered):
             # Cut off (max_tokens or the like), or ids that do not tell the calls apart: they
@@ -178,8 +186,8 @@ def add_react(
             # goes on from there.
             text = TRUNCATED_CALL if cut_off else REPEATED_ID
             results = [tool_result(call, text, True) for call in calls]
-            return turn_added(state, [*added, {"role": "user", "content": results}])
-        return turn_added(state, added)
+            return turn(*added, {"role": "user", "content": results})
+        return turn(*added)
 
     def after_agent(state: AgentState) -> str:
         calls = tool_calls(state["messages"][-1]) if state["messages"] else []

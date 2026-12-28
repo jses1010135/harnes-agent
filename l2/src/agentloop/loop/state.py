@@ -42,6 +42,7 @@ class AgentState(TypedDict):
     messages: Annotated[list[dict], append_only]  # Anthropic messages, as sent
     segment: int  # where in messages the present conversation starts
     opening: str | None  # the first message of the next one, not begun yet
+    context_tokens: int  # the size of the present conversation when it was last sent
     said: Annotated[list[str], operator.add]  # the user's texts: the prompt, and later ones
     plan: list[str] | None
     final: str | None  # the answer, once there is one
@@ -55,8 +56,8 @@ def first_input(prompt: str, *more: str) -> dict:
     """What a thread starts from: the prompt, and what the user has added to it."""
     content = _text_blocks([prompt, *more]) if more else prompt
     return {"messages": [{"role": "user", "content": content}], "segment": 0,
-            "opening": None, "said": [prompt, *more], "plan": None, "final": None,
-            "decisions": {}, "round": 0}
+            "opening": None, "context_tokens": 0, "said": [prompt, *more], "plan": None,
+            "final": None, "decisions": {}, "round": 0}
 
 
 def conversation(state: dict) -> list[dict]:

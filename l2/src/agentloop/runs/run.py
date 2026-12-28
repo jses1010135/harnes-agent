@@ -78,6 +78,14 @@ class Run:
                 "loop_history": [{"loop": name, "thread_id": self.thread_id}]}
 
     @property
+    def system_prompt(self) -> str | None:
+        """That of its present thread, once it has begun. A child has its root's."""
+        if self.parent is not None:
+            return self.parent.system_prompt
+        stored = self.record.get("system_prompt") or {}
+        return stored.get("text") if stored.get("thread_id") == self.thread_id else None
+
+    @property
     def edits(self) -> list[str]:
         """What the user has added to the prompt, in order."""
         return self.record.get("edits") or []

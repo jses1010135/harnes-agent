@@ -15,6 +15,8 @@ class FakeTurn(TypedDict, total=False):
     stop_reason: str
     usage: Usage
     compacted: bool
+    context_tokens: int  # usage's input_tokens, if not given
+    context_tokens_before: int
 
 
 class FakeLLM:
@@ -73,8 +75,13 @@ class FakeLLM:
             stop_reason=turn.get("stop_reason") or ("tool_use" if calls else "end_turn"),
             usage=Usage(**turn.get("usage", {"input_tokens": 1, "output_tokens": 1})),
             compacted=bool(turn.get("compacted")),
+            context_tokens=0,
             model="fake",
         )
+        response["context_tokens"] = turn.get(
+            "context_tokens", response["usage"]["input_tokens"])
+        if "context_tokens_before" in turn:
+            response["context_tokens_before"] = turn["context_tokens_before"]
         if "json" in turn:
             response["json"] = copy.deepcopy(turn["json"])
         return response

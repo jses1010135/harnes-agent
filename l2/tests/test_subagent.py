@@ -1252,7 +1252,7 @@ class _Model:
         usage = Usage(input_tokens=1, output_tokens=1)
         if output_schema is not None:
             return LLMResponse(
-                content=[], stop_reason="end_turn", compacted=False, model="x", usage=usage,
+                content=[], stop_reason="end_turn", compacted=False, context_tokens=1, model="x", usage=usage,
                 json={"steps": ["a", "b"]} if "steps" in output_schema["properties"]
                 else {"done": True})
         names = {t["name"] for t in tools}
@@ -1272,7 +1272,7 @@ class _Model:
                                 "input": args})
         return LLMResponse(
             content=content or [{"type": "text", "text": "answer"}],
-            stop_reason="tool_use" if content else "end_turn", compacted=False, model="x",
+            stop_reason="tool_use" if content else "end_turn", compacted=False, context_tokens=1, model="x",
             usage=usage)
 
 
@@ -1419,8 +1419,16 @@ async def _probe(seed):
             await asyncio.sleep(.002)
     await services.runs.wait_idle()
     assert services.runs._semaphore._value == 1 and not services.runs._runs
+    await services.runs.recover()  # the summaries an earlier process did not get to
+    await services.runs.wait_idle()
     await services.shutdown()
     assert tools.wrong == []
+    for rid in rids:
+        run = await store.run_get(rid)
+        kept = await store.memory_list(
+            f"session:{run['session_id']}", metadata_filter={"source": "result"})
+        assert [m["content"] for m in kept] == (
+            [run["result"]] if run["status"] == "completed" else [])
 
     children = [r for r in await store.run_list() if r["parent_run_id"] is not None]
     assert {c["parent_run_id"] for c in children} <= set(rids)
@@ -1457,5 +1465,5 @@ async def _probe(seed):
 
 
 async def test_at_random_no_child_is_left_and_the_log_is_whole():
-    made = [await _probe(seed) for seed in range(12)]
+    made = [await _probe(seed) for seed in range(24)]
     assert sum(made) > 20  # else this shows nothing

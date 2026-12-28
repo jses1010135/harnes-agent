@@ -47,6 +47,11 @@ def _still_true(run: Run, events: list[Event]) -> list[Event]:
             if ev["type"] not in _ANNOUNCEMENTS or ev["run_id"] != run.run_id]
 
 
+def lost(message_kind: str) -> dict:
+    """memory.error's data for a text L3 would not keep (D15): one of the user's, or a result."""
+    return {"user_message_lost": message_kind != "result", "message_kind": message_kind}
+
+
 def refusal(error: StateError) -> str:
     return TOO_LARGE_DETAIL if error.code == "TOO_LARGE" else f"state error: {error}"
 
@@ -65,6 +70,7 @@ class RunCommits:
             self._store, self._on_unavailable, self._on_recovered, on_refused=self._on_refused)
         self.checkpointer = CommitCheckpointer(self._store, retrying=self.committer.retrying)
         self._runs: dict[str, Run] = {}  # the runs not ended
+        self._summaries: set[asyncio.Task] = set()  # results being put in L3's memory
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def _lock(self, id: str) -> asyncio.Lock:
@@ -188,6 +194,8 @@ class RunCommits:
             run.pending += [*voided, event, *then]
         fields = {"status": status, "pause_reason": reason, **run.approvals.fields(),
                   **(fields or {})}
+        if status not in ACTIVE_STATUSES and run.parent is None:
+            fields["system_prompt"] = None  # long, and of no more use
         try:
             await self._commit(run, fields, cp, events)
         except StateUnavailable:
@@ -208,7 +216,8 @@ class RunCommits:
         for ev, seq in zip(events, seqs):
             self._hub.publish(root_run_id, {**ev, "seq": seq})
         run = self._runs.get(root_run_id)
-        if run is None:
+        if run is None:  # something about a run that has ended
+            self._hub.finish(root_run_id)
             return
         run.kept -= 1
         if run.kept == 0:
@@ -277,7 +286,8 @@ class RunCommits:
         text = final or ""
         self._add(run, "run.result", {"text": text})
         await self._set_status(run, "completed", cp=cp,
-                               fields={"result": text, "usage": run.usage.to_dict()})
+                               fields={"result": text, "usage": run.usage.to_dict(),
+                                       "summary_left": bool(text.strip())})
         await self._ended(run)
 
     async def _failed(self, run: Run, detail: str) -> None:
@@ -308,6 +318,27 @@ class RunCommits:
             await self._delete_threads(run.record)
         if run.status == "completed":
             self._services.sessions.start_auto_title(run.session_id, run.record["prompt"])
+            if run.record.get("summary_left"):
+                task = asyncio.create_task(self._keep_summary(run))
+                self._summaries.add(task)
+                task.add_done_callback(self._summaries.discard)
+
+    async def _keep_summary(self, run: Run) -> None:
+        """Put the result of a completed run in L3's memory, once: summary_left is in the
+        record from its last commit until that is done, or has failed. If the process ends
+        before, recover() sees to it."""
+        async with self._lock(f"summary:{run.run_id}"):
+            kept = await self._services.sessions.save_result(
+                run.session_id, run.run_id, run.record["result"])
+            events = [] if kept else [self._event(run, "memory.error", lost("result"))]
+            try:
+                await self._commit(run, {"summary_left": False}, events=events)
+            except StateUnavailable:
+                pass  # kept
+            except Exception as error:
+                log.warning("run %s: not stored that its summary is dealt with: %s",
+                            run.run_id, error)
+            self._hub.finish(run.root_id)  # as before: the event has been published since
 
     async def _delete_threads(self, record: dict) -> None:
         """Those of an aborted run and of its children. What cannot be deleted now is left

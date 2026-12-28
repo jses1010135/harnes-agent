@@ -102,7 +102,7 @@ class SlowLLM:
         await asyncio.sleep(0.5)
         return LLMResponse(content=[{"type": "text", "text": "ok"}], stop_reason="end_turn",
                            usage=Usage(input_tokens=1, output_tokens=1), compacted=False,
-                           model="slow")
+                           context_tokens=1, model="slow")
 
 
 @pytest.fixture

@@ -756,7 +756,7 @@ async def _with_turn(client, content, stop_reason, then):
     async def complete(**kwargs):
         sent.append(kwargs["messages"])
         if len(sent) == 1:
-            return LLMResponse(content=content, stop_reason=stop_reason, compacted=False,
+            return LLMResponse(content=content, stop_reason=stop_reason, compacted=False, context_tokens=1,
                                usage=Usage(input_tokens=1, output_tokens=1), model="fake")
         return await FakeLLM([{"text": then}]).complete(**kwargs)
 
@@ -1001,7 +1001,7 @@ class _Editing:
         if output_schema is not None:  # the planner's, replan's, or a graph's check
             asked = output_schema["properties"]
             return LLMResponse(
-                content=[], stop_reason="end_turn", compacted=False, model="x",
+                content=[], stop_reason="end_turn", compacted=False, context_tokens=1, model="x",
                 usage=Usage(input_tokens=1, output_tokens=1),
                 json={"steps": ["a", "b"]} if "steps" in asked
                 else {"passed": self.tired, "critique": "c"} if "passed" in asked
@@ -1017,7 +1017,7 @@ class _Editing:
                                 "input": {"uri": "code://r/p#f", "n": self._made}})
         return LLMResponse(
             content=content or [{"type": "text", "text": "answer"}],
-            stop_reason="tool_use" if content else "end_turn", compacted=False, model="x",
+            stop_reason="tool_use" if content else "end_turn", compacted=False, context_tokens=1, model="x",
             usage=Usage(input_tokens=1, output_tokens=1))
 
 

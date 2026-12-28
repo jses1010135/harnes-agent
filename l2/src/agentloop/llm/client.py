@@ -29,6 +29,8 @@ class LLMResponse(TypedDict):
     stop_reason: str
     usage: Usage
     compacted: bool
+    context_tokens: int  # the size of what the model was given last, cached input too
+    context_tokens_before: NotRequired[int]  # and before it was compacted, if that is known
     model: str
     json: NotRequired[Any]  # the parsed answer, when an output_schema was given
 
@@ -202,6 +204,23 @@ def _usage(usage: Any) -> Usage:
         for part in getattr(usage, "iterations", None) or [usage]])
 
 
+def _input_size(part: Any) -> int:
+    return (part.input_tokens + (part.cache_read_input_tokens or 0)
+            + (part.cache_creation_input_tokens or 0))
+
+
+def _context_sizes(usage: Any) -> dict[str, int]:
+    """The context_tokens fields. A compaction's own usage is no size of the context, before
+    or after it, and neither is an advisor's."""
+    parts = getattr(usage, "iterations", None) or []
+    sampled = [i for i, p in enumerate(parts) if p.type in ("message", "fallback_message")]
+    sizes = {"context_tokens": _input_size(parts[sampled[-1]] if sampled else usage)}
+    compacted = max((i for i, p in enumerate(parts) if p.type == "compaction"), default=0)
+    if earlier := [i for i in sampled if i < compacted]:
+        sizes["context_tokens_before"] = _input_size(parts[earlier[-1]])
+    return sizes
+
+
 def _total(usages: list[Usage]) -> Usage:
     return Usage(input_tokens=sum(u["input_tokens"] for u in usages),
                  output_tokens=sum(u["output_tokens"] for u in usages))
@@ -235,6 +254,7 @@ def _response(final: Any, wants_json: bool) -> LLMResponse:
         compacted=any(
             block["type"] == "compaction" and block.get("content") is not None
             for block in content),
+        **_context_sizes(final.usage),
         model=final.model,
     )
     if wants_json:

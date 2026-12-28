@@ -35,7 +35,10 @@ class FakeMcpServer(LoopbackMcpServer):
         self.files = {name: f"def f():\n    return {n}\n"
                       for n, name in enumerate(("app.py", "a.py", "b.py"), 1)}
         self.edits: list[str] = []  # the files changed, one entry per applied edit
-        self.stall = None  # a coroutine function every call waits for first
+        self.stall = None  # a coroutine function every call but memory_context waits for first
+        self.memory_stall = None  # the same for memory_context
+        # What memory_context answers, or the exception it raises.
+        self.memory_context = {"facts": [], "instructions": [], "truncated": False}
         self._calls: list[tuple[str, dict]] = []
 
     def calls(self, name: str, **match) -> list[dict]:
@@ -54,8 +57,9 @@ class FakeMcpServer(LoopbackMcpServer):
                 bound = signature.bind(*args, **kwargs)
                 bound.apply_defaults()
                 self._calls.append((handler.__name__, dict(bound.arguments)))
-                if self.stall is not None:
-                    await self.stall()
+                stall = self.memory_stall if handler.__name__ == "memory_context" else self.stall
+                if stall is not None:
+                    await stall()
                 return await handler(*args, **kwargs)
 
             server.tool(run)
@@ -95,6 +99,12 @@ class FakeMcpServer(LoopbackMcpServer):
         @tool
         async def memory_list(scope: str) -> dict:
             return {"messages": []}
+
+        @tool
+        async def memory_context(session_id: str) -> dict:
+            if isinstance(self.memory_context, Exception):
+                raise self.memory_context
+            return self.memory_context
 
         @tool
         async def state_commit(commit_id: str) -> dict:

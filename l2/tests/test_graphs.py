@@ -132,7 +132,7 @@ class RoundsLLM:
             await self.delay()
         if (hook := self.during.pop(len(self.requests), None)) is not None:
             await hook()
-        response = LLMResponse(content=[], stop_reason="end_turn", compacted=False, model="x",
+        response = LLMResponse(content=[], stop_reason="end_turn", compacted=False, context_tokens=1, model="x",
                                usage=Usage(input_tokens=1, output_tokens=1))
         kind = _asks_for(request)
         if kind == "router":

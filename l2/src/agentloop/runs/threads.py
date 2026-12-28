@@ -16,14 +16,12 @@ from agentloop.llm.client import LLMClient, LLMResponse
 from agentloop.loop.deps import LoopDeps
 from agentloop.loop.registry import LoopSpec
 from agentloop.loop.state import answer_so_far, first_input, handover
+from agentloop.loop.system_prompt import SYSTEM_PROMPT
 from agentloop.models import ApiError
 from agentloop.runs import limits as run_limits
 from agentloop.runs.commits import RunCommits
 from agentloop.runs.run import DEFAULT_LOOP, Run
 
-SYSTEM_PROMPT = (
-    "你是一個在使用者的程式碼與文件上工作的助理。需要資料時使用工具，"
-    "工具回傳錯誤時依錯誤內容修正後再試。完成後直接回答使用者。")
 _RECURSION_LIMIT = 100_000  # the run's own limits stop it long before this
 
 
@@ -92,7 +90,8 @@ class RunThreads(RunCommits):
 
         return LoopDeps(
             llm=MeteredLLM(self._services.llm, run.count), tools=self._services.tools,
-            emit=emit, system=SYSTEM_PROMPT, limits_check=limits_check,
+            # Without one the thread has yet to begin: the graph is only to take its input.
+            emit=emit, system=run.system_prompt or SYSTEM_PROMPT, limits_check=limits_check,
             approvals=run.approvals)
 
     def _graph(self, run: Run, spec: LoopSpec | None = None, args: dict | None = None):

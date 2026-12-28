@@ -431,6 +431,7 @@ async def test_an_edit_memory_would_not_take_is_reported(client, gated_llm, stor
     gated_llm.release(text="y")
     await wait_status(client, rid, "paused")
     await _post(client, rid, "resume", edit_prompt="二")
+    store.fail_memory_write = False  # the result can be kept
     await _completes(client, gated_llm, rid)
     assert await _data(client, rid, "memory.error") == [
         {"user_message_lost": True, "message_kind": "edit"},

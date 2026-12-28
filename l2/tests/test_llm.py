@@ -205,7 +205,8 @@ async def test_deltas_content_and_compaction(sdk, llm):
     r = await _complete(llm, on_delta=on_delta)
     assert deltas == [("thinking", "t"), ("text", "a"), ("text", "b")]
     assert r == {"content": content, "stop_reason": "end_turn", "compacted": True,
-                 "usage": {"input_tokens": 7, "output_tokens": 3}, "model": "claude-opus-5-6"}
+                 "usage": {"input_tokens": 7, "output_tokens": 3}, "context_tokens": 7,
+                 "model": "claude-opus-5-6"}
 
 
 async def test_not_compacted_without_a_compaction_block(sdk, llm):
@@ -565,3 +566,51 @@ async def test_an_error_event_in_the_stream_is_named_not_called_200():
         await _complete(llm)
     await llm.aclose()
     assert str(caught.value) == "Anthropic API error (overloaded_error): Overloaded"
+
+
+# -- the size of the context
+
+def _part(type, input, *, read=0, created=0, **extra):
+    return {"type": type, "input_tokens": input, "output_tokens": 5,
+            "cache_read_input_tokens": read, "cache_creation_input_tokens": created, **extra}
+
+
+FALLBACK = {"model": "claude-opus-5-5"}
+
+
+@pytest.mark.parametrize("parts, after, before", [
+    # Compaction as the request came in: its own usage is no context size.
+    ([_part("compaction", 900), _part("message", 20, read=300, created=4)], 324, None),
+    # In the middle of a turn: the sampling before it had the context that was compacted.
+    ([_part("message", 5, read=160_000), _part("compaction", 900), _part("message", 30)],
+     30, 160_005),
+    ([_part("message", 50), _part("message", 80)], 80, None),
+    ([_part("message", 50), _part("fallback_message", 60, read=1, **FALLBACK)], 61, None),
+    ([_part("message", 50), _part("advisor_message", 9000, **FALLBACK)], 50, None),
+    ([_part("message", 50), _part("compaction", 9)], 50, 50),
+])
+async def test_the_context_size_is_that_of_the_last_sampling(sdk, llm, parts, after, before):
+    sdk.replies = [{"final": _message(
+        usage={"input_tokens": 1, "output_tokens": 1, "iterations": parts})}]
+    r = await _complete(llm)
+    assert (r["context_tokens"], r.get("context_tokens_before")) == (after, before)
+
+
+async def test_the_context_size_without_iterations(sdk, llm):
+    sdk.replies = [
+        {"final": _message(stop_reason="schema_enforcement_failed")},  # not counted in it
+        {"final": _message(usage={"input_tokens": 7, "output_tokens": 3,
+                                  "cache_read_input_tokens": 100,
+                                  "cache_creation_input_tokens": 10})}]
+    r = await _complete(llm)
+    assert r["context_tokens"] == 117 and "context_tokens_before" not in r
+    assert r["usage"] == {"input_tokens": 14, "output_tokens": 6}
+
+
+async def test_fake_llm_context_size():
+    usage = {"input_tokens": 9, "output_tokens": 1}
+    llm = FakeLLM([{"usage": usage}, {"usage": usage, "context_tokens": 50,
+                                      "context_tokens_before": 90}])
+    first, second = [await llm.complete(system="", messages=[], tools=[]) for _ in range(2)]
+    assert first["context_tokens"] == 9 and "context_tokens_before" not in first
+    assert (second["context_tokens"], second["context_tokens_before"]) == (50, 90)

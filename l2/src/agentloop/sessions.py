@@ -18,6 +18,7 @@ TITLE_LENGTH = 20
 _TITLE_SYSTEM = (
     f"為使用者的這個任務取一個 {TITLE_LENGTH} 字以內的標題。只回答標題本身，不加引號或標點。")
 _PAGE = 100
+_RESULT = 2_000  # characters of a result that are kept in the memory
 
 
 def now() -> str:
@@ -102,6 +103,21 @@ class SessionService:
         except Exception as error:
             log.warning("session %s: the user's %s was not kept: %s",
                         session_id, message_kind, error)
+            return False
+        return True
+
+    async def save_result(self, session_id: str, run_id: str, text: str) -> bool:
+        """Keep a summary of a run's result (D15), unless that has been done. False if it
+        could not be kept, as far as is known."""
+        metadata = {"source": "result", "run_id": run_id}
+        try:
+            if not await self._store.memory_list(
+                    _scope(session_id), metadata_filter=metadata, limit=1):
+                await self._store.memory_write(
+                    _scope(session_id), text[:_RESULT], metadata=metadata)
+        except Exception as error:
+            log.warning("session %s: the result of run %s was not kept: %s",
+                        session_id, run_id, error)
             return False
         return True
 
