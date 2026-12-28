@@ -44,11 +44,44 @@ async def test_session_updated_data_is_a_sessions_item(client, fake_llm):
     fake_llm.load([{"text": "ok"}, {"text": "標題"}])
     sid, rid = await run_to_end(client, "q")
     listed = (await client.get("/sessions")).json()
-    assert published[-1] == listed[0] and listed[0]["title"] == "標題"
+    # A commit after the last event may move updated_at.
+    assert {**published[-1], "updated_at": None} == {**listed[0], "updated_at": None}
+    assert listed[0]["title"] == "標題"
     assert listed[0]["latest_run"] == {"run_id": rid, "status": "completed", "pause_reason": None,
                                        "loop": "react"}
     statuses = [p["latest_run"]["status"] for p in published if p["latest_run"]]
     assert statuses[:3] == ["queued", "running", "completed"]
+
+
+async def test_the_last_session_updated_is_the_newest(client, gated_llm, store):
+    """Two publishes of a session overlap, and the read of the first is answered last."""
+    published = []
+    client.services.events.publish_session = published.append
+    sid, rid = await start_run(client, "q")
+    await gated_llm.wait_called(1)
+    await wait_status(client, rid, "running")
+    session_list, held, go, calls = store.session_list, asyncio.Event(), asyncio.Event(), 0
+
+    async def slow_first():
+        nonlocal calls
+        calls += 1
+        first, listed = calls == 1, await session_list()
+        if first:
+            held.set()
+            await go.wait()
+        return listed
+
+    store.session_list = slow_first
+    patch = asyncio.create_task(client.patch(f"/sessions/{sid}", json={"title": "A"}))
+    await held.wait()
+    gated_llm.release("ok")
+    await wait_status(client, rid, "completed")
+    await asyncio.sleep(0.05)  # the run's own publish overlaps now
+    go.set()
+    await patch
+    await client.services.runs.wait_idle()
+    await client.services.sessions.wait_idle()
+    assert published[-1]["latest_run"]["status"] == "completed"
 
 
 async def test_title_failure_is_ignored(client, fake_llm):

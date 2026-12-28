@@ -35,6 +35,8 @@ class SessionService:
         self._titles: set[asyncio.Task] = set()
         # Held from reading a session's meta to writing it.
         self._naming: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # Held from reading a session's summary to publishing it, so that the last one is the newest.
+        self._publishing: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def _session(self, session_id: str) -> dict:
         session = await self._store.session_get(session_id)
@@ -58,13 +60,14 @@ class SessionService:
 
     async def publish(self, session_id: str) -> None:
         """session.updated on /events. A failure to read the summary is only logged."""
-        try:
-            summary = await self.summary(session_id)
-        except Exception as error:
-            log.warning("session %s: no summary to publish: %s", session_id, error)
-            return
-        if summary is not None:
-            self._hub.publish_session(summary)
+        async with self._publishing.setdefault(session_id, asyncio.Lock()):
+            try:
+                summary = await self.summary(session_id)
+            except Exception as error:
+                log.warning("session %s: no summary to publish: %s", session_id, error)
+                return
+            if summary is not None:
+                self._hub.publish_session(summary)
 
     async def get(self, session_id: str) -> dict:
         session = await self._session(session_id)
