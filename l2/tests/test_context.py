@@ -1053,3 +1053,24 @@ async def test_a_summary_given_up_meanwhile_is_not_tried_again(
     await asyncio.gather(*others)
     assert tried == ["r0"]
     assert len(await store.events_read(rid, 0)) == 1  # one memory.error
+
+
+async def test_a_refused_listing_at_the_start_is_tried_again(services_factory, store, monkeypatch):
+    """L2 starts all the same, and the runs are recovered when the store takes the call."""
+    sid = await store.session_create({"title": "t"})
+    rid = await store.run_create({"session_id": sid, "status": "running"})
+    run_list, refusals = store.run_list, 2
+
+    async def refuse(*args, **kwargs):
+        nonlocal refusals
+        if refusals:
+            refusals -= 1
+            raise StateError("INTERNAL", "x")
+        return await run_list(*args, **kwargs)
+
+    monkeypatch.setattr(store, "run_list", refuse)
+    services = services_factory(store)
+    services.runs.recover_seconds = 0.01
+    await services.runs.recover()
+    record = await wait_until(lambda: store.run_get(rid), lambda r: r["status"] == "paused")
+    assert record["pause_reason"] == "server_restart"

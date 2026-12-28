@@ -1,6 +1,7 @@
 import httpx
 
 from agentloop.web.app import Services, create_app
+from conftest import wait_until
 
 
 class _Store:
@@ -17,6 +18,9 @@ class _Tools:
 
     def status(self):
         return self._status
+
+    def rediscover(self):
+        pass
 
 
 async def _health(services):
@@ -47,3 +51,17 @@ async def test_health_degraded_when_a_server_is_down(cfg):
 async def test_health_degraded_when_state_is_down(cfg):
     body = await _health(Services(config=cfg, store=_Store(False), tools=_Tools({"l3": True})))
     assert body["status"] == "degraded" and body["state"] is False
+
+
+async def test_health_sees_a_server_that_came_back(client, gateway, fake_mcp):
+    """Without a run to use its tools: else L2 started before L3 would stay degraded."""
+    gateway._retry_interval = 0.05
+    await fake_mcp.stop()
+    await gateway.call("l3__search", {"query": "x"})
+    assert (await client.get("/health")).json()["mcp"] == {"l3": False}
+    await fake_mcp.start()
+
+    async def health():
+        return (await client.get("/health")).json()
+
+    await wait_until(health, lambda body: body["mcp"] == {"l3": True})

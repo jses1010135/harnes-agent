@@ -125,7 +125,10 @@ def create_app(services: Services) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
-        mcp = services.tools.status() if services.tools is not None else {}
+        mcp = {}
+        if services.tools is not None:
+            mcp = services.tools.status()
+            services.tools.rediscover()  # so that one that is back is up by the next look
         state = services.store is not None and await services.store.available()
         status = "ok" if state and all(mcp.values()) else "degraded"
         return {"status": status, "mcp": mcp, "state": state}

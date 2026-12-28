@@ -300,12 +300,21 @@ class RunManager(RunChildren):
             await self._recover_all()
         except StateUnavailable as error:
             log.warning("runs are recovered once the state store is there: %s", error)
-            if self._recovery is None or self._recovery.done():
-                self._recovery = asyncio.create_task(self._recover_later())
+        except Exception:
+            log.exception("while recovering runs; trying again")
+        else:
+            return
+        if self._recovery is None or self._recovery.done():
+            self._recovery = asyncio.create_task(self._recover_later())
 
     async def _recover_later(self) -> None:
         while True:
             await asyncio.sleep(self.recover_seconds)
+            if not await self._store.available():
+                continue
+            # The store is L3, whose tools were not to be had either: a run resumed from now
+            # on is not to go without them.
+            self._services.tools.retry_now()
             try:
                 return await self._recover_all()
             except StateUnavailable:

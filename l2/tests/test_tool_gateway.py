@@ -336,6 +336,27 @@ async def test_call_raw_does_not_stand_in_for_a_listing(fake_mcp, make_gateway):
     assert len(fake_mcp.calls("search")) == 2
 
 
+async def test_a_server_that_answers_is_listed_without_waiting(fake_mcp, make_gateway):
+    """Down at the start and back within the interval: a run that begins has its tools."""
+    await fake_mcp.stop()
+    gateway = await make_gateway(_servers(fake_mcp.url))
+    await fake_mcp.start()
+    await gateway.refresh()
+    assert gateway.tools() == []  # tried a moment ago
+    await gateway.call_raw("l3", "memory_context", {"session_id": "s"})
+    await gateway.refresh()
+    assert "l3__search" in _names(gateway.tools()) and gateway.status()["l3"] is True
+
+
+async def test_retry_now_does_not_wait_for_the_interval(fake_mcp, make_gateway):
+    await fake_mcp.stop()
+    gateway = await make_gateway(_servers(fake_mcp.url))
+    await fake_mcp.start()
+    gateway.retry_now()
+    await gateway.refresh()
+    assert gateway.status() == {"l3": True, "ext": True}
+
+
 async def test_connect_and_a_rediscovery_share_one_listing(fake_mcp, monkeypatch):
     gateway = ToolGateway(_servers(fake_mcp.url), retry_interval=0)
     listed, discover = [], gateway._discover

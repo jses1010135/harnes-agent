@@ -3,7 +3,7 @@
 A tool is named {server}__{tool}. Hidden tools are not listed and are refused if called.
 needs_approval only answers the question; asking the user is the loop's job.
 A server not listed since it was last down is listed again, in passing, at most once per
-retry_interval.
+retry_interval, or as soon as a call to it is answered.
 """
 
 import asyncio
@@ -173,6 +173,17 @@ class ToolGateway:
         if tasks:
             await asyncio.wait(tasks)  # cancelling the caller leaves the listings running
 
+    def rediscover(self) -> None:
+        """The same in the background, for what does not need the result at once."""
+        for server in self._servers:
+            self._rediscovery(server)
+
+    def retry_now(self) -> None:
+        """Something else has come back, and the servers may have with it: those that need
+        listing are listed at the next occasion, however recent the last try."""
+        self._tried = dict.fromkeys(self._servers, float("-inf"))
+        self.rediscover()
+
     async def _discover(self, server: str) -> None:
         self._tried[server] = time.monotonic()
         try:
@@ -212,8 +223,7 @@ class ToolGateway:
     def tools(self, *, for_subagent: bool = False) -> list[ToolInfo]:
         """What is known now. A server that needs listing is listed in the background:
         await refresh() first to see what that finds."""
-        for server in self._servers:
-            self._rediscovery(server)
+        self.rediscover()
         return [ToolInfo(**info) for listed in self._tools.values() for info in listed.values()
                 if not for_subagent or info["approval"] == "never"]
 
@@ -264,6 +274,8 @@ class ToolGateway:
         result = await self._connections[server].run(
             send, keeps=lambda error: isinstance(error, CallWithdrawn))
         self._up[server] = server in self._known  # an answer is not a listing
+        if server in self._stale:  # but shows that listing it again need not wait
+            self._tried[server] = float("-inf")
         return result
 
     async def _invoke(
